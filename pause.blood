@@ -18,6 +18,13 @@ pub const WORK_AREA_TOLERANCE_PX: i32 = 4
 pub const MAXIMIZED_TOLERANCE_PX: i32 = 12
 pub const MIN_WINDOW_PX: i32 = 200
 
+/// One-pass C collection bound (keep in sync with FB_PAUSE_MAX_WINDOWS).
+pub const MAX_COVER_WINDOWS: u64 = 64
+/// Union cover inflation per window edge: the existing 4 px work-area tolerance,
+/// so gaps up to 8 px between snapped windows and up to 4 px at the work edge
+/// are ignored, while a wider visible desktop strip keeps playing.
+pub const COVER_TOLERANCE_PX: i32 = WORK_AREA_TOLERANCE_PX
+
 /// Upstream has no explicit hysteresis; it polls every 500 ms. Here a 1 s timer
 /// needs two clear samples so a one-tick blip cannot flap pause/resume.
 pub const RESUME_HOLD_MS: u64 = 1500
@@ -58,6 +65,135 @@ priv fn window_cover(window: Rect, monitor: Rect, work: Rect, zoomed: bool, titl
         return .Fullscreen
     }
     .WorkArea
+}
+
+priv fn rect_intersect(a: Rect, b: Rect) -> Rect {
+    let left = if a.left > b.left { a.left } else { b.left }
+    let top = if a.top > b.top { a.top } else { b.top }
+    let right = if a.right < b.right { a.right } else { b.right }
+    let bottom = if a.bottom < b.bottom { a.bottom } else { b.bottom }
+    Rect { left, top, right, bottom }
+}
+
+priv fn rect_empty(r: Rect) -> bool {
+    r.right <= r.left || r.bottom <= r.top
+}
+
+priv fn rect_overlaps(a: Rect, b: Rect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+priv fn window_big_enough(w: Rect) -> bool {
+    if w.right <= w.left || w.bottom <= w.top {
+        return false
+    }
+    let width = w.right.to_i64() - w.left.to_i64()
+    let height = w.bottom.to_i64() - w.top.to_i64()
+    width >= MIN_WINDOW_PX.to_i64() && height >= MIN_WINDOW_PX.to_i64()
+}
+
+priv fn expanded_clipped(w: Rect, bounds: Rect, tolerance: i32) -> Rect {
+    let t = tolerance.to_i64()
+    let il = w.left.to_i64() - t
+    let it = w.top.to_i64() - t
+    let ir = w.right.to_i64() + t
+    let ib = w.bottom.to_i64() + t
+    let bl = bounds.left.to_i64()
+    let bt = bounds.top.to_i64()
+    let br = bounds.right.to_i64()
+    let bb = bounds.bottom.to_i64()
+    let l = if il < bl { bl } else if il > br { br } else { il }
+    let top = if it < bt { bt } else if it > bb { bb } else { it }
+    let r = if ir < bl { bl } else if ir > br { br } else { ir }
+    let bottom = if ib < bt { bt } else if ib > bb { bb } else { ib }
+    Rect { left: l.to_i32(), top: top.to_i32(), right: r.to_i32(), bottom: bottom.to_i32() }
+}
+
+/// Whether the union of eligible window rectangles covers the monitor work area.
+/// Each window is ignored below MIN_WINDOW_PX, must overlap the monitor, is
+/// inflated by COVER_TOLERANCE_PX and clipped to work ∩ monitor; the work area
+/// must then be covered with no uncovered cell. More than MAX_COVER_WINDOWS
+/// returns false (safe: keep playing rather than pause wrongly).
+pub fn union_cover(windows: [Rect], monitor: Rect, work: Rect) -> bool {
+    if windows.len() == 0 || windows.len() > MAX_COVER_WINDOWS {
+        return false
+    }
+    let target = rect_intersect(work, monitor)
+    if rect_empty(target) {
+        return false
+    }
+    let covers: Vec<Rect> = Vec.with_capacity(windows.len())
+    for w in windows {
+        if !window_big_enough(w) || !rect_overlaps(w, monitor) {
+            continue
+        }
+        let c = expanded_clipped(w, target, COVER_TOLERANCE_PX)
+        if !rect_empty(c) {
+            covers.push(c)
+        }
+    }
+    if covers.len() == 0 {
+        return false
+    }
+    for r in covers {
+        if r.left <= target.left && r.top <= target.top &&
+            r.right >= target.right && r.bottom >= target.bottom {
+            return true
+        }
+    }
+    let xs: Vec<i32> = Vec.with_capacity(covers.len() * 2 + 2)
+    let ys: Vec<i32> = Vec.with_capacity(covers.len() * 2 + 2)
+    xs.push(target.left)
+    xs.push(target.right)
+    ys.push(target.top)
+    ys.push(target.bottom)
+    for r in covers {
+        xs.push(r.left)
+        xs.push(r.right)
+        ys.push(r.top)
+        ys.push(r.bottom)
+    }
+    xs.sort()
+    ys.sort()
+    let ux: Vec<i32> = Vec.with_capacity(xs.len())
+    for x in xs {
+        if ux.len() == 0 || ux[ux.len() - 1] != x {
+            ux.push(x)
+        }
+    }
+    let uy: Vec<i32> = Vec.with_capacity(ys.len())
+    for y in ys {
+        if uy.len() == 0 || uy[uy.len() - 1] != y {
+            uy.push(y)
+        }
+    }
+    let xi: u64 = 0
+    while xi + 1 < ux.len() {
+        let x0 = ux[xi]
+        let x1 = ux[xi + 1]
+        if x1 > x0 {
+            let yi: u64 = 0
+            while yi + 1 < uy.len() {
+                let y0 = uy[yi]
+                let y1 = uy[yi + 1]
+                if y1 > y0 {
+                    let covered = for r in covers {
+                        if r.left <= x0 && r.right >= x1 && r.top <= y0 && r.bottom >= y1 {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !covered {
+                        return false
+                    }
+                }
+                yi += 1
+            }
+        }
+        xi += 1
+    }
+    true
 }
 
 @derive(Copy, Eq)

@@ -57,3 +57,54 @@ test "missing Progman selects no target" {
     let target = select_target(facts(0, true, 0x200, 0x300, 0x400))
     assert target == Target { mode: .NoTarget, parent: 0, insert_after: 0 }
 }
+
+test "trigger is needed for the raised desktop without a child WorkerW" {
+    // Live Explorer restart state: whole-screen Progman has DefView and our windows,
+    // but no child WorkerW yet.
+    assert trigger_needed(facts(0x100, true, 0x200, 0, 0))
+    assert !trigger_needed(facts(0x100, true, 0x200, 0x300, 0))
+    // Wait for DefView before triggering; no Progman means nothing to ask.
+    assert !trigger_needed(facts(0x100, true, 0, 0, 0))
+    assert !trigger_needed(facts(0, true, 0x200, 0, 0))
+}
+
+test "trigger is needed for a classic desktop without a sibling WorkerW" {
+    assert trigger_needed(facts(0x100, false, 0x200, 0, 0))
+    assert !trigger_needed(facts(0x100, false, 0x200, 0, 0x400))
+    assert !trigger_needed(facts(0x100, false, 0x200, 0x300, 0x400))
+}
+
+test "raised restart states need the trigger and then the z-order guard" {
+    let restart_without_workerw = facts(0x100, true, 0x200, 0, 0)
+    let after_trigger = facts(0x100, true, 0x200, 0x300, 0)
+    assert trigger_needed(restart_without_workerw)
+    assert !trigger_needed(after_trigger)
+
+    // State 1: DefView, ours, ours (no WorkerW). Order is still directly behind
+    // DefView; trigger_needed asks Explorer for the missing WorkerW.
+    let state1: Vec<DesktopChild> = [.DefView, .Own, .Own]
+    assert !order_out_of_place(state1.view_of())
+    // State 2: the new WorkerW spawns in front of ours.
+    let state2: Vec<DesktopChild> = [.DefView, .WorkerW, .Own, .Own]
+    assert order_out_of_place(state2.view_of())
+    // State 3: after moving ours back behind DefView, WorkerW sits behind them.
+    let state3: Vec<DesktopChild> = [.DefView, .Own, .Own, .WorkerW]
+    assert !order_out_of_place(state3.view_of())
+}
+
+test "z-order guard catches foreign siblings and WorkerW in front" {
+    let own_siblings_ok: Vec<DesktopChild> = [.DefView, .Own, .Own, .Own, .WorkerW]
+    assert !order_out_of_place(own_siblings_ok.view_of())
+    let other_between: Vec<DesktopChild> = [.DefView, .Own, .Other, .Own]
+    assert order_out_of_place(other_between.view_of())
+    let other_before_first_own: Vec<DesktopChild> = [.DefView, .Other, .Own]
+    assert order_out_of_place(other_before_first_own.view_of())
+    let workerw_front: Vec<DesktopChild> = [.WorkerW, .DefView, .Own]
+    assert order_out_of_place(workerw_front.view_of())
+    let own_before_defview: Vec<DesktopChild> = [.Own, .DefView]
+    assert order_out_of_place(own_before_defview.view_of())
+    let no_own: Vec<DesktopChild> = [.DefView, .WorkerW]
+    assert !order_out_of_place(no_own.view_of())
+    let no_defview: Vec<DesktopChild> = [.Own, .WorkerW]
+    assert order_out_of_place(no_defview.view_of())
+}

@@ -673,6 +673,7 @@ void layout_update_tick(void) {
     memset(err, 0, sizeof(err));
     (void)enumerate_select_and_apply(0, err, sizeof(err));
     layout_finish_pending_removals();
+    desktop_guard_order();
 }
 
 int fallback_to_mpv_primary(int requested_multi, uint8_t *err, size_t err_len) {

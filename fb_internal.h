@@ -103,9 +103,15 @@ static inline void fb_err_set_hresult(uint8_t *err, size_t cap, const char *call
     fb_err_append(err, cap, &at, ")");
 }
 
-// pause_host.c: per-monitor cover scan and system power facts.
-int fb_pause_scan_cover(HMONITOR monitor, const HWND *own, int own_count);
+// pause_host.c: one-pass multi-monitor cover scan and system power facts.
+void fb_pause_scan_covers(const HMONITOR *monitors, int monitor_count,
+                          const HWND *own, int own_count, uint8_t *covered_out);
 int fb_pause_query_battery(void);
+
+// desktop.c: Explorer desktop z-order guard helpers (also exercised by probes).
+int desktop_order_out_of_place(HWND parent, HWND defview, const HWND *own, int own_count);
+void desktop_fix_order(HWND parent, HWND defview, const HWND *own, int own_count);
+void desktop_guard_order(void);
 
 // picture.c: one DirectComposition still surface per target slot, uploaded from BGRA.
 int fb_picture_create(int slot, HWND hwnd, const uint8_t *bgra, uint32_t w, uint32_t h,

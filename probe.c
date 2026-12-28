@@ -1898,6 +1898,11 @@ extern int32_t frame_blood_monitor_pause(uint64_t covered_now, uint64_t prev_cov
 extern int32_t frame_blood_primary_monitor_index(uint64_t count, uint64_t facts);
 extern int32_t frame_blood_cover_crop(uint64_t src_w, uint64_t src_h, uint64_t dst_w,
                                       uint64_t dst_h, uint64_t out);
+extern int32_t frame_blood_trigger_needed(uint64_t progman, uint64_t has_no_redirection,
+                                          uint64_t defview, uint64_t child_workerw,
+                                          uint64_t sibling_workerw);
+extern int32_t frame_blood_order_out_of_place(uint64_t count, uint64_t roles);
+extern int32_t frame_blood_union_cover(uint64_t count, uint64_t records, uint64_t data);
 extern int64_t frame_blood_image_scale(uint64_t src_ptr, uint64_t src_len,
                                        uint64_t src_w, uint64_t src_h,
                                        uint64_t dst_w, uint64_t dst_h,
@@ -1915,6 +1920,125 @@ static void probe_pack_fact(int32_t *p, uint64_t id, int32_t left, int32_t top,
     p[7] = (int32_t)h;
     p[8] = (int32_t)dpi;
     p[9] = (int32_t)primary;
+}
+
+static HWND probe_guard_child(const wchar_t *cls, HWND parent) {
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = hinst;
+    wc.lpszClassName = cls;
+    (void)RegisterClassW(&wc);
+    return CreateWindowExW(0, cls, L"frame-blood-probe-child", WS_CHILD, 0, 0, 10, 10,
+                           parent, NULL, hinst, NULL);
+}
+
+static void probe_guard_arrange(HWND parent, HWND *order, int n) {
+    for (int i = n - 1; i >= 0; i--) {
+        (void)SetWindowPos(order[i], HWND_TOP, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    (void)parent;
+}
+
+static int probe_guard_roles(HWND parent, HWND defview, const HWND *own, int own_n,
+                             int *roles, int cap) {
+    int n = 0;
+    for (HWND c = GetWindow(parent, GW_CHILD); c != NULL; c = GetWindow(c, GW_HWNDNEXT)) {
+        if (n >= cap) {
+            return -1;
+        }
+        int role = 0;
+        if (c == defview) {
+            role = 1;
+        } else {
+            for (int i = 0; i < own_n; i++) {
+                if (own[i] == c) {
+                    role = 3;
+                }
+            }
+            if (role == 0) {
+                wchar_t cls[32];
+                int len = GetClassNameW(c, cls, 32);
+                if (len > 0) {
+                    cls[len < 32 ? len : 31] = 0;
+                    if (lstrcmpW(cls, L"WorkerW") == 0) {
+                        role = 2;
+                    }
+                }
+            }
+        }
+        roles[n++] = role;
+    }
+    return n;
+}
+
+static int probe_test_order_guard(uint8_t *err, size_t err_len) {
+    const wchar_t *pcls = L"FrameBloodProbeGuardParent";
+    const wchar_t *dcls = L"SHELLDLL_DefView";
+    const wchar_t *wcls = L"WorkerW";
+    const wchar_t *ocls = L"FrameBloodProbeGuardOwn";
+    HWND parent = probe_create_window(pcls, 0, 64, 64, err, err_len);
+    if (!parent) {
+        return 0;
+    }
+    HWND defview = probe_guard_child(dcls, parent);
+    HWND own1 = probe_guard_child(ocls, parent);
+    HWND own2 = probe_guard_child(ocls, parent);
+    if (!defview || !own1 || !own2) {
+        if (!err || err_len == 0 || err[0] == 0) {
+            fb_err_set_win32(err, err_len, "guard child CreateWindowExW", GetLastError());
+        }
+        DestroyWindow(parent);
+        return 0;
+    }
+    HWND own[2] = { own1, own2 };
+    int ok = 0;
+    int roles[8];
+
+    // State 1: DefView, Own, Own (no WorkerW): order is in place.
+    HWND state1[3] = { defview, own1, own2 };
+    probe_guard_arrange(parent, state1, 3);
+    if (desktop_order_out_of_place(parent, defview, own, 2)) {
+        fb_err_set(err, err_len, "guard flagged the right-behind-DefView state");
+        goto done;
+    }
+
+    // State 2: DefView, WorkerW, Own, Own: WorkerW is in front of ours.
+    HWND worker = probe_guard_child(wcls, parent);
+    if (!worker) {
+        fb_err_set_win32(err, err_len, "guard worker CreateWindowExW", GetLastError());
+        goto done;
+    }
+    HWND bad[4] = { defview, worker, own1, own2 };
+    probe_guard_arrange(parent, bad, 4);
+    if (!desktop_order_out_of_place(parent, defview, own, 2)) {
+        fb_err_set(err, err_len, "guard missed WorkerW in front of our windows");
+        goto done;
+    }
+    desktop_fix_order(parent, defview, own, 2);
+    if (desktop_order_out_of_place(parent, defview, own, 2)) {
+        fb_err_set(err, err_len, "guard did not restore our windows behind DefView");
+        goto done;
+    }
+    int roles_n = probe_guard_roles(parent, defview, own, 2, roles, 8);
+    if (roles_n != 4 || roles[0] != 1 || roles[3] != 2) {
+        fb_err_set(err, err_len, "guard restore left the wrong child order");
+        goto done;
+    }
+
+    // State 3: DefView, Own, Own, WorkerW: back in place.
+    HWND good[4] = { defview, own1, own2, worker };
+    probe_guard_arrange(parent, good, 4);
+    if (desktop_order_out_of_place(parent, defview, own, 2)) {
+        fb_err_set(err, err_len, "guard flagged the repaired state");
+        goto done;
+    }
+    ok = 1;
+done:
+    DestroyWindow(parent);
+    return ok;
 }
 
 int32_t fb_test_callbacks(uint8_t *report, size_t report_len, uint8_t *err, size_t err_len) {
@@ -1966,6 +2090,41 @@ int32_t fb_test_callbacks(uint8_t *report, size_t report_len, uint8_t *err, size
     if (frame_blood_cover_crop(2560, 1440, 1600, 1200, (uint64_t)(uintptr_t)crop) != 1 ||
         crop[0] != 320 || crop[1] != 0 || crop[2] != 1920 || crop[3] != 1440) {
         fb_err_set(err, err_len, "video cover crop callback was wrong");
+        return -1;
+    }
+    if (frame_blood_trigger_needed(0x100, 1, 0x200, 0, 0) != 1 ||
+        frame_blood_trigger_needed(0x100, 1, 0x200, 0x300, 0) != 0 ||
+        frame_blood_trigger_needed(0x100, 0, 0x200, 0, 0) != 1 ||
+        frame_blood_trigger_needed(0x100, 0, 0x200, 0, 0x400) != 0) {
+        fb_err_set(err, err_len, "trigger-needed callback was wrong");
+        return -1;
+    }
+    int32_t order_bad[4] = { 1, 2, 3, 3 }; // DefView, WorkerW, Own, Own
+    int32_t order_good[4] = { 1, 3, 3, 2 }; // DefView, Own, Own, WorkerW
+    if (frame_blood_order_out_of_place(4, (uint64_t)(uintptr_t)order_bad) != 1 ||
+        frame_blood_order_out_of_place(4, (uint64_t)(uintptr_t)order_good) != 0) {
+        fb_err_set(err, err_len, "order-guard callback was wrong");
+        return -1;
+    }
+    int32_t cover_records[12];
+    memset(cover_records, 0, sizeof(cover_records));
+    cover_records[0] = 0;
+    cover_records[1] = 0;
+    cover_records[2] = 600;
+    cover_records[3] = 560;
+    cover_records[6] = 600;
+    cover_records[7] = 0;
+    cover_records[8] = 1200;
+    cover_records[9] = 560;
+    int32_t cover_area[8] = { 0, 0, 1200, 600, 0, 0, 1200, 560 };
+    if (frame_blood_union_cover(2, (uint64_t)(uintptr_t)cover_records,
+                                (uint64_t)(uintptr_t)cover_area) != 1 ||
+        frame_blood_union_cover(1, (uint64_t)(uintptr_t)cover_records,
+                                (uint64_t)(uintptr_t)cover_area) != 0) {
+        fb_err_set(err, err_len, "union-cover callback was wrong");
+        return -1;
+    }
+    if (!probe_test_order_guard(err, err_len)) {
         return -1;
     }
 

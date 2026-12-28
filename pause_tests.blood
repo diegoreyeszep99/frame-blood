@@ -219,6 +219,106 @@ test "window on another monitor with negative coordinates does not pause" {
     assert window_cover(left_window, left_monitor, left_work, false, false) == .Fullscreen
 }
 
+test "union cover pauses for halves, thirds and quarters" {
+    let monitor = Rect { left: 0, top: 0, right: 1200, bottom: 600 }
+    let work = Rect { left: 0, top: 0, right: 1200, bottom: 560 }
+    let halves: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 600, bottom: 560 },
+        Rect { left: 600, top: 0, right: 1200, bottom: 560 },
+    ]
+    assert union_cover(halves.view_of(), monitor, work)
+    let thirds: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 400, bottom: 560 },
+        Rect { left: 400, top: 0, right: 800, bottom: 560 },
+        Rect { left: 800, top: 0, right: 1200, bottom: 560 },
+    ]
+    assert union_cover(thirds.view_of(), monitor, work)
+    let quarters: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 600, bottom: 280 },
+        Rect { left: 600, top: 0, right: 1200, bottom: 280 },
+        Rect { left: 0, top: 280, right: 600, bottom: 560 },
+        Rect { left: 600, top: 280, right: 1200, bottom: 560 },
+    ]
+    assert union_cover(quarters.view_of(), monitor, work)
+}
+
+test "union cover handles overlaps, an L shape with a hole and spanning windows" {
+    let monitor = Rect { left: 0, top: 0, right: 1200, bottom: 600 }
+    let work = Rect { left: 0, top: 0, right: 1200, bottom: 560 }
+    let overlapping: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 650, bottom: 560 },
+        Rect { left: 560, top: 0, right: 1200, bottom: 560 },
+    ]
+    assert union_cover(overlapping.view_of(), monitor, work)
+    // Three arms leave the middle-right hole uncovered.
+    let l_hole: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 300, bottom: 560 },
+        Rect { left: 300, top: 0, right: 1200, bottom: 220 },
+        Rect { left: 300, top: 340, right: 1200, bottom: 560 },
+    ]
+    assert !union_cover(l_hole.view_of(), monitor, work)
+    // One window spanning both monitors covers each work area on its own.
+    let left_monitor = Rect { left: -1200, top: 0, right: 0, bottom: 600 }
+    let left_work = Rect { left: -1200, top: 0, right: 0, bottom: 560 }
+    let spanning: Vec<Rect> = [
+        Rect { left: -1200, top: 0, right: 1200, bottom: 560 },
+    ]
+    assert union_cover(spanning.view_of(), left_monitor, left_work)
+    assert union_cover(spanning.view_of(), monitor, work)
+}
+
+test "union cover tolerates thin gaps and edges but not a noticeable strip" {
+    let monitor = Rect { left: 0, top: 0, right: 1000, bottom: 500 }
+    let work = Rect { left: 0, top: 0, right: 1000, bottom: 500 }
+    // A gap of 8 px is bridged by 4 px on each side; 9 px is not.
+    let gap8: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 496, bottom: 500 },
+        Rect { left: 504, top: 0, right: 1000, bottom: 500 },
+    ]
+    assert union_cover(gap8.view_of(), monitor, work)
+    let gap9: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 495, bottom: 500 },
+        Rect { left: 504, top: 0, right: 1000, bottom: 500 },
+    ]
+    assert !union_cover(gap9.view_of(), monitor, work)
+    // A 3 px strip at the work edge is tolerated; a 24 px strip is visible.
+    let edge3: Vec<Rect> = [Rect { left: 0, top: 0, right: 1000, bottom: 497 }]
+    assert union_cover(edge3.view_of(), monitor, work)
+    let strip: Vec<Rect> = [Rect { left: 0, top: 0, right: 976, bottom: 500 }]
+    assert !union_cover(strip.view_of(), monitor, work)
+}
+
+test "union cover handles negative coordinates and the live snapped pair" {
+    let monitor = Rect { left: -2560, top: 0, right: 0, bottom: 1440 }
+    let work = Rect { left: -2560, top: 0, right: 0, bottom: 1392 }
+    // GetWindowRect including invisible borders, as observed on the left monitor.
+    let observed: Vec<Rect> = [
+        Rect { left: -2567, top: 0, right: -1273, bottom: 1399 },
+        Rect { left: -1287, top: 0, right: 7, bottom: 1399 },
+    ]
+    assert union_cover(observed.view_of(), monitor, work)
+    // Work area with a 1399 bottom (40 px taskbar) is also covered.
+    let work2 = Rect { left: -2560, top: 0, right: 0, bottom: 1400 }
+    assert union_cover(observed.view_of(), monitor, work2)
+    // A single snapped half leaves the other half visible.
+    let one: Vec<Rect> = [Rect { left: -2560, top: 0, right: -1280, bottom: 1392 }]
+    assert !union_cover(one.view_of(), monitor, work)
+}
+
+test "union cover refuses many windows beyond the bound" {
+    let monitor = Rect { left: 0, top: 0, right: 1000, bottom: 500 }
+    let work = Rect { left: 0, top: 0, right: 1000, bottom: 500 }
+    let many: Vec<Rect> = []
+    let i: u64 = 0
+    while i < MAX_COVER_WINDOWS {
+        many.push(Rect { left: 0, top: 0, right: 1000, bottom: 500 })
+        i += 1
+    }
+    assert union_cover(many.view_of(), monitor, work)
+    many.push(Rect { left: 0, top: 0, right: 1000, bottom: 500 })
+    assert !union_cover(many.view_of(), monitor, work)
+}
+
 test "coverage tolerance matches upstream pixels" {
     let monitor = Rect { left: 0, top: 0, right: 1920, bottom: 1080 }
     assert rect_covers(monitor, Rect { left: -2, top: -2, right: 1922, bottom: 1082 }, 2)
