@@ -1,0 +1,59 @@
+namespace frame_blood
+
+priv fn facts(
+    progman: u64,
+    has_no_redirection_bitmap: bool,
+    defview: u64,
+    child_workerw: u64,
+    sibling_workerw: u64,
+) -> Facts {
+    Facts {
+        progman
+        has_no_redirection_bitmap
+        progman_child_defview: defview
+        progman_child_workerw: child_workerw
+        classic_sibling_workerw: sibling_workerw
+    }
+}
+
+test "24H2 raised desktop parents to Progman behind SHELLDLL_DefView" {
+    let target = select_target(facts(0x100, true, 0x200, 0, 0))
+    assert target == Target { mode: .RaisedDesktopProgmanChild, parent: 0x100, insert_after: 0x200 }
+}
+
+test "24H2 raised desktop is detected by child WorkerW without no-redirection flag" {
+    let target = select_target(facts(0x100, false, 0x200, 0x300, 0))
+    assert target == Target { mode: .RaisedDesktopProgmanChild, parent: 0x100, insert_after: 0x200 }
+}
+
+test "classic desktop parents to the sibling WorkerW" {
+    let target = select_target(facts(0x100, false, 0x200, 0, 0x400))
+    assert target == Target { mode: .ClassicWorkerWSibling, parent: 0x400, insert_after: 0 }
+}
+
+test "sibling WorkerW wins over a bare Progman DefView child" {
+    // Branch 1 needs no-redirection or a child WorkerW, so branch 2 (classic) runs first.
+    let target = select_target(facts(0x100, false, 0x200, 0, 0x400))
+    assert target.mode == .ClassicWorkerWSibling
+}
+
+test "Progman child WorkerW is used when SHELLDLL_DefView is missing" {
+    let target = select_target(facts(0x100, false, 0, 0x300, 0))
+    assert target == Target { mode: .ProgmanChildWorkerWFallback, parent: 0x300, insert_after: 0 }
+}
+
+test "direct Progman behind SHELLDLL_DefView when WorkerW did not spawn" {
+    // Windows 11 with animations disabled: Progman owns DefView, no WorkerW, no raised flag.
+    let target = select_target(facts(0x100, false, 0x200, 0, 0))
+    assert target == Target { mode: .RaisedDesktopProgmanChild, parent: 0x100, insert_after: 0x200 }
+}
+
+test "bare Progman falls back to direct Progman parent" {
+    let target = select_target(facts(0x100, false, 0, 0, 0))
+    assert target == Target { mode: .ProgmanChildWorkerWFallback, parent: 0x100, insert_after: 0 }
+}
+
+test "missing Progman selects no target" {
+    let target = select_target(facts(0, true, 0x200, 0x300, 0x400))
+    assert target == Target { mode: .NoTarget, parent: 0, insert_after: 0 }
+}

@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Decodes untrusted image files with size guards before any window exists.
+
+namespace frame_blood
+
+pub const MAX_FILE_BYTES: u64 = 134_217_728
+
+@derive(Copy)
+pub enum ImageError {
+    Empty
+    TooLarge
+    BadDimensions { w: u32, h: u32 }
+    Decode
+}
+
+pub fn file_size_ok(len: u64) -> bool {
+    len > 0 && len <= MAX_FILE_BYTES
+}
+
+pub fn decode_image(bytes: [u8]) -> image.Image fails { ImageError } {
+    let len = bytes.len()
+    if len == 0 {
+        fail ImageError.Empty
+    }
+    if !file_size_ok(len) {
+        fail ImageError.TooLarge
+    }
+    let caps = image.Caps { max_pixels: MAX_PIXELS, max_chunks: 4096 }
+    let header = image.inspect(bytes, caps) catch { err => { fail ImageError.Decode } }
+    if !dimensions_ok(header.w, header.h) {
+        fail ImageError.BadDimensions { w: header.w, h: header.h }
+    }
+    let decoded = image.decode(bytes, caps) catch { err => { fail ImageError.Decode } }
+    let expected = header.w.to_u64() * header.h.to_u64() * 4
+    if decoded.w != header.w || decoded.h != header.h || decoded.pixels.len() != expected {
+        fail ImageError.Decode
+    }
+    decoded
+}

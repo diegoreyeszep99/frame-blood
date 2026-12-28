@@ -1,0 +1,67 @@
+namespace frame_blood
+
+// Commands: version, help and the static image wallpaper.
+
+priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path>    Show a static image behind the desktop icons until Ctrl+C\n"
+
+priv const USAGE: str = "Usage: frame-blood [--version | --help | image <path>]\nRun 'frame-blood --help' for details.\n"
+
+pub enum Command {
+    Help
+    Version
+    Image(str)
+    Usage
+}
+
+pub fn parse(args: [str]) -> Command {
+    match args.len() {
+        1 => {
+            if args[0] == "--help" {
+                .Help
+            } else if args[0] == "--version" {
+                .Version
+            } else {
+                .Usage
+            }
+        },
+        2 => {
+            if args[0] == "image" && !args[1].is_empty() {
+                .Image(args[1].clone())
+            } else {
+                .Usage
+            }
+        },
+        _ => .Usage,
+    }
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } fails { std.sys.IoError } {
+    match parse(args) {
+        .Version => {
+            std.sys.Stdio.write_out("frame-blood 0.1.0\n")?
+            0
+        },
+        .Help => {
+            std.sys.Stdio.write_out(HELP)?
+            0
+        },
+        .Image(path) => show_image(path),
+        .Usage => {
+            std.sys.Stdio.write_err_bytes(USAGE)?
+            2
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    try {
+        provide { Desktop } {
+            run(std.os.args())?
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("frame-blood: failed to write output")
+            1
+        }
+    }
+}

@@ -1,0 +1,82 @@
+namespace frame_blood
+
+test "cover crop trims the sides of a wide image" {
+    assert cover_crop(400, 100, 100, 100) == Crop { x: 150, y: 0, w: 100, h: 100 }
+}
+
+test "cover crop trims the top and bottom of a tall image" {
+    assert cover_crop(100, 400, 100, 100) == Crop { x: 0, y: 150, w: 100, h: 100 }
+}
+
+test "cover crop keeps an equal aspect image whole" {
+    assert cover_crop(200, 100, 100, 50) == Crop { x: 0, y: 0, w: 200, h: 100 }
+}
+
+test "cover crop handles a 1-pixel image" {
+    assert cover_crop(1, 1, 1, 1) == Crop { x: 0, y: 0, w: 1, h: 1 }
+    assert cover_crop(1, 1, 16, 9) == Crop { x: 0, y: 0, w: 1, h: 1 }
+    assert cover_crop(16, 9, 1, 1) == Crop { x: 3, y: 0, w: 9, h: 9 }
+}
+
+test "cover crop handles an oversized image on a 1080p monitor" {
+    assert cover_crop(8000, 4000, 1920, 1080) == Crop { x: 444, y: 0, w: 7111, h: 4000 }
+}
+
+test "dimension limits reject zero, absurd and overflowing sizes" {
+    assert dimensions_ok(1, 1)
+    assert dimensions_ok(16384, 4096)
+    assert !dimensions_ok(0, 100)
+    assert !dimensions_ok(100, 0)
+    assert !dimensions_ok(16385, 1)
+    assert !dimensions_ok(1, 16385)
+    assert !dimensions_ok(16384, 4097)
+    assert !dimensions_ok(std.u32.MAX, std.u32.MAX)
+}
+
+test "scale cover keeps a solid 1-pixel image solid at the target size" {
+    let source = image.Image { w: 1, h: 1, pixels: [10, 20, 30, 255] }
+    let out = scale_cover(source, 3, 2)?
+    assert out.w == 3 && out.h == 2 && out.pixels.len() == 24
+    for i in 0..24u64 {
+        assert out.pixels[i] == [10u8, 20, 30, 255][i % 4]
+    }
+}
+
+test "scale cover crops a wide image before resizing" {
+    let source = image.Image {
+        w: 4
+        h: 1
+        pixels: [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ]
+    }
+    let out = scale_cover(source, 2, 1)?
+    assert out.w == 2 && out.h == 1 && out.pixels.len() == 8
+    // Center columns 1 and 2 are green and blue; columns 0 and 3 are cropped away.
+    assert out.pixels[1] > 200u8 && out.pixels[0] < 60u8 && out.pixels[2] < 60u8
+    assert out.pixels[6] > 200u8 && out.pixels[4] < 60u8 && out.pixels[5] < 60u8
+}
+
+test "scale cover preserves the four quadrants of a tiny image" {
+    let source = image.Image {
+        w: 2
+        h: 2
+        pixels: [
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ]
+    }
+    let out = scale_cover(source, 4, 4)?
+    assert out.w == 4 && out.h == 4 && out.pixels.len() == 64
+    // Top-left red
+    assert out.pixels[0] > 200u8 && out.pixels[1] < 60u8 && out.pixels[2] < 60u8
+    // Top-right green (last pixel of row 0)
+    let top_right: u64 = 3 * 4
+    assert out.pixels[top_right + 1] > 200u8 && out.pixels[top_right] < 60u8 && out.pixels[top_right + 2] < 60u8
+    // Bottom-left blue (first pixel of last row)
+    let bottom_left: u64 = 3 * 16
+    assert out.pixels[bottom_left + 2] > 200u8 && out.pixels[bottom_left] < 60u8 && out.pixels[bottom_left + 1] < 60u8
+    // Bottom-right white
+    let bottom_right: u64 = 3 * 16 + 3 * 4
+    assert out.pixels[bottom_right] > 200u8 && out.pixels[bottom_right + 1] > 200u8 && out.pixels[bottom_right + 2] > 200u8
+}

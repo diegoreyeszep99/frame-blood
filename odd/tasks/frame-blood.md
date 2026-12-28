@@ -1,0 +1,86 @@
+# frame-blood
+
+Port of [`aliumutidiz/frame-rust`](https://github.com/aliumutidiz/frame-rust) (live wallpaper engine) to Blood.
+Reference pinned at v3.5.0, commit `01f5067`. Upstream moves fast; we do not chase it.
+
+## Specs
+
+- **S1** Own project named `frame-blood`, moving frame-rust to Blood ("pasarlo a blodd-lgan se va a llamar frame-blood").
+- **S2** Open source under GPL-3.0-only ("lo quiero que esta abierto entonces no veo problema de usar GPL-3").
+- **S3** Improve parts while moving them where Blood allows it ("mejoras en partes que vas a pasar a blood mejor").
+  Rule: match upstream behavior first, improve second, with a measurement next to each performance claim.
+- **S4** (proposed) Windows 10/11 x86-64 only for now, delivered as small working slices, not a line-by-line port of ~133K lines.
+- **S5** Red and black identity that emphasizes "blood" ("el color tiene que ser asi como rojo con negro, hacineod enfasis a blood").
+  Applies to the logo, app icon, tray icon, settings window and README. Starting palette, to tune in T5:
+  background `#0B0B0C`, dark red `#8B0000` for fills and borders only, bright red `#E5383B` for text, focus and active state.
+  Errors need an icon and a label, because red alone already means "brand" here.
+
+### Out of scope for now
+
+Linux, Live2D, application (`.exe`) wallpapers, playlists, YouTube/streams, self-update, installer, translations.
+
+## Design
+
+| Area | Upstream | frame-blood | Reason |
+|---|---|---|---|
+| Desktop hosting | Win32 through `windows` crate | Same algorithm; flat Win32 calls and callbacks from Blood, COM in a thin C shim | T0: both work, but hand-counted vtable slots crash without compiler help |
+| Static images | WebView2 (a browser) on Windows | `pkg/image` decode, native paint | Improvement: no browser process for a picture |
+| Video, GIF | libmpv for video, WebView2 for GIF | libmpv for both | Flat C ABI, no COM; mpv also handles audio output |
+| Scene and texture parsers | `pkg`, `scene` crates | Pure Blood package with no FFI and `caps: []` | Improvement: untrusted downloads, fuzzed with `blood test --fuzz` |
+| Handles | RAII guards | `linear` types | Improvement: release exactly once, checked by the compiler |
+| Scene renderer | wgpu + naga, ~43K lines | wgpu-native through a C shim, small subset first | Largest risk; gated by T7 |
+| Scene scripts | QuickJS (rquickjs) | QuickJS C library, only if scenes ship | Workshop scripts are JavaScript, so Lua is not a substitute |
+| Web wallpapers | wry + WebView2 | WebView2 through a C shim | COM-heavy |
+| Settings UI | WebView2 UI | `pkg/ui` | Already has a Win32/D3D12 host |
+| Processes | Manager + one worker per monitor | Same | A crash in a wallpaper does not kill the manager |
+
+### Traps to carry over from upstream
+
+- Create the window top-level, then `SetParent`. Creating it as a child directly fails on Windows 11 24H2.
+- 24H2 parents to `Progman` behind `SHELLDLL_DefView`; older builds parent to the sibling `WorkerW`.
+- The wallpaper window shares input with Explorer: a blocked message pump freezes desktop clicks.
+- Explorer restart (`TaskbarCreated`) destroys the desktop hierarchy; windows must be reattached or recreated.
+- Keep the video window visible when attaching mpv, set `stop-screensaver=no`, and drop players before their window.
+
+## Tasks
+
+- [ ] **T0** (S1) Probe Blood on Windows: callbacks, COM vtables, C shim, GUI executable, build times. Throwaway code.
+- [x] **T1** (S1, S2) Repo skeleton: git, `LICENSE` (GPL-3.0-only), README with attribution and "modified port" notice, `package.blood`, passing `blood test`.
+- [ ] **T2** (S1, S3) `frame-blood image.png`: static image behind the desktop icons on one monitor.
+  Accept: icons stay on top and clickable; survives an Explorer restart; clean exit restores the desktop.
+- [ ] **T3** (S1, S3) `frame-blood video.mp4`: looping video and GIF through libmpv.
+  Accept: runs one hour without memory growth; RAM, CPU and GPU measured against upstream on the same file and machine.
+- [ ] **T4** (S1) Daily use: all monitors, DPI, hotplug, pause on fullscreen, lock and battery.
+- [ ] **T5** (S1, S3, S5) Manager: tray icon, minimal `pkg/ui` window, library, start with Windows, worker supervision.
+  **First usable release.**
+- [ ] **T6** (S1, S3) Parsers: `.pkg`, `.tex` (LZ4, DXT1/3/5), `project.json`, `scene.json`.
+  Accept: upstream's synthetic test cases ported, output compared with upstream on real files, fuzzed without crashes.
+- [ ] **T7** (S1) Scene gate: render one simple scene (image layers, one effect) with wgpu-native.
+  Must settle how Wallpaper Engine shaders reach WGSL without naga in Blood. Go/no-go for T8.
+- [ ] **T8** (S1) Scenes by feature: effects, particles, text, puppets, scripts. Split into its own document if T7 passes.
+- [ ] **T9** (S1) Web wallpapers through WebView2.
+
+Tests first for pure logic (target selection, geometry, pause policy, parsers). Desktop behavior needs a manual checklist.
+Risk review on T2, T3, T5 (autostart), T6 and T9.
+
+## Log
+
+- **L1** Original request: "Quiero hacer un proyecto propio, podemos pasar que es frame-rustr y armar el plan para pasarlo a blodd-lgan se va a llamar frame-blood"
+- **L2** No repository named `frame-rustr` was found. Identified as `aliumutidiz/frame-rust`; stated to the user, who did not object.
+- **L3** User chose open source and GPL-3. Upstream is GPL-3.0-only, so this project uses the same version.
+- **L4** User welcomed improvements in the ported parts. See S3.
+- **L5** Upstream map read from source, not built. No binary fixtures are committed upstream, only synthetic builders inside tests.
+- **L6** Blood 0.0.25 findings, read from docs and source and not yet run: C callbacks (`@c_fn`), function pointer calls (`@indirect`), C shims through `c_sources`. Missing: video decoding, audio output, JavaScript engine, BC texture codecs, tray icon. `pkg/ui` cannot reparent its windows, so wallpapers need their own window code. Windows support is experimental and Blood is pre-alpha: pin the version.
+- **L7** User asked for a red and black identity as the project's distinctive look. See S5.
+- **L8** User approved the plan and scope (S4 included). T1 starts now; T2 waits for the T0 result.
+- **L9** T0 observed: flat Win32 calls, `EnumWindows` with a Blood callback, DXGI COM through `@indirect`, and the same COM call through a C shim all work. Decision: mix (see Design). Not run: GUI subsystem build, exe size, build times. T0 stays open for those.
+- **L10** Antivirus: the user reported a Kaspersky detection; its name and path are not known yet. During T0, `ref.exe` and its copy `cref.exe` (throwaway clang builds) were denied execution and later disappeared, and PowerShell launches were denied for a while. No builds or runs until this is settled. No exclusions or workarounds.
+- **L11** Release concern from L10: unsigned binaries that attach to the desktop and start with Windows are likely to be flagged. Decide on code signing and vendor false-positive reports before T5 ships.
+- **L13** User could not find the Kaspersky alert and chose to continue. Builds resume. Rule: stop at the first antivirus block; never copy, rename, retry or exclude. T2 is not run on the real desktop until the user is told.
+- **L14** T2 implemented and reviewed (risk and quality), uncommitted. Reported by the worker: 35 tests pass, check, lint and build clean; the user's 2560x1440 JPEG decodes and scales without a window in 0.36 s. T0 leftovers: exe 1.1 MB, cold build 16 s, warm 8 s, `blood test` 10 s. GUI subsystem build still not run.
+- **L15** T2 stays open until the user's live run on Windows build 26300 (26H2, raised desktop path expected). Check: picture behind icons, icons clickable, colors and orientation right, Ctrl+C restores the desktop, then Explorer restart as a separate test.
+- **L16** Open question: Explorer recovery no longer sends `0x052C`. On older classic desktops it may fall back to `Progman` instead of a new `WorkerW`. Untested.
+- **L17** First live run (build 26300, two monitors): nothing visible. Observed from outside the process: the window is a visible child of `Progman`, directly behind `SHELLDLL_DefView`, right size, alpha 255, and its own DC holds the correct pixels. DWM does not show a GDI-painted layered child there. Upstream only tested that style on a synthetic host and ships DirectComposition. Decision: replace GDI painting with a DirectComposition surface (as in upstream `still_frame.rs`) and drop the GDI path.
+- **L18** GDI replaced with a DirectComposition surface (hand-written vtables, slots checked against `dcomp.h`). Second live run: the user confirmed the picture is visible. Measured while showing it: 42 MB working set, 19 MB private, no CPU time added between two samples. No screenshot: the capture tool was paused. First run also left no window behind after Ctrl+C. Still open for T2: icon clicks confirmed by the user, and Explorer restart.
+- **L19** The second live run stopped on Ctrl+Break with exit code 0. The user approved the initial local commit and asked to compare frame-blood, frame-rust and Wallpaper Engine during T3: same file, same machine, one at a time, all processes of each program added up.
+- **L12** T1 delivered, uncommitted. Reported by the worker: 4 tests pass, check and lint clean, exe exit codes correct.

@@ -1,0 +1,19 @@
+Package {
+    name: "frame-blood"
+    version: "0.1.0"
+    entry: "frame_blood.main"
+    toolchain: "0.0.25"
+    windows: Windows {
+        product: "frame-blood"
+        description: "Live wallpaper engine for Windows, written in Blood"
+        copyright: "Copyright (C) 2026 frame-blood contributors. GPL-3.0-only. Modified port of frame-rust."
+    }
+    deps: [Dep { name: "image", source: .Blood }]
+    ffi: .Some { value: Ffi {
+        symbols: ["fb_primary_monitor", "fb_run", "fb_test_composition", "frame_blood_select_target"]
+        windows: Link {
+            c_sources: ["desktop.c"]
+            libs: ["user32", "d3d11", "dxgi", "dcomp"]
+        }
+    } }
+}

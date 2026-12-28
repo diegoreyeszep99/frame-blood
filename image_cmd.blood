@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Static image wallpaper command: decode/scale first, then hand the pixels to the Win32 shim.
+
+namespace frame_blood
+
+extern service Desktop {
+    fn primary_monitor(@ptr mut out: [i32]) -> i32 = "fb_primary_monitor"
+    fn run_host(pixels: [u8], w: u32, h: u32, left: i32, top: i32, mon_w: u32, mon_h: u32, mut err: [u8]) -> i32 = "fb_run"
+    fn test_composition(pixels: [u8], w: u32, h: u32, mut err: [u8]) -> i32 = "fb_test_composition"
+}
+
+@c_fn("frame_blood_select_target")
+fn select_target_cb(
+    progman: u64,
+    has_no_redirection_bitmap: u64,
+    progman_child_defview: u64,
+    progman_child_workerw: u64,
+    classic_sibling_workerw: u64,
+    out: u64,
+) -> i32 {
+    if out == 0 {
+        return 0
+    }
+    let target = select_target(Facts {
+        progman
+        has_no_redirection_bitmap: has_no_redirection_bitmap != 0
+        progman_child_defview
+        progman_child_workerw
+        classic_sibling_workerw
+    })
+    provide { std.Unsafe } {
+        let parent_ptr = std.ffi.MutPtr<u64>.from_raw(out)
+        parent_ptr.write(target.parent)
+        let insert_ptr = std.ffi.MutPtr<u64>.from_raw(out + 8)
+        insert_ptr.write(target.insert_after)
+    }
+    match target.mode {
+        .NoTarget => 0,
+        .RaisedDesktopProgmanChild => 1,
+        .ClassicWorkerWSibling => 2,
+        .ProgmanChildWorkerWFallback => 3,
+    }
+}
+
+priv fn report_image_error(path: str, err: ImageError) needs { std.sys.Stdio } {
+    match err {
+        .BadDimensions { w: _, h: _ } => std.sys.Stdio.eprintln("frame-blood: image '$path' has invalid dimensions"),
+        .Empty => std.sys.Stdio.eprintln("frame-blood: cannot decode image '$path'"),
+        .TooLarge => std.sys.Stdio.eprintln("frame-blood: image '$path' is too large"),
+        .Decode => std.sys.Stdio.eprintln("frame-blood: cannot decode image '$path'"),
+    }
+}
+
+priv fn c_message(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 {
+        n += 1
+    }
+    std.text.from_utf8_slice(buf[0..n]) ?? "the Windows host failed"
+}
+
+/// Shows a static image behind the desktop icons until Ctrl+C or console close.
+pub fn show_image(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("frame-blood: cannot read image '$path'")
+            return 1
+        }
+    }
+    let decoded = decode_image(bytes) catch {
+        err => {
+            report_image_error(path, err)
+            return 1
+        }
+    }
+
+    let monitor: Vec<i32> = std.Vec.filled(4, 0)
+    let query = Desktop.primary_monitor(mut monitor.view_of_mut())
+    if query != 0 {
+        std.sys.Stdio.eprintln("frame-blood: cannot query the primary monitor")
+        return 1
+    }
+    let left = monitor[0]
+    let top = monitor[1]
+    if monitor[2] <= 0 || monitor[3] <= 0 {
+        std.sys.Stdio.eprintln("frame-blood: primary monitor has invalid dimensions")
+        return 1
+    }
+    let mon_w = monitor[2].to_u32()
+    let mon_h = monitor[3].to_u32()
+    if !dimensions_ok(mon_w, mon_h) {
+        std.sys.Stdio.eprintln("frame-blood: primary monitor has invalid dimensions")
+        return 1
+    }
+
+    let fitted = scale_cover(decoded, mon_w, mon_h) catch {
+        err => {
+            std.sys.Stdio.eprintln("frame-blood: cannot scale image '$path'")
+            return 1
+        }
+    }
+
+    let message: Vec<u8> = std.Vec.filled(256, 0)
+    let rc = Desktop.run_host(
+        fitted.pixels.view_of(),
+        mon_w,
+        mon_h,
+        left,
+        top,
+        mon_w,
+        mon_h,
+        mut message.view_of_mut(),
+    )
+    if rc != 0 {
+        let text = c_message(message.view_of())
+        std.sys.Stdio.eprintln("frame-blood: $text")
+        return 1
+    }
+    0
+}

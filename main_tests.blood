@@ -1,0 +1,59 @@
+namespace frame_blood
+
+test "version prints the version and exits zero" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        assert run(["--version"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "help prints help and exits zero" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        assert run(["--help"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path>    Show a static image behind the desktop icons until Ctrl+C\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "no arguments prints usage on stderr and exits non-zero" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        assert run([])? == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path>]\nRun 'frame-blood --help' for details.\n"
+    }
+}
+
+test "unknown argument prints usage on stderr and exits non-zero" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        assert run(["--bogus"])? == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path>]\nRun 'frame-blood --help' for details.\n"
+    }
+}
+
+test "parse accepts an image path" {
+    let cmd = parse(["image", "picture.png"])
+    match cmd {
+        .Image(path) => assert path == "picture.png",
+        _ => assert false,
+    }
+}
+
+test "parse rejects image without a path or with extra arguments" {
+    let missing = parse(["image"])
+    let extra = parse(["image", "a.png", "b.png"])
+    let empty = parse(["image", ""])
+    match missing {
+        .Usage => assert true,
+        _ => assert false,
+    }
+    match extra {
+        .Usage => assert true,
+        _ => assert false,
+    }
+    match empty {
+        .Usage => assert true,
+        _ => assert false,
+    }
+}
