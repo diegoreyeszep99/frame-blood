@@ -10,10 +10,10 @@ Package {
     }
     deps: [Dep { name: "image", source: .Blood }]
     ffi: .Some { value: Ffi {
-        symbols: ["fb_primary_monitor", "fb_run", "fb_run_video", "fb_test_composition", "fb_test_video", "fb_test_missing_dll", "frame_blood_select_target"]
+        symbols: ["fb_primary_monitor", "fb_run", "fb_run_video", "fb_test_composition", "fb_test_video", "fb_test_missing_dll", "fb_test_pause", "frame_blood_select_target", "frame_blood_window_cover", "frame_blood_pause_step"]
         windows: Link {
             c_sources: ["desktop.c", "picture.c", "mpv.c", "probe.c"]
-            libs: ["user32", "d3d11", "dxgi", "dcomp"]
+            libs: ["user32", "d3d11", "dxgi", "dcomp", "dwmapi", "wtsapi32", "psapi"]
         }
     } }
 }

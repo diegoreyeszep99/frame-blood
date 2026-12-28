@@ -6,10 +6,11 @@ namespace frame_blood
 extern service Desktop {
     fn primary_monitor(@ptr mut out: [i32]) -> i32 = "fb_primary_monitor"
     fn run_host(pixels: [u8], w: u32, h: u32, left: i32, top: i32, mon_w: u32, mon_h: u32, mut err: [u8]) -> i32 = "fb_run"
-    fn run_video(path: [u8], volume: u32, sound: u32, left: i32, top: i32, mon_w: u32, mon_h: u32, mut err: [u8]) -> i32 = "fb_run_video"
+    fn run_video(path: [u8], volume: u32, sound: u32, pause: u32, left: i32, top: i32, mon_w: u32, mon_h: u32, mut err: [u8]) -> i32 = "fb_run_video"
     fn test_composition(pixels: [u8], w: u32, h: u32, mut err: [u8]) -> i32 = "fb_test_composition"
     fn test_video(path: [u8], run_ms: u32, mut report: [u8], mut err: [u8]) -> i32 = "fb_test_video"
     fn test_missing_dll(mut err: [u8]) -> i32 = "fb_test_missing_dll"
+    fn test_pause(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_pause"
 }
 
 @c_fn("frame_blood_select_target")
@@ -43,6 +44,82 @@ fn select_target_cb(
         .ClassicWorkerWSibling => 2,
         .ProgmanChildWorkerWFallback => 3,
     }
+}
+
+@c_fn("frame_blood_window_cover")
+fn window_cover_cb(data: u64) -> i32 {
+    if data == 0 {
+        return 0
+    }
+    let result: i32 = 0
+    provide { std.Unsafe } {
+        let p = std.ffi.Ptr<i32>.from_raw(data)
+        let monitor = Rect {
+            left: p.read_at(0)
+            top: p.read_at(1)
+            right: p.read_at(2)
+            bottom: p.read_at(3)
+        }
+        let work = Rect {
+            left: p.read_at(4)
+            top: p.read_at(5)
+            right: p.read_at(6)
+            bottom: p.read_at(7)
+        }
+        let window = Rect {
+            left: p.read_at(8)
+            top: p.read_at(9)
+            right: p.read_at(10)
+            bottom: p.read_at(11)
+        }
+        let cover = window_cover(window, monitor, work, p.read_at(12) != 0, p.read_at(13) != 0)
+        result = match cover {
+            .None => 0,
+            .WorkArea => 1,
+            .Fullscreen => 2,
+        }
+    }
+    result
+}
+
+@c_fn("frame_blood_pause_step")
+fn pause_step_cb(
+    fullscreen: u64,
+    maximized: u64,
+    session_locked: u64,
+    battery_saver: u64,
+    dt_ms: u64,
+    state: u64,
+) -> i32 {
+    if state == 0 {
+        return 0
+    }
+    let action_code: i32 = 0
+    provide { std.Unsafe } {
+        let p = std.ffi.MutPtr<u64>.from_raw(state)
+        let mode = if p.read_at(0) == 1 { PauseMode.Paused } else { PauseMode.Playing }
+        let prev = PauseState { mode, clear_ms: p.read_at(1) }
+        let step = decide_pause(
+            PauseFacts {
+                fullscreen: fullscreen != 0
+                maximized: maximized != 0
+                session_locked: session_locked != 0
+                battery_saver: battery_saver != 0
+            },
+            prev,
+            dt_ms,
+        )
+        p.write_at(0, match step.state.mode {
+            .Playing => 0,
+            .Paused => 1,
+        })
+        p.write_at(1, step.state.clear_ms)
+        action_code = match step.action {
+            .Play => 0,
+            .Pause => 1,
+        }
+    }
+    action_code
 }
 
 priv fn c_message(buf: [u8]) -> str {

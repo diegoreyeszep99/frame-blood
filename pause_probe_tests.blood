@@ -1,0 +1,26 @@
+namespace frame_blood
+
+// Runs the hidden-window libmpv probe when the reference clip is available.
+// Set FRAME_BLOOD_TEST_CLIP to a local video file; the test is skipped otherwise.
+test "hidden window pause probe uses libmpv and keeps the player while paused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Desktop } {
+        let clip = std.sys.Env.var("FRAME_BLOOD_TEST_CLIP")
+        if clip is .Some(candidate) {
+            let present = std.sys.Fs.exists(candidate) catch {
+                std.sys.IoError { .. } => false
+            }
+            if present {
+                let bytes = std.bytes.of_str(candidate)
+                let report: Vec<u8> = std.Vec.filled(512, 0)
+                let message: Vec<u8> = std.Vec.filled(512, 0)
+                let rc = Desktop.test_pause(bytes.view_of(), mut report.view_of_mut(), mut message.view_of_mut())
+                assert rc == 0
+                assert c_message(report.view_of()).contains("teardown=paused")
+            } else {
+                assert !present
+            }
+        } else {
+            assert clip is .None
+        }
+    }
+}
