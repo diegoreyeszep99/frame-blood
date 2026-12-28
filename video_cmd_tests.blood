@@ -17,9 +17,26 @@ test "video defaults to muted with volume 50 and automatic pause on" {
             assert req.volume == 50
             assert !req.sound
             assert req.pause
+            assert req.monitor == .All
         },
         .Err(_) => assert false,
     }
+}
+
+test "video --monitor accepts all, primary and numbers in any position" {
+    match parse_video_args(["video", "clip.mp4", "--monitor", "primary"]) {
+        .Ok(req) => assert req.monitor == .Primary,
+        .Err(_) => assert false,
+    }
+    match parse_video_args(["video", "--monitor", "all", "clip.mp4", "--monitor", "2"]) {
+        .Ok(req) => {
+            assert req.path == "clip.mp4"
+            assert req.monitor == .Number(2)
+        },
+        .Err(_) => assert false,
+    }
+    assert video_error(["video", "clip.mp4", "--monitor", "left"]) == "invalid --monitor 'left' (use all, primary or a number from 1)"
+    assert video_error(["video", "clip.mp4", "--monitor"]) == "missing value for --monitor (use all, primary or a number)"
 }
 
 test "video --no-pause disables automatic pause in any position" {
