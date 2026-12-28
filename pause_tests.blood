@@ -54,10 +54,10 @@ test "covered monitor stops presenting while another keeps playing" {
     let m1 = decide_monitor_cover(false, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
     assert m0.covered && !m0.present
     assert !m1.covered && m1.present
-    let flags: Vec<bool> = [m0.covered, m1.covered]
-    assert !all_monitors_covered(flags.view_of())
+    let all_covered = m0.covered && m1.covered
+    assert !all_covered
     let global = decide_pause(
-        PauseFacts { fullscreen: all_monitors_covered(flags.view_of()), maximized: false, session_locked: false, battery_saver: false },
+        PauseFacts { fullscreen: all_covered, maximized: false, session_locked: false, battery_saver: false },
         pause_state(.Playing, 0),
         1000,
     )
@@ -68,8 +68,7 @@ test "all monitors covered pauses decoding and releases after thirty seconds" {
     let m0 = decide_monitor_cover(true, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
     let m1 = decide_monitor_cover(true, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
     assert m0.covered && m1.covered
-    let flags: Vec<bool> = [m0.covered, m1.covered]
-    assert all_monitors_covered(flags.view_of())
+    assert m0.covered && m1.covered
     let all_cause = PauseFacts { fullscreen: true, maximized: false, session_locked: false, battery_saver: false }
     let first = decide_pause(all_cause, pause_state(.Playing, 0), 1000)
     assert first.action == .Pause && first.state.mode == .Paused
@@ -84,16 +83,14 @@ test "a covered monitor rejoins after the clear hold while the other plays" {
     assert first.covered && !first.present && first.clear_ms == 1000
     let second = decide_monitor_cover(false, MonitorPauseState { covered: first.covered, clear_ms: first.clear_ms }, 600)
     assert !second.covered && second.present
-    let flags: Vec<bool> = [second.covered, false]
-    assert !all_monitors_covered(flags.view_of())
+    assert !(second.covered && false)
 }
 
 test "session lock or battery makes every monitor covered" {
     let locked_now = true
     let m0 = decide_monitor_cover(locked_now, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
     let m1 = decide_monitor_cover(locked_now, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
-    let flags: Vec<bool> = [m0.covered, m1.covered]
-    assert all_monitors_covered(flags.view_of())
+    assert m0.covered && m1.covered
 }
 
 test "pause policy releases after thirty seconds of continuous pause" {

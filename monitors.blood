@@ -159,13 +159,24 @@ pub fn select_monitor_indices(monitors: [Monitor], choice: MonitorChoice) -> Res
     }
 }
 
-priv fn select_monitors(monitors: [Monitor], choice: MonitorChoice) -> Result<Vec<Monitor>, MonitorSelectError> {
-    let indices = select_monitor_indices(monitors, choice)?
-    let out: Vec<Monitor> = []
-    for i in 0..indices.len() {
-        out.push(monitors[indices[i]])
+/// Primary monitor index for the libmpv fallback; without a primary flag it
+/// falls back to the first monitor in the stable order.
+pub fn primary_monitor_index(monitors: [Monitor]) -> Option<u64> {
+    match select_monitor_indices(monitors, .Primary) {
+        .Ok(indices) => {
+            if indices.len() > 0 {
+                return .Some(indices[0])
+            }
+            .None
+        },
+        .Err(_) => {
+            let order = sort_monitor_indices(monitors)
+            if order.len() > 0 {
+                return .Some(order[0])
+            }
+            .None
+        },
     }
-    .Ok(out)
 }
 
 pub fn format_monitor_list(monitors: [Monitor]) -> str {

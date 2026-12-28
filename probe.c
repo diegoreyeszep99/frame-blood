@@ -3,7 +3,7 @@
 // composition and libmpv playback on a hidden, unparented top-level window of our
 // own. Success here never proves visibility on the user's desktop.
 
-#include "fb_internal.h"
+#include "host_internal.h"
 #include <psapi.h>
 #include <string.h>
 
@@ -1428,9 +1428,11 @@ int32_t fb_test_mf_multi(const uint8_t *path, size_t path_len,
     int opened = 0;
     int ok = 0;
     int crop1_ok = 0, crop2_ok = 0;
+    int local_failure_ok = 0, pending_ok = 0;
     int covered_ok = 0, rejoin_ok = 0, released_ok = 0, resumed_ok = 0;
     int added_ok = 0, removed_ok = 0, stops_ok = 0;
     uint64_t f1 = 0, f2 = 0, f3 = 0;
+    uint64_t t0 = 0;
 
     memset(specs, 0, sizeof(specs));
     specs[0].id = 1;
@@ -1483,6 +1485,42 @@ int32_t fb_test_mf_multi(const uint8_t *path, size_t path_len,
         fb_err_set(err, err_len, "both targets did not advance from one decoder");
         goto done;
     }
+
+    // Inject one output failure: target 2 drops locally while target 1 advances.
+    uint64_t f1_before_fail = st1.frames;
+    fb_mf_test_fail_target(2, 1);
+    if (!probe_pump_video_ms(300, &ev, err, err_len)) {
+        goto done;
+    }
+    memset(&st1, 0, sizeof(st1));
+    memset(&st2, 0, sizeof(st2));
+    if (!probe_mf_target_frames(1, &st1) || st1.frames <= f1_before_fail ||
+        probe_mf_target_frames(2, &st2)) {
+        fb_err_set(err, err_len, "one failed output stopped the surviving output");
+        goto done;
+    }
+    uint64_t f1_before_retry = st1.frames;
+    if (!fb_mf_set_targets(specs, 2) || !fb_mf_wait_targets(1000)) {
+        fb_err_set(err, err_len, "failed output retry target update did not apply");
+        goto done;
+    }
+    t0 = GetTickCount64();
+    for (;;) {
+        memset(&st1, 0, sizeof(st1));
+        memset(&st2, 0, sizeof(st2));
+        if (probe_mf_target_frames(1, &st1) && probe_mf_target_frames(2, &st2) &&
+            st1.frames > f1_before_retry && st2.frames > 0) {
+            break;
+        }
+        if (GetTickCount64() - t0 >= 3000) {
+            fb_err_set(err, err_len, "failed output did not recover on retry");
+            goto done;
+        }
+        if (!probe_pump_video_ms(20, &ev, err, err_len)) {
+            goto done;
+        }
+    }
+    local_failure_ok = 1;
 
     // One covered target stops presenting while the other keeps playing.
     specs[0].present = 0;
@@ -1561,7 +1599,7 @@ int32_t fb_test_mf_multi(const uint8_t *path, size_t path_len,
         fb_err_set(err, err_len, "could not release paused Media Foundation player");
         goto done;
     }
-    uint64_t t0 = GetTickCount64();
+    t0 = GetTickCount64();
     for (;;) {
         if (!probe_pump_video(&ev, err, err_len)) {
             goto done;
@@ -1613,6 +1651,8 @@ int32_t fb_test_mf_multi(const uint8_t *path, size_t path_len,
     resumed_ok = 1;
 
     // Remove one target and add another during playback on the same decoder.
+    // Hold the playback thread longer than the old 1 s UI wait and verify the
+    // pending window survives until playback confirms the new target epoch.
     fb_mf_get_stats(&gst);
     uint64_t frames_before_change = gst.frames;
     if (!probe_mf_target_frames(2, &st2)) {
@@ -1631,10 +1671,62 @@ int32_t fb_test_mf_multi(const uint8_t *path, size_t path_len,
     next_specs[1].width = 1920;
     next_specs[1].height = 1080;
     next_specs[1].present = 1;
-    if (!fb_mf_set_targets(next_specs, 2) || !fb_mf_wait_targets(1000)) {
-        fb_err_set(err, err_len, "target remove/add update did not apply");
+    fb_mf_test_hold_targets(2200);
+    FbTarget removed_target;
+    memset(&removed_target, 0, sizeof(removed_target));
+    removed_target.active = 1;
+    removed_target.id = 1;
+    removed_target.hwnd = hwnd1;
+    removed_target.width = 2560;
+    removed_target.height = 1440;
+    removed_target.present = 1;
+    layout_defer_removal(&removed_target);
+    if (!fb_mf_set_targets(next_specs, 2)) {
+        fb_err_set(err, err_len, "target remove/add update failed");
         goto done;
     }
+    layout_finish_pending_removals();
+    uint64_t hold_start = GetTickCount64();
+    for (;;) {
+        if (!probe_pump_video_ms(25, &ev, err, err_len)) {
+            goto done;
+        }
+        if (GetTickCount64() - hold_start >= 1100) {
+            break;
+        }
+    }
+    if (!IsWindow(hwnd1)) {
+        fb_err_set(err, err_len, "held target removal destroyed the pending window");
+        goto done;
+    }
+    if (IsWindowVisible(hwnd1)) {
+        fb_err_set(err, err_len, "held target removal left the pending window visible");
+        goto done;
+    }
+    if (layout_pending_count() <= 0) {
+        fb_err_set(err, err_len, "held target removal did not keep pending state");
+        goto done;
+    }
+    if (fb_mf_targets_applied()) {
+        fb_err_set(err, err_len, "held target update applied before the hold ended");
+        goto done;
+    }
+    t0 = GetTickCount64();
+    while (!fb_mf_targets_applied()) {
+        if (!probe_pump_video_ms(20, &ev, err, err_len)) {
+            goto done;
+        }
+        if (GetTickCount64() - t0 >= 5000) {
+            fb_err_set(err, err_len, "held target update never applied");
+            goto done;
+        }
+    }
+    layout_finish_pending_removals();
+    if (layout_pending_count() != 0 || IsWindow(hwnd1)) {
+        fb_err_set(err, err_len, "pending removal did not finish after playback confirmation");
+        goto done;
+    }
+    pending_ok = 1;
     t0 = GetTickCount64();
     for (;;) {
         memset(&st3, 0, sizeof(st3));
@@ -1765,6 +1857,8 @@ int32_t fb_test_mf_multi(const uint8_t *path, size_t path_len,
         probe_append_kv_u32(report, report_len, &at, " f3=", (unsigned long)f3);
         fb_err_append(report, report_len, &at, crop1_ok ? " crop1=yes" : " crop1=no");
         fb_err_append(report, report_len, &at, crop2_ok ? " crop2=yes" : " crop2=no");
+        fb_err_append(report, report_len, &at, local_failure_ok ? " failure=local" : " failure=no");
+        fb_err_append(report, report_len, &at, pending_ok ? " pending=yes" : " pending=no");
         fb_err_append(report, report_len, &at, covered_ok ? " covered=yes" : " covered=no");
         fb_err_append(report, report_len, &at, rejoin_ok ? " rejoin=yes" : " rejoin=no");
         fb_err_append(report, report_len, &at, released_ok ? " released=yes" : " released=no");
@@ -1779,6 +1873,7 @@ done:
     if (opened) {
         fb_mf_close();
     }
+    layout_discard_pending();
     if (hwnd1) {
         probe_destroy_window(hwnd1, cls1);
     }
@@ -1800,6 +1895,9 @@ extern int32_t frame_blood_monitor_diff(uint64_t old_count, uint64_t old_facts,
                                         uint64_t out_added, uint64_t out_counts);
 extern int32_t frame_blood_monitor_pause(uint64_t covered_now, uint64_t prev_covered,
                                          uint64_t clear_ms, uint64_t dt_ms, uint64_t out);
+extern int32_t frame_blood_primary_monitor_index(uint64_t count, uint64_t facts);
+extern int32_t frame_blood_cover_crop(uint64_t src_w, uint64_t src_h, uint64_t dst_w,
+                                      uint64_t dst_h, uint64_t out);
 extern int64_t frame_blood_image_scale(uint64_t src_ptr, uint64_t src_len,
                                        uint64_t src_w, uint64_t src_h,
                                        uint64_t dst_w, uint64_t dst_h,
@@ -1850,6 +1948,24 @@ int32_t fb_test_callbacks(uint8_t *report, size_t report_len, uint8_t *err, size
                                          (uint64_t)(uintptr_t)msg, sizeof(msg));
     if (one != 1 || out[0] != 0) {
         fb_err_set(err, err_len, "primary monitor callback was wrong");
+        return -1;
+    }
+    if (frame_blood_primary_monitor_index(2, (uint64_t)(uintptr_t)facts) != 0) {
+        fb_err_set(err, err_len, "primary monitor index callback was wrong");
+        return -1;
+    }
+    int32_t no_primary[20];
+    memset(no_primary, 0, sizeof(no_primary));
+    probe_pack_fact(&no_primary[0], 0x0001000200030004ull, 0, 0, 2560, 1440, 96, 0);
+    probe_pack_fact(&no_primary[10], 0x123456789ull, -2560, 0, 1920, 1080, 120, 0);
+    if (frame_blood_primary_monitor_index(2, (uint64_t)(uintptr_t)no_primary) != 1) {
+        fb_err_set(err, err_len, "primary monitor fallback callback was wrong");
+        return -1;
+    }
+    uint64_t crop[4] = { 99, 99, 99, 99 };
+    if (frame_blood_cover_crop(2560, 1440, 1600, 1200, (uint64_t)(uintptr_t)crop) != 1 ||
+        crop[0] != 320 || crop[1] != 0 || crop[2] != 1920 || crop[3] != 1440) {
+        fb_err_set(err, err_len, "video cover crop callback was wrong");
         return -1;
     }
 

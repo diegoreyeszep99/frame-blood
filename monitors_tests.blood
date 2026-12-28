@@ -35,32 +35,30 @@ test "monitors sort left to right with primary on the right" {
 
 test "monitor selection all primary and number use the stable order" {
     let list = two_monitors()
-    let all = select_monitors(list.view_of(), .All)?
+    let all = select_monitor_indices(list.view_of(), .All)?
     assert all.len() == 2
-    assert all[0].id == 1
-    assert all[1].id == 2
-    let primary = select_monitors(list.view_of(), .Primary)?
+    assert all[0] == 1 && list[all[0]].id == 1
+    assert all[1] == 0 && list[all[1]].id == 2
+    let primary = select_monitor_indices(list.view_of(), .Primary)?
     assert primary.len() == 1
-    assert primary[0].id == 2
-    let first = select_monitors(list.view_of(), .Number(1))?
-    assert first.len() == 1
-    assert first[0].id == 1
-    let second = select_monitors(list.view_of(), .Number(2))?
-    assert second.len() == 1
-    assert second[0].id == 2
+    assert primary[0] == 0 && list[primary[0]].id == 2
+    let first = select_monitor_indices(list.view_of(), .Number(1))?
+    assert first.len() == 1 && first[0] == 1 && list[first[0]].id == 1
+    let second = select_monitor_indices(list.view_of(), .Number(2))?
+    assert second.len() == 1 && second[0] == 0 && list[second[0]].id == 2
 }
 
 test "invalid monitor number lists the monitors that exist" {
     let list = two_monitors()
-    let bad = select_monitors(list.view_of(), .Number(3))
+    let bad = select_monitor_indices(list.view_of(), .Number(3))
     assert bad is .Err(.InvalidNumber { requested: 3 })
-    let zero = select_monitors(list.view_of(), .Number(0))
+    let zero = select_monitor_indices(list.view_of(), .Number(0))
     assert zero is .Err(.InvalidNumber { requested: 0 })
     let msg = monitor_select_error_message(.InvalidNumber { requested: 3 }, list.view_of())
     assert msg == "invalid --monitor 3; monitors: 1: 2560x1440 at -2560,0; 2: 2560x1440 at 0,0 (primary)"
     let primary = mon(2, 0, 0, 2560, 1440, 96, true)
     let list_p: Vec<Monitor> = [primary]
-    let only = select_monitors(list_p.view_of(), .Number(2))
+    let only = select_monitor_indices(list_p.view_of(), .Number(2))
     assert only is .Err(.InvalidNumber { requested: 2 })
     let msg2 = monitor_select_error_message(.InvalidNumber { requested: 2 }, list_p.view_of())
     assert msg2 == "invalid --monitor 2; monitors: 1: 2560x1440 at 0,0 (primary)"
@@ -68,9 +66,21 @@ test "invalid monitor number lists the monitors that exist" {
 
 test "empty monitor list cannot be selected" {
     let empty: Vec<Monitor> = []
-    assert select_monitors(empty.view_of(), .All) is .Err(.NoMonitors)
-    assert select_monitors(empty.view_of(), .Primary) is .Err(.NoMonitors)
-    assert select_monitors(empty.view_of(), .Number(1)) is .Err(.NoMonitors)
+    assert select_monitor_indices(empty.view_of(), .All) is .Err(.NoMonitors)
+    assert select_monitor_indices(empty.view_of(), .Primary) is .Err(.NoMonitors)
+    assert select_monitor_indices(empty.view_of(), .Number(1)) is .Err(.NoMonitors)
+}
+
+test "primary monitor choice falls back to the stable first monitor" {
+    let list = two_monitors()
+    assert primary_monitor_index(list.view_of()) == .Some(0)
+    let no_primary: Vec<Monitor> = [
+        mon(2, 0, 0, 2560, 1440, 96, false),
+        mon(1, -2560, 0, 2560, 1440, 96, false),
+    ]
+    assert primary_monitor_index(no_primary.view_of()) == .Some(1)
+    let empty: Vec<Monitor> = []
+    assert primary_monitor_index(empty.view_of()) is .None
 }
 
 test "layout diff reports unchanged, changed, removed and added targets" {

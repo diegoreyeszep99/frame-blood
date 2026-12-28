@@ -23,6 +23,8 @@
 #define FB_VIDEO_EVENT_ERROR 3
 #define FB_VIDEO_EVENT_RELEASED 4
 #define FB_VIDEO_EVENT_HOST_ERROR 5
+#define FB_VIDEO_EVENT_TARGETS 6
+#define FB_VIDEO_EVENT_TARGET_CHECK 7
 
 static inline void fb_err_clear(uint8_t *err, size_t cap) {
     if (err && cap > 0) {
@@ -167,6 +169,9 @@ typedef struct FbMfTargetStats {
 
 int fb_mf_set_targets(const FbMfTargetSpec *specs, int count);
 int fb_mf_wait_targets(uint32_t timeout_ms);
+int fb_mf_targets_applied(void);
+void fb_mf_test_fail_target(uint64_t id, uint32_t count);
+void fb_mf_test_hold_targets(uint32_t ms);
 int fb_mf_open_start(const uint8_t *path, size_t path_len, uint8_t *err, size_t err_len);
 int fb_mf_resume(int start_paused, uint8_t *err, size_t err_len);
 void fb_mf_set_paused(int paused);

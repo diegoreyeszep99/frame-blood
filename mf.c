@@ -25,6 +25,11 @@
 #define MF_MAX_REBUILD 3
 #define MF_REBUILD_WAIT_MS 200u
 #define MF_STOP_JOIN_MS 3000u
+#define MF_TARGET_RETRY_MAX 3u
+#define MF_ALL_OUTPUTS_FAILED_SEC 1.5
+
+extern int32_t frame_blood_cover_crop(uint64_t src_w, uint64_t src_h, uint64_t dst_w,
+                                      uint64_t dst_h, uint64_t out);
 
 // Manual interface ids: this is plain C, so __uuidof is unavailable.
 static const GUID FB_IID_ID3D10Multithread = {
@@ -101,11 +106,21 @@ typedef struct MfOutput {
     double last_pts;
 } MfOutput;
 
+typedef struct MfFailure {
+    uint64_t id;
+    HWND hwnd;
+    uint32_t width;
+    uint32_t height;
+    uint32_t count;
+} MfFailure;
+
 typedef struct MfPlayback {
     MfDevice dev;
     MfReader reader;
     MfOutput outputs[FB_MAX_TARGETS];
     int output_count;
+    MfFailure failures[FB_MAX_TARGETS];
+    int failure_count;
 } MfPlayback;
 
 typedef struct FbMfState {
@@ -130,9 +145,15 @@ typedef struct FbMfState {
     uint32_t applied_epoch;
     FbMfTargetStats target_stats[FB_MAX_TARGETS];
     int target_stats_count;
+    uint64_t test_fail_id;
+    uint32_t test_fail_count;
+    uint32_t test_hold_targets_ms;
 } FbMfState;
 
 static FbMfState g_mf;
+
+static uint32_t mf_failure_record(MfPlayback *pb, uint64_t id, HWND hwnd,
+                                  uint32_t width, uint32_t height);
 
 // Worker result codes.
 enum {
@@ -323,25 +344,18 @@ static int mf_output_processor_setup(MfDevice *d, MfOutput *o, int src_w, int sr
         mf_set_error_hr(err, cap, "ID3D11VideoDevice::CreateVideoProcessor", hr);
         return 0;
     }
-    // Cover crop in source pixels, independently per monitor.
-    int x = 0, y = 0, w = src_w, h = src_h;
-    if ((int64_t)src_w * out_h > (int64_t)out_w * src_h) {
-        int cw = (int)((double)src_h * (double)out_w / (double)out_h + 0.5);
-        if (cw < 1) cw = 1;
-        if (cw > src_w) cw = src_w;
-        x = (src_w - cw) / 2;
-        w = cw;
-    } else if ((int64_t)src_w * out_h < (int64_t)out_w * src_h) {
-        int ch = (int)((double)src_w * (double)out_h / (double)out_w + 0.5);
-        if (ch < 1) ch = 1;
-        if (ch > src_h) ch = src_h;
-        y = (src_h - ch) / 2;
-        h = ch;
+    // Cover crop rectangle comes from Blood's pure cover_crop (fit.blood).
+    uint64_t crop[4] = { 0, 0, 0, 0 };
+    if (!frame_blood_cover_crop((uint64_t)src_w, (uint64_t)src_h, (uint64_t)out_w,
+                                (uint64_t)out_h, (uint64_t)(uintptr_t)crop) ||
+        crop[2] == 0 || crop[3] == 0) {
+        fb_err_set(err, cap, "cover crop rectangle calculation failed");
+        return 0;
     }
-    o->src_rect.left = x;
-    o->src_rect.top = y;
-    o->src_rect.right = x + w;
-    o->src_rect.bottom = y + h;
+    o->src_rect.left = (LONG)crop[0];
+    o->src_rect.top = (LONG)crop[1];
+    o->src_rect.right = (LONG)(crop[0] + crop[2]);
+    o->src_rect.bottom = (LONG)(crop[1] + crop[3]);
     o->dst_rect.left = 0;
     o->dst_rect.top = 0;
     o->dst_rect.right = out_w;
@@ -667,15 +681,13 @@ static int mf_open_all(MfPlayback *pb, const wchar_t *path, double start_sec,
         return 0;
     }
     for (int i = 0; i < spec_count; i++) {
-        if (!mf_output_open(pb, &pb->outputs[i], &specs[i], err, cap)) {
-            for (int j = 0; j < i; j++) {
-                mf_output_close(&pb->outputs[j]);
-            }
-            pb->output_count = 0;
-            mf_playback_close(pb);
-            return 0;
+        if (!mf_output_open(pb, &pb->outputs[pb->output_count], &specs[i], err, cap)) {
+            // A single bad target is local at startup too; it retries through
+            // reconciliation and only all outputs failing past the bound is fatal.
+            mf_failure_record(pb, specs[i].id, specs[i].hwnd, specs[i].width, specs[i].height);
+            continue;
         }
-        pb->output_count = i + 1;
+        pb->output_count++;
     }
     return 1;
 }
@@ -734,8 +746,67 @@ static void mf_snapshot_targets(FbMfTargetSpec *specs, int *count, uint32_t *epo
     ReleaseSRWLockShared(&g_mf.lock);
 }
 
+static MfFailure *mf_failure_find(MfPlayback *pb, uint64_t id) {
+    for (int i = 0; i < pb->failure_count; i++) {
+        if (pb->failures[i].id == id) {
+            return &pb->failures[i];
+        }
+    }
+    return NULL;
+}
+
+static uint32_t mf_failure_record(MfPlayback *pb, uint64_t id, HWND hwnd,
+                                  uint32_t width, uint32_t height) {
+    MfFailure *f = mf_failure_find(pb, id);
+    if (!f) {
+        if (pb->failure_count >= FB_MAX_TARGETS) {
+            return MF_TARGET_RETRY_MAX + 1;
+        }
+        f = &pb->failures[pb->failure_count++];
+        memset(f, 0, sizeof(*f));
+        f->id = id;
+    }
+    if (f->hwnd != hwnd || f->width != width || f->height != height) {
+        f->hwnd = hwnd;
+        f->width = width;
+        f->height = height;
+        f->count = 0;
+    }
+    f->count++;
+    return f->count;
+}
+
+static int mf_failure_blocked(MfPlayback *pb, const FbMfTargetSpec *spec) {
+    MfFailure *f = mf_failure_find(pb, spec->id);
+    if (!f) {
+        return 0;
+    }
+    if (f->hwnd != spec->hwnd || f->width != spec->width || f->height != spec->height) {
+        return 0;
+    }
+    return f->count > MF_TARGET_RETRY_MAX ? 1 : 0;
+}
+
+static void mf_failure_reset(MfPlayback *pb, uint64_t id) {
+    MfFailure *f = mf_failure_find(pb, id);
+    if (f) {
+        f->count = 0;
+    }
+}
+
+static int mf_test_take_failure(uint64_t id) {
+    int hit = 0;
+    AcquireSRWLockExclusive(&g_mf.lock);
+    if (g_mf.test_fail_id == id && g_mf.test_fail_count > 0) {
+        g_mf.test_fail_count--;
+        hit = 1;
+    }
+    ReleaseSRWLockExclusive(&g_mf.lock);
+    return hit;
+}
+
 static int mf_reconcile_outputs(MfPlayback *pb, uint32_t *applied_epoch,
-                                uint8_t *err, size_t cap) {
+                                uint8_t *err, size_t cap, uint32_t generation) {
     FbMfTargetSpec specs[FB_MAX_TARGETS];
     int count = 0;
     uint32_t epoch = 0;
@@ -747,10 +818,20 @@ static int mf_reconcile_outputs(MfPlayback *pb, uint32_t *applied_epoch,
         fb_err_set(err, cap, "no monitor targets to update");
         return 0;
     }
+    uint32_t hold_ms = 0;
+    AcquireSRWLockExclusive(&g_mf.lock);
+    hold_ms = g_mf.test_hold_targets_ms;
+    g_mf.test_hold_targets_ms = 0;
+    ReleaseSRWLockExclusive(&g_mf.lock);
+    if (hold_ms > 0) {
+        Sleep(hold_ms);
+    }
     MfOutput next[FB_MAX_TARGETS];
     memset(next, 0, sizeof(next));
+    int next_count = 0;
     int used[FB_MAX_TARGETS];
     memset(used, 0, sizeof(used));
+    int had_failure = 0;
     for (int i = 0; i < count; i++) {
         int match = -1;
         for (int j = 0; j < pb->output_count; j++) {
@@ -764,35 +845,37 @@ static int mf_reconcile_outputs(MfPlayback *pb, uint32_t *applied_epoch,
                 break;
             }
         }
-        if (match < 0) {
-            // Same monitor changed size or window: release its old swapchain on
-            // this thread before creating the replacement for the same HWND.
-            for (int j = 0; j < pb->output_count; j++) {
-                MfOutput *o = &pb->outputs[j];
-                if (!used[j] && o->active && o->id == specs[i].id) {
-                    mf_output_close(o);
-                    used[j] = 1;
-                    break;
-                }
-            }
-            if (!mf_output_open(pb, &next[i], &specs[i], err, cap)) {
-                for (int k = 0; k < i; k++) {
-                    mf_output_close(&next[k]);
-                }
-                for (int j = 0; j < pb->output_count; j++) {
-                    if (!used[j]) {
-                        mf_output_close(&pb->outputs[j]);
-                    }
-                }
-                pb->output_count = 0;
-                return 0;
-            }
-        } else {
-            next[i] = pb->outputs[match];
+        if (match >= 0) {
+            next[next_count] = pb->outputs[match];
             memset(&pb->outputs[match], 0, sizeof(pb->outputs[match]));
             used[match] = 1;
-            next[i].present = specs[i].present ? 1 : 0;
+            next[next_count].present = specs[i].present ? 1 : 0;
+            next_count++;
+            continue;
         }
+        // Same monitor changed size or window: release its old swapchain on
+        // this thread before creating the replacement for the same HWND.
+        for (int j = 0; j < pb->output_count; j++) {
+            MfOutput *o = &pb->outputs[j];
+            if (!used[j] && o->active && o->id == specs[i].id) {
+                mf_output_close(o);
+                used[j] = 1;
+                break;
+            }
+        }
+        if (mf_failure_blocked(pb, &specs[i])) {
+            // Retry bound reached for this target; leave it dropped.
+            continue;
+        }
+        if (!mf_output_open(pb, &next[next_count], &specs[i], err, cap)) {
+            // A single bad target is local: drop it, let the UI check the
+            // layout again, and keep the other monitors playing.
+            mf_failure_record(pb, specs[i].id, specs[i].hwnd, specs[i].width, specs[i].height);
+            had_failure = 1;
+            continue;
+        }
+        mf_failure_reset(pb, specs[i].id);
+        next_count++;
     }
     for (int j = 0; j < pb->output_count; j++) {
         if (!used[j]) {
@@ -800,25 +883,30 @@ static int mf_reconcile_outputs(MfPlayback *pb, uint32_t *applied_epoch,
         }
     }
     memset(pb->outputs, 0, sizeof(pb->outputs));
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < next_count; i++) {
         pb->outputs[i] = next[i];
     }
-    pb->output_count = count;
+    pb->output_count = next_count;
     *applied_epoch = epoch;
     AcquireSRWLockExclusive(&g_mf.lock);
     g_mf.applied_epoch = epoch;
     ReleaseSRWLockExclusive(&g_mf.lock);
     mf_publish_targets(pb);
+    if (had_failure) {
+        mf_post_event(FB_VIDEO_EVENT_TARGET_CHECK, generation);
+    }
+    mf_post_event(FB_VIDEO_EVENT_TARGETS, generation);
     return 1;
 }
 
 static int mf_process_and_present(MfPlayback *pb, IMFSample *sample, int first, double pts,
-                                  HRESULT *out_hr) {
+                                  HRESULT *out_hr, int *had_failure) {
     IMFMediaBuffer *buf = NULL;
     IMFDXGIBuffer *dxgi_buf = NULL;
     ID3D11Texture2D *nv12 = NULL;
     UINT sub = 0;
     *out_hr = S_OK;
+    *had_failure = 0;
     HRESULT hr = sample->lpVtbl->GetBufferByIndex(sample, 0, &buf);
     if (FAILED(hr) || !buf) {
         *out_hr = hr;
@@ -852,7 +940,8 @@ static int mf_process_and_present(MfPlayback *pb, IMFSample *sample, int first, 
     ivd.Texture2D.MipSlice = 0;
     ivd.Texture2D.ArraySlice = sub;
     int result = MF_PROC_OK;
-    for (int i = 0; i < pb->output_count; i++) {
+    int old_count = pb->output_count;
+    for (int i = 0; i < old_count; i++) {
         MfOutput *o = &pb->outputs[i];
         if (!o->active) {
             continue;
@@ -863,14 +952,26 @@ static int mf_process_and_present(MfPlayback *pb, IMFSample *sample, int first, 
         if (!first && !o->present) {
             continue;
         }
+        if (mf_test_take_failure(o->id)) {
+            mf_failure_record(pb, o->id, o->hwnd, o->out_w, o->out_h);
+            mf_output_close(o);
+            *had_failure = 1;
+            continue;
+        }
         ID3D11VideoProcessorInputView *in_view = NULL;
         hr = pb->dev.vdev->lpVtbl->CreateVideoProcessorInputView(
             pb->dev.vdev, (ID3D11Resource *)nv12, o->enumr, &ivd, &in_view);
         if (FAILED(hr) || !in_view) {
             *out_hr = hr;
             MF_REL(in_view);
-            result = mf_is_device_lost(hr) ? MF_PROC_LOST : MF_PROC_FAIL;
-            break;
+            if (mf_is_device_lost(hr)) {
+                result = MF_PROC_LOST;
+                break;
+            }
+            mf_failure_record(pb, o->id, o->hwnd, o->out_w, o->out_h);
+            mf_output_close(o);
+            *had_failure = 1;
+            continue;
         }
         D3D11_VIDEO_PROCESSOR_STREAM stream;
         memset(&stream, 0, sizeof(stream));
@@ -881,19 +982,47 @@ static int mf_process_and_present(MfPlayback *pb, IMFSample *sample, int first, 
         MF_REL(in_view);
         if (FAILED(hr)) {
             *out_hr = hr;
-            result = mf_is_device_lost(hr) ? MF_PROC_LOST : MF_PROC_FAIL;
-            break;
+            if (mf_is_device_lost(hr)) {
+                result = MF_PROC_LOST;
+                break;
+            }
+            mf_failure_record(pb, o->id, o->hwnd, o->out_w, o->out_h);
+            mf_output_close(o);
+            *had_failure = 1;
+            continue;
         }
         // Present with sync interval 0: one monitor's refresh never delays
         // the other monitors or the shared QPC clock.
         hr = o->swap.sc->lpVtbl->Present(o->swap.sc, 0, 0);
         if (FAILED(hr)) {
             *out_hr = hr;
-            result = mf_is_device_lost(hr) ? MF_PROC_LOST : MF_PROC_FAIL;
-            break;
+            if (mf_is_device_lost(hr)) {
+                result = MF_PROC_LOST;
+                break;
+            }
+            mf_failure_record(pb, o->id, o->hwnd, o->out_w, o->out_h);
+            mf_output_close(o);
+            *had_failure = 1;
+            continue;
         }
         o->frames++;
         o->last_pts = pts;
+        mf_failure_reset(pb, o->id);
+    }
+    if (result == MF_PROC_OK) {
+        int write = 0;
+        for (int i = 0; i < pb->output_count; i++) {
+            if (pb->outputs[i].active) {
+                if (write != i) {
+                    pb->outputs[write] = pb->outputs[i];
+                }
+                write++;
+            }
+        }
+        for (int i = write; i < pb->output_count; i++) {
+            memset(&pb->outputs[i], 0, sizeof(pb->outputs[i]));
+        }
+        pb->output_count = write;
     }
     MF_REL(nv12);
     MF_REL(dxgi_buf);
@@ -989,6 +1118,7 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
     int result = MF_PLAY_FATAL;
     int eos_without_frame = 0;
     double empty_since = -1.0;
+    double no_output_since = -1.0;
 
     for (;;) {
         if (mf_stop_requested()) {
@@ -1000,15 +1130,36 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
             break;
         }
         if (mf_targets_pending(*applied_epoch)) {
-            if (!mf_reconcile_outputs(pb, applied_epoch, err, cap)) {
+            if (!mf_reconcile_outputs(pb, applied_epoch, err, cap, generation)) {
                 result = MF_PLAY_FATAL;
                 break;
             }
         }
+        if (pb->output_count == 0) {
+            double now_out = mf_now_sec();
+            if (no_output_since < 0.0) {
+                no_output_since = now_out;
+                mf_post_event(FB_VIDEO_EVENT_TARGET_CHECK, generation);
+            } else if (now_out - no_output_since > MF_ALL_OUTPUTS_FAILED_SEC) {
+                fb_err_set(err, cap, "every video output failed");
+                result = MF_PLAY_FATAL;
+                break;
+            }
+            HANDLE out_waits[2];
+            out_waits[0] = g_mf.stop_event;
+            out_waits[1] = g_mf.wake_event;
+            if (out_waits[0] && out_waits[1]) {
+                (void)WaitForMultipleObjects(2, out_waits, FALSE, 50);
+            } else {
+                Sleep(50);
+            }
+            continue;
+        }
+        no_output_since = -1.0;
         if (ready && mf_pause_requested()) {
             int w = mf_wait_while_paused(*applied_epoch);
             if (w == MF_PLAY_SYNC) {
-                if (!mf_reconcile_outputs(pb, applied_epoch, err, cap)) {
+                if (!mf_reconcile_outputs(pb, applied_epoch, err, cap, generation)) {
                     result = MF_PLAY_FATAL;
                     break;
                 }
@@ -1155,7 +1306,7 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
                 goto done;
             }
             if (mf_targets_pending(*applied_epoch)) {
-                if (!mf_reconcile_outputs(pb, applied_epoch, err, cap)) {
+                if (!mf_reconcile_outputs(pb, applied_epoch, err, cap, generation)) {
                     MF_REL(sample);
                     result = MF_PLAY_FATAL;
                     goto done;
@@ -1165,7 +1316,7 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
             if (ready && mf_pause_requested()) {
                 int w = mf_wait_while_paused(*applied_epoch);
                 if (w == MF_PLAY_SYNC) {
-                    if (!mf_reconcile_outputs(pb, applied_epoch, err, cap)) {
+                    if (!mf_reconcile_outputs(pb, applied_epoch, err, cap, generation)) {
                         MF_REL(sample);
                         result = MF_PLAY_FATAL;
                         goto done;
@@ -1215,7 +1366,8 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
         int late = (now > target + 0.050) ? 1 : 0;
         HRESULT phr = S_OK;
         int first = ready ? 0 : 1;
-        int pr = mf_process_and_present(pb, sample, first, pts, &phr);
+        int had_fail = 0;
+        int pr = mf_process_and_present(pb, sample, first, pts, &phr, &had_fail);
         MF_REL(sample);
         if (pr == MF_PROC_LOST) {
             result = MF_PLAY_LOST;
@@ -1227,21 +1379,26 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
             break;
         }
         if (pr != MF_PROC_OK) {
-            mf_set_error_hr(err, cap, "VideoProcessorBlt/Present", phr);
+            mf_set_error_hr(err, cap, "VideoPipeline", phr);
             result = MF_PLAY_FATAL;
             break;
         }
-        last_presented = pts;
-        last_saved = pts;
-        mf_publish_targets(pb);
-        mf_note_frame(pts, late);
-        if (attempts) {
-            *attempts = 0;
+        if (had_fail) {
+            mf_post_event(FB_VIDEO_EVENT_TARGET_CHECK, generation);
         }
-        if (!ready) {
-            ready = 1;
-            *ready_posted = 1;
-            mf_mark_ready(generation);
+        mf_publish_targets(pb);
+        if (pb->output_count > 0) {
+            last_presented = pts;
+            last_saved = pts;
+            mf_note_frame(pts, late);
+            if (attempts) {
+                *attempts = 0;
+            }
+            if (!ready) {
+                ready = 1;
+                *ready_posted = 1;
+                mf_mark_ready(generation);
+            }
         }
     }
 done:
@@ -1577,6 +1734,17 @@ int fb_mf_wait_targets(uint32_t timeout_ms) {
     }
 }
 
+int fb_mf_targets_applied(void) {
+    int applied = 1;
+    AcquireSRWLockShared(&g_mf.lock);
+    if (g_mf.thread != NULL && g_mf.stats.running &&
+        g_mf.applied_epoch != g_mf.target_epoch) {
+        applied = 0;
+    }
+    ReleaseSRWLockShared(&g_mf.lock);
+    return applied;
+}
+
 int fb_mf_open_start(const uint8_t *path, size_t path_len, uint8_t *err, size_t err_len) {
     fb_mf_close();
     if (!path || path_len == 0) {
@@ -1703,6 +1871,19 @@ uint32_t fb_mf_generation(void) {
 void fb_mf_test_set_saved_position(double pos) {
     AcquireSRWLockExclusive(&g_mf.lock);
     g_mf.saved_pos = pos;
+    ReleaseSRWLockExclusive(&g_mf.lock);
+}
+
+void fb_mf_test_fail_target(uint64_t id, uint32_t count) {
+    AcquireSRWLockExclusive(&g_mf.lock);
+    g_mf.test_fail_id = id;
+    g_mf.test_fail_count = count;
+    ReleaseSRWLockExclusive(&g_mf.lock);
+}
+
+void fb_mf_test_hold_targets(uint32_t ms) {
+    AcquireSRWLockExclusive(&g_mf.lock);
+    g_mf.test_hold_targets_ms = ms;
     ReleaseSRWLockExclusive(&g_mf.lock);
 }
 

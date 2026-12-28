@@ -49,6 +49,8 @@ test "hidden window Media Foundation multi-monitor probe shares one decoder" {
                 assert text.contains("multi=ok")
                 assert text.contains("crop1=yes")
                 assert text.contains("crop2=yes")
+                assert text.contains("failure=local")
+                assert text.contains("pending=yes")
                 assert text.contains("covered=yes")
                 assert text.contains("rejoin=yes")
                 assert text.contains("released=yes")

@@ -125,19 +125,6 @@ pub fn decide_monitor_cover(covered_now: bool, prev: MonitorPauseState, dt_ms: u
     MonitorPauseStep { covered: false, clear_ms: 0, present: true }
 }
 
-/// Decoding may stop only when every selected monitor is covered.
-priv fn all_monitors_covered(covered: [bool]) -> bool {
-    if covered.len() == 0 {
-        return false
-    }
-    for c in covered {
-        if !c {
-            return false
-        }
-    }
-    true
-}
-
 /// Pure pause policy: default settings from upstream PausePolicy::default():
 /// pause_on_fullscreen, pause_on_maximized, pause_on_session_lock and
 /// pause_on_battery_saver on; pause_on_battery off; per-monitor scope.
