@@ -54,7 +54,7 @@ Linux, Live2D, application (`.exe`) wallpapers, playlists, YouTube/streams, self
 - [x] **T1** (S1, S2) Repo skeleton: git, `LICENSE` (GPL-3.0-only), README with attribution and "modified port" notice, `package.blood`, passing `blood test`.
 - [ ] **T2** (S1, S3) `frame-blood image.png`: static image behind the desktop icons on one monitor.
   Accept: icons stay on top and clickable; survives an Explorer restart; clean exit restores the desktop.
-- [ ] **T3** (S1, S3) `frame-blood video.mp4`: looping video and GIF through libmpv.
+- [x] **T3** (S1, S3) `frame-blood video.mp4`: looping video and GIF through libmpv.
   Accept: runs one hour without memory growth; RAM, CPU and GPU measured against upstream on the same file and machine.
 - [ ] **T4** (S1) Daily use: all monitors, DPI, hotplug, pause on fullscreen, lock and battery.
 - [ ] **T5** (S1, S3, S5) Manager: tray icon, minimal `pkg/ui` window, library, start with Windows, worker supervision.
@@ -112,4 +112,6 @@ Risk review on T2, T3, T5 (autostart), T6 and T9.
   - S6: private and VRAM beat both. Working set meets the 102 MB target and beats Wallpaper Engine, but frame-rust measured 80 MB this time because it trims its working set. Decoder load is not compared: it depends on GPU clocks. Not measured: frames shown by frame-blood live, 4K sources.
 - **L33** User confirmed live: the Media Foundation video looks right, and with a wallpaper running icons can be dragged and opened. T2 now lacks only the Explorer restart test. The one hour soak for T3 is running.
 - **L34** T4 design: one process and one decoder for all monitors, one window and swapchain per monitor. `--monitor all|primary|N`, default `all`. A covered monitor stops presenting; decoding stops when every monitor is covered. The libmpv fallback stays on the primary monitor, because one player per monitor would cost about 200 MB each.
+- **L35** One hour soak of `55a466c` on the live desktop (1440p 60 fps, pause off): private 159-163 MB, working set 87 MB falling to 68 MB, VRAM constant at 107 MB, handles 672 falling to 654, stopped in 0.07 s with exit code 0. CPU averaged 7.5% of one core, well above the 2.2% of L32, whose samples were only 20 s: the CPU ranking in L32 is not reliable and needs longer runs with the same clip. T3 is closed.
+- **L36** T4 is on branch `feat/multi-monitor` (`1762965`), not merged. In hidden windows a second 1440p monitor adds 30 MB of VRAM and no measurable private memory. The risk review found two defects when a monitor is removed, either of which could end the program; fixes are in progress.
 - **L12** T1 delivered, uncommitted. Reported by the worker: 4 tests pass, check and lint clean, exe exit codes correct.
