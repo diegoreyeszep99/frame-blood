@@ -15,6 +15,18 @@ Code in frame-blood is ported and adapted from frame-rust. Those parts remain
 under GPL-3.0-only, and frame-blood as a whole is distributed under the same
 license.
 
+## libmpv
+
+- Project: mpv, https://github.com/mpv-player/mpv (Windows build from
+  https://github.com/zhongfly/mpv-winbuild, tag `2026-12-19-af46702b05`)
+- License: GNU Lesser General Public License, version 2.1 or later
+  (LGPL-2.1-or-later), built with `-Dgpl=false`
+- Distribution: `libmpv-2.dll` is **not distributed in this repository**. It is
+  dynamically loaded at runtime by `mpv.c` from the directory of
+  `frame_blood.exe` using `LoadLibraryExW` with safe search flags.
+- Expected file: `libmpv-2.dll`, SHA-256
+  `cf0c240d16cb0c0761c700e9f1ba0a93f0722b77e2241b6521c1cd625665d069`
+
 ### Prior frame-rust contributions (pre-GPLv3 relicensing, through v2.5.0)
 
 Portions of frame-rust created up through release v2.5.0 were originally

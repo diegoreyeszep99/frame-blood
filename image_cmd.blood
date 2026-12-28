@@ -3,45 +3,6 @@
 
 namespace frame_blood
 
-extern service Desktop {
-    fn primary_monitor(@ptr mut out: [i32]) -> i32 = "fb_primary_monitor"
-    fn run_host(pixels: [u8], w: u32, h: u32, left: i32, top: i32, mon_w: u32, mon_h: u32, mut err: [u8]) -> i32 = "fb_run"
-    fn test_composition(pixels: [u8], w: u32, h: u32, mut err: [u8]) -> i32 = "fb_test_composition"
-}
-
-@c_fn("frame_blood_select_target")
-fn select_target_cb(
-    progman: u64,
-    has_no_redirection_bitmap: u64,
-    progman_child_defview: u64,
-    progman_child_workerw: u64,
-    classic_sibling_workerw: u64,
-    out: u64,
-) -> i32 {
-    if out == 0 {
-        return 0
-    }
-    let target = select_target(Facts {
-        progman
-        has_no_redirection_bitmap: has_no_redirection_bitmap != 0
-        progman_child_defview
-        progman_child_workerw
-        classic_sibling_workerw
-    })
-    provide { std.Unsafe } {
-        let parent_ptr = std.ffi.MutPtr<u64>.from_raw(out)
-        parent_ptr.write(target.parent)
-        let insert_ptr = std.ffi.MutPtr<u64>.from_raw(out + 8)
-        insert_ptr.write(target.insert_after)
-    }
-    match target.mode {
-        .NoTarget => 0,
-        .RaisedDesktopProgmanChild => 1,
-        .ClassicWorkerWSibling => 2,
-        .ProgmanChildWorkerWFallback => 3,
-    }
-}
-
 priv fn report_image_error(path: str, err: ImageError) needs { std.sys.Stdio } {
     match err {
         .BadDimensions { w: _, h: _ } => std.sys.Stdio.eprintln("frame-blood: image '$path' has invalid dimensions"),
@@ -49,14 +10,6 @@ priv fn report_image_error(path: str, err: ImageError) needs { std.sys.Stdio } {
         .TooLarge => std.sys.Stdio.eprintln("frame-blood: image '$path' is too large"),
         .Decode => std.sys.Stdio.eprintln("frame-blood: cannot decode image '$path'"),
     }
-}
-
-priv fn c_message(buf: [u8]) -> str {
-    let n: u64 = 0
-    while n < buf.len() && buf[n] != 0 {
-        n += 1
-    }
-    std.text.from_utf8_slice(buf[0..n]) ?? "the Windows host failed"
 }
 
 /// Shows a static image behind the desktop icons until Ctrl+C or console close.

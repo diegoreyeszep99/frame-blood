@@ -7,9 +7,9 @@ v3.5.0 (commit `01f5067`). This project is not affiliated with upstream.
 
 ## Status
 
-Early work in progress. Static images on the primary monitor are implemented,
-not yet verified on a live desktop; video, scenes, settings and the manager are
-still to come.
+Early work in progress. Static images work on the primary monitor. Video and
+animated GIF playback is implemented, not yet verified on a live desktop;
+scenes, settings and the manager are still to come.
 
 ## Usage
 
@@ -17,6 +17,7 @@ still to come.
 .\frame_blood.exe --version
 .\frame_blood.exe --help
 .\frame_blood.exe image <path>
+.\frame_blood.exe video <path> [--volume 0..100]
 ```
 
 `image` decodes and scales the picture to cover the primary monitor with a
@@ -28,21 +29,40 @@ with a one-time WARP D3D11 upload: no GDI painting, swapchain, or per-frame
 render loop. Failures print a message to stderr and exit non-zero; argument
 errors exit 2.
 
-Running `image` changes the live desktop of the current session. An Explorer
-restart is intended to be handled by reattaching or recreating the wallpaper
-window while the process keeps running.
+`video` loops a local regular `.mp4`, `.webm`, `.mkv` or animated `.gif` behind
+the desktop icons on the primary monitor until Ctrl+C or the console is
+closed, muted by default. `--volume 0..100` enables sound at that volume.
+URLs, network paths, playlists and other extensions are rejected before any
+window is created. Playback uses libmpv attached to our embedded window with
+Direct3D 11; exiting is intended to destroy the player before the window and
+restore the desktop. Explorer restart is intended to recreate the window and
+player if the window is destroyed.
+
+Running `image` or `video` changes the live desktop of the current session.
 
 ## License
 
 [GPL-3.0-only](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-for the frame-rust attribution and its prior MIT/Apache-2.0 notices. Ported
-desktop embedding code carries attribution in `desktop.c` and `target.blood`.
+for the frame-rust attribution, libmpv notices and prior MIT/Apache-2.0
+notices. Ported desktop and player code carries attribution in `desktop.c`,
+`picture.c`, `mpv.c` and `target.blood`.
 
 ## Requirements
 
 - Windows 10 or 11, x86-64
 - Blood 0.0.25 (pinned in `package.blood`)
 - Clang 16+; native builds also need `lld-link`, MSVC C++ Build Tools and the Windows SDK
+- Video needs an LGPL build of `libmpv-2.dll` placed next to `frame_blood.exe`
+  in the repository root (`*.dll` is git-ignored; the DLL is not distributed
+  in this repository): use the copy installed with frame-rust in its `bin`
+  folder, or download a build from
+  [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild), tag
+  `2026-12-19-af46702b05`. Expected SHA-256:
+  `cf0c240d16cb0c0761c700e9f1ba0a93f0722b77e2241b6521c1cd625665d069`.
+  It is LGPL-2.1-or-later and is loaded dynamically at runtime from the
+  executable's own directory with safe DLL search flags. `image`, `--version`
+  and `--help` work without it; a missing DLL prints a clear error naming the
+  file and this README.
 - The C shim includes `windows.h`, so Clang needs the Windows SDK and MSVC
   headers and import libraries in the process environment. Run the commands
   from an x64 Developer PowerShell for VS, or set `INCLUDE` and `LIB` for the

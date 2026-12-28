@@ -11,7 +11,7 @@ test "version prints the version and exits zero" {
 test "help prints help and exits zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run(["--help"])? == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path>    Show a static image behind the desktop icons until Ctrl+C\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path>    Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--volume 0..100]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default)\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
@@ -20,7 +20,7 @@ test "no arguments prints usage on stderr and exits non-zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run([])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path>]\nRun 'frame-blood --help' for details.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path> | video <path> [--volume 0..100]]\nRun 'frame-blood --help' for details.\n"
     }
 }
 
@@ -28,7 +28,7 @@ test "unknown argument prints usage on stderr and exits non-zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run(["--bogus"])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path>]\nRun 'frame-blood --help' for details.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path> | video <path> [--volume 0..100]]\nRun 'frame-blood --help' for details.\n"
     }
 }
 
@@ -55,5 +55,25 @@ test "parse rejects image without a path or with extra arguments" {
     match empty {
         .Usage => assert true,
         _ => assert false,
+    }
+}
+
+test "parse accepts video with volume options" {
+    let cmd = parse(["video", "clip.mp4", "--volume", "70"])
+    match cmd {
+        .Video(req) => {
+            assert req.path == "clip.mp4"
+            assert req.volume == 70
+            assert req.sound
+        },
+        _ => assert false,
+    }
+}
+
+test "video argument errors print a message on stderr and exit 2" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        assert run(["video", "clip.mp4", "--volume", "101"])? == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: invalid --volume '101' (use an integer from 0 to 100)\n"
     }
 }

@@ -1,38 +1,53 @@
 namespace frame_blood
 
-// Commands: version, help and the static image wallpaper.
+// Commands: version, help, the static image wallpaper and the video wallpaper.
 
-priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path>    Show a static image behind the desktop icons until Ctrl+C\n"
+priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path>    Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--volume 0..100]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default)\n"
 
-priv const USAGE: str = "Usage: frame-blood [--version | --help | image <path>]\nRun 'frame-blood --help' for details.\n"
+priv const USAGE: str = "Usage: frame-blood [--version | --help | image <path> | video <path> [--volume 0..100]]\nRun 'frame-blood --help' for details.\n"
 
 pub enum Command {
     Help
     Version
     Image(str)
+    Video(VideoRequest)
+    Invalid(str)
     Usage
 }
 
 pub fn parse(args: [str]) -> Command {
-    match args.len() {
-        1 => {
-            if args[0] == "--help" {
-                .Help
-            } else if args[0] == "--version" {
-                .Version
-            } else {
-                .Usage
-            }
-        },
-        2 => {
-            if args[0] == "image" && !args[1].is_empty() {
-                .Image(args[1].clone())
-            } else {
-                .Usage
-            }
-        },
-        _ => .Usage,
+    if args.len() == 0 {
+        return .Usage
     }
+    if args[0] == "--help" {
+        if args.len() == 1 {
+            return .Help
+        }
+        return .Usage
+    }
+    if args[0] == "--version" {
+        if args.len() == 1 {
+            return .Version
+        }
+        return .Usage
+    }
+    if args[0] == "image" {
+        if args.len() == 2 && !args[1].is_empty() {
+            return .Image(args[1].clone())
+        }
+        return .Usage
+    }
+    if args[0] == "video" {
+        match parse_video_args(args) {
+            .Ok(req) => {
+                return .Video(req)
+            },
+            .Err(msg) => {
+                return .Invalid(msg)
+            },
+        }
+    }
+    .Usage
 }
 
 pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } fails { std.sys.IoError } {
@@ -46,6 +61,12 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } fails
             0
         },
         .Image(path) => show_image(path),
+        .Video(req) => show_video(req),
+        .Invalid(msg) => {
+            let text = "frame-blood: $msg\n"
+            std.sys.Stdio.write_err_bytes(text)?
+            2
+        },
         .Usage => {
             std.sys.Stdio.write_err_bytes(USAGE)?
             2
