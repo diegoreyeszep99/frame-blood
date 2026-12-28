@@ -110,4 +110,6 @@ Risk review on T2, T3, T5 (autostart), T6 and T9.
   - frame-rust: private 191 MB, working set 80 MB, VRAM 228 MB, CPU 6.7% (5.0-8.4), GPU 3D 2.3%, no dropped frames.
   - Wallpaper Engine (`wallpaper64` only): private 222 MB, working set 178 MB, VRAM 227 MB. CPU 5.4% and GPU 3D 1.2% from one run only: in the other it had paused.
   - S6: private and VRAM beat both. Working set meets the 102 MB target and beats Wallpaper Engine, but frame-rust measured 80 MB this time because it trims its working set. Decoder load is not compared: it depends on GPU clocks. Not measured: frames shown by frame-blood live, 4K sources.
+- **L33** User confirmed live: the Media Foundation video looks right, and with a wallpaper running icons can be dragged and opened. T2 now lacks only the Explorer restart test. The one hour soak for T3 is running.
+- **L34** T4 design: one process and one decoder for all monitors, one window and swapchain per monitor. `--monitor all|primary|N`, default `all`. A covered monitor stops presenting; decoding stops when every monitor is covered. The libmpv fallback stays on the primary monitor, because one player per monitor would cost about 200 MB each.
 - **L12** T1 delivered, uncommitted. Reported by the worker: 4 tests pass, check and lint clean, exe exit codes correct.
