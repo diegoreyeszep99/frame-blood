@@ -290,6 +290,11 @@ static const FbOption FB_PLAYBACK_OPTIONS[] = {
     { "d3d11va-zero-copy", "no" },
     { "d3d11-flip", "yes" },
     { "hwdec-codecs", "all" },
+    // Measured on t3_1440p60.mp4 (2560x1440 60 fps), 3 x 40 s hidden-window runs:
+    // hwdec-extra-frames=0 + swapchain-depth=1 cut VRAM 228 -> 181 MB and private/WS
+    // by ~11-17 / ~8-16 MB at 40 s vs the old options, with 0 dropped frames and looping intact.
+    { "hwdec-extra-frames", "0" },
+    { "swapchain-depth", "1" },
 };
 
 static const FbOption FB_TUNING_OPTIONS[] = {
