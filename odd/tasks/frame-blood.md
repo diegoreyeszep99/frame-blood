@@ -14,6 +14,12 @@ Reference pinned at v3.5.0, commit `01f5067`. Upstream moves fast; we do not cha
   Applies to the logo, app icon, tray icon, settings window and README. Starting palette, to tune in T5:
   background `#0B0B0C`, dark red `#8B0000` for fills and borders only, bright red `#E5383B` for text, focus and active state.
   Errors need an icon and a label, because red alone already means "brand" here.
+- **S6** Beat frame-rust and Wallpaper Engine on memory ("deberiamos de poder bajar la memoria reserva,da l el de uso , la idea es mejorar contro estos dos").
+  Target on the L24 benchmark: private memory below 203 MB and working set below 102 MB, with the same picture quality and no dropped frames.
+  Private memory is the number that counts. Trimming the working set only moves pages out of sight, so it never counts as a saving on its own.
+- **S7** Automatic pause like the other two programs have ("ponga esto de pausado que tienen los dos").
+  Pause when a fullscreen or maximized window covers the wallpaper's monitor, when the session is locked, and in battery saver; same defaults as frame-rust. `--no-pause` turns it off.
+  After a longer pause, release the player and its memory, and continue from the same position on resume.
 
 ### Out of scope for now
 
@@ -86,4 +92,11 @@ Risk review on T2, T3, T5 (autostart), T6 and T9.
 - **L20** Commits in this repo use the GitHub account `diegoreyeszep99` and its noreply address, set in the repo-local Git config only. The initial commit was rewritten before any publication.
 - **L21** The user declined the review of the DirectComposition and timer recovery code, so it has had no independent review.
 - **L22** Direction after T3 (S3), approved by the user: try to replace the 99 MB libmpv with the decoders built into Windows (Media Foundation), and play GIF with Blood's own `image` package. Decide with the T3 measurements; libmpv is the baseline.
+- **L23** T3 implemented (commit `68ed40f`): 57 tests pass; seen live by the user and in a screenshot, behind the icons; stops in 0.17 s with exit code 0. Files are checked by signature before the desktop is touched, and playlists are refused.
+- **L24** Video benchmark, user's PC (RTX 3080 Ti), same 2560x1440 60 fps H.264 file, one program at a time, pause off or not triggered, 20 s samples. Averages (range):
+  - frame-blood, 4 runs: private 211 MB (195-237), working set 198 MB, CPU 6.0% of one core (3.4-7.6), GPU 3D 2.0%, VRAM 228 MB.
+  - frame-rust 3.5.0, 2 runs: private 203 MB (192-213), working set 102 MB (it trims it), CPU 7.7% (4.6-10.8), GPU 3D 1.8%, VRAM 228 MB, no dropped frames.
+  - Wallpaper Engine, 3 runs, `wallpaper64` only: private 232 MB (221-244), working set 190 MB, CPU 5.8% (4.2-7.2), GPU 3D 2.8% (1.4-5.2), VRAM 227 MB. Uses Media Foundation. Its settings window opened during some runs; that memory is excluded, and it distorts GPU clocks and power, so decoder load and watts are not compared.
+  - Reading: a tie within the noise. Not measured: frames actually shown by frame-blood and Wallpaper Engine.
+- **L25** Still open for T3: one hour without memory growth. Next improvement: Media Foundation trial (L22).
 - **L12** T1 delivered, uncommitted. Reported by the worker: 4 tests pass, check and lint clean, exe exit codes correct.
