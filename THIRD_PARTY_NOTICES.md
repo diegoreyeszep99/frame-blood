@@ -15,15 +15,24 @@ Code in frame-blood is ported and adapted from frame-rust. Those parts remain
 under GPL-3.0-only, and frame-blood as a whole is distributed under the same
 license.
 
-## libmpv
+## Media Foundation
+
+Muted supported video playback uses Media Foundation, Direct3D 11 and
+DirectComposition, components of Windows 10/11 supplied by the operating
+system. No Media Foundation or codec binary is distributed in this repository.
+
+## libmpv (optional fallback)
 
 - Project: mpv, https://github.com/mpv-player/mpv (Windows build from
   https://github.com/zhongfly/mpv-winbuild, tag `2026-12-19-af46702b05`)
 - License: GNU Lesser General Public License, version 2.1 or later
   (LGPL-2.1-or-later), built with `-Dgpl=false`
 - Distribution: `libmpv-2.dll` is **not distributed in this repository**. It is
-  dynamically loaded at runtime by `mpv.c` from the directory of
-  `frame_blood.exe` using `LoadLibraryExW` with safe search flags.
+  optional and dynamically loaded at runtime by `mpv.c` from the directory of
+  `frame_blood.exe` using `LoadLibraryExW` with safe search flags only when
+  Media Foundation does not play the file (GIF, unsupported formats) or sound
+  is requested with `--volume`. It is never loaded for muted video played by
+  Media Foundation.
 - Expected file: `libmpv-2.dll`, SHA-256
   `cf0c240d16cb0c0761c700e9f1ba0a93f0722b77e2241b6521c1cd625665d069`
 

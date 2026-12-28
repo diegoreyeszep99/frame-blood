@@ -22,6 +22,10 @@ pub const MIN_WINDOW_PX: i32 = 200
 /// needs two clear samples so a one-tick blip cannot flap pause/resume.
 pub const RESUME_HOLD_MS: u64 = 1500
 
+/// Media Foundation can drop the reader and device after a long pause, then
+/// resume at the saved position (libmpv keeps its player loaded and ignores this).
+pub const PAUSE_RELEASE_MS: u64 = 30000
+
 priv fn rect_covers(area: Rect, window: Rect, tolerance: i32) -> bool {
     window.left <= area.left + tolerance
         && window.top <= area.top + tolerance
@@ -60,18 +64,21 @@ priv fn window_cover(window: Rect, monitor: Rect, work: Rect, zoomed: bool, titl
 pub enum PauseMode {
     Playing
     Paused
+    Released
 }
 
 @derive(Copy, Eq)
 pub struct PauseState {
     pub mode: PauseMode
     pub clear_ms: u64
+    pub paused_ms: u64
 }
 
 @derive(Copy, Eq)
 pub enum PauseAction {
     Play
     Pause
+    Release
 }
 
 @derive(Copy, Eq)
@@ -91,23 +98,67 @@ pub struct PauseFacts {
 /// Pure pause policy: default settings from upstream PausePolicy::default():
 /// pause_on_fullscreen, pause_on_maximized, pause_on_session_lock and
 /// pause_on_battery_saver on; pause_on_battery off; per-monitor scope.
-/// The player stays loaded while paused (releasing it leaks memory in libmpv).
+/// A continuous pause of PAUSE_RELEASE_MS asks the player to release its
+/// decoder and device; libmpv ignores Release and keeps its loaded player.
 pub fn decide_pause(facts: PauseFacts, prev: PauseState, dt_ms: u64) -> PauseStep {
     let cause = facts.fullscreen || facts.maximized || facts.session_locked || facts.battery_saver
     if cause {
         match prev.mode {
-            .Playing => PauseStep { action: .Pause, state: PauseState { mode: .Paused, clear_ms: 0 } },
-            .Paused => PauseStep { action: .Pause, state: PauseState { mode: .Paused, clear_ms: 0 } },
+            .Playing => PauseStep {
+                action: .Pause
+                state: PauseState { mode: .Paused, clear_ms: 0, paused_ms: 0 }
+            },
+            .Paused => {
+                let held = prev.paused_ms + dt_ms
+                if held >= PAUSE_RELEASE_MS {
+                    PauseStep {
+                        action: .Release
+                        state: PauseState { mode: .Released, clear_ms: 0, paused_ms: held }
+                    }
+                } else {
+                    PauseStep {
+                        action: .Pause
+                        state: PauseState { mode: .Paused, clear_ms: 0, paused_ms: held }
+                    }
+                }
+            },
+            .Released => PauseStep {
+                action: .Release
+                state: PauseState { mode: .Released, clear_ms: 0, paused_ms: prev.paused_ms }
+            },
         }
     } else {
         match prev.mode {
-            .Playing => PauseStep { action: .Play, state: PauseState { mode: .Playing, clear_ms: 0 } },
+            .Playing => PauseStep {
+                action: .Play
+                state: PauseState { mode: .Playing, clear_ms: 0, paused_ms: 0 }
+            },
             .Paused => {
                 let clear = prev.clear_ms + dt_ms
                 if clear >= RESUME_HOLD_MS {
-                    PauseStep { action: .Play, state: PauseState { mode: .Playing, clear_ms: 0 } }
+                    PauseStep {
+                        action: .Play
+                        state: PauseState { mode: .Playing, clear_ms: 0, paused_ms: 0 }
+                    }
                 } else {
-                    PauseStep { action: .Pause, state: PauseState { mode: .Paused, clear_ms: clear } }
+                    PauseStep {
+                        action: .Pause
+                        state: PauseState { mode: .Paused, clear_ms: clear, paused_ms: prev.paused_ms }
+                    }
+                }
+            },
+            .Released => {
+                let clear = prev.clear_ms + dt_ms
+                if clear >= RESUME_HOLD_MS {
+                    PauseStep {
+                        action: .Play
+                        state: PauseState { mode: .Playing, clear_ms: 0, paused_ms: 0 }
+                    }
+                } else {
+                    PauseStep {
+                        action: .Release
+                        state: PauseState { mode: .Released, clear_ms: clear, paused_ms: prev.paused_ms }
+                    }
                 }
             },
         }

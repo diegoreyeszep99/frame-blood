@@ -16,6 +16,40 @@ pub enum MediaPathError {
     NotVideo
 }
 
+@derive(Copy, Eq)
+pub enum MediaKind {
+    Gif
+    Video
+}
+
+@derive(Copy, Eq)
+pub enum VideoBackend {
+    MediaFoundation
+    LibMpv
+    Unsupported
+}
+
+/// Initial backend choice and Media Foundation fallback in one pure rule:
+/// muted non-GIF video tries Media Foundation first; GIF, sound (routed to
+/// libmpv for now) and any MF failure need libmpv-2.dll.
+priv fn choose_backend(kind: MediaKind, sound: bool, libmpv_available: bool, mf_failed: bool) -> VideoBackend {
+    if sound {
+        if libmpv_available { .LibMpv } else { .Unsupported }
+    } else if mf_failed || kind == .Gif {
+        if libmpv_available { .LibMpv } else { .Unsupported }
+    } else {
+        .MediaFoundation
+    }
+}
+
+pub fn missing_backend_message(sound: bool) -> str {
+    if sound {
+        "sound playback (--volume) needs libmpv: put libmpv-2.dll next to frame_blood.exe; see README.md"
+    } else {
+        "this video format needs libmpv: put libmpv-2.dll next to frame_blood.exe; see README.md"
+    }
+}
+
 pub struct VideoRequest {
     pub path: str
     pub volume: u32
@@ -124,27 +158,27 @@ priv fn header_matches_str(h: [u8], at: u64, lit: str) -> bool {
 }
 
 /// Known container signatures only: GIF87a/GIF89a, EBML, or an MP4 first box type.
-pub fn video_header_supported(header: [u8]) -> bool {
+pub fn media_header_kind(header: [u8]) -> Option<MediaKind> {
     if header.len() >= 6 && (header_matches_str(header, 0, "GIF87a") || header_matches_str(header, 0, "GIF89a")) {
-        return true
+        return .Some(.Gif)
     }
     if header.len() >= 4 && header[0] == 0x1A && header[1] == 0x45 && header[2] == 0xDF && header[3] == 0xA3 {
-        return true
+        return .Some(.Video)
     }
     if header.len() >= 8 {
         if header_matches_str(header, 4, "ftyp") || header_matches_str(header, 4, "moov") ||
             header_matches_str(header, 4, "mdat") || header_matches_str(header, 4, "free") ||
             header_matches_str(header, 4, "skip") || header_matches_str(header, 4, "wide")
         {
-            return true
+            return .Some(.Video)
         }
     }
-    false
+    .None
 }
 
 pub const MEDIA_HEADER_BYTES: u64 = 16
 
-pub fn validate_media_content(path: str) -> Result<(), MediaPathError> needs { std.sys.Fs } {
+pub fn validate_media_content(path: str) -> Result<MediaKind, MediaPathError> needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(path) catch {
         std.sys.IoError { .. } => {
             return .Err(.Missing)
@@ -169,10 +203,9 @@ pub fn validate_media_content(path: str) -> Result<(), MediaPathError> needs { s
         }
     }
     std.sys.Fs.close_quiet(move fd)
-    if video_header_supported(header.view_of()) {
-        .Ok(())
-    } else {
-        .Err(.NotVideo)
+    match media_header_kind(header.view_of()) {
+        .Some(kind) => .Ok(kind),
+        .None => .Err(.NotVideo),
     }
 }
 
@@ -219,10 +252,13 @@ pub fn show_video(req: VideoRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, De
         std.sys.Stdio.eprintln("frame-blood: $msg")
         return 1
     }
-    if validate_media_content(req.path) is .Err(err) {
-        let msg = path_error_message(req.path, err)
-        std.sys.Stdio.eprintln("frame-blood: $msg")
-        return 1
+    let kind = match validate_media_content(req.path) {
+        .Ok(kind) => kind,
+        .Err(err) => {
+            let msg = path_error_message(req.path, err)
+            std.sys.Stdio.eprintln("frame-blood: $msg")
+            return 1
+        },
     }
 
     let monitor: Vec<i32> = std.Vec.filled(4, 0)
@@ -246,12 +282,14 @@ pub fn show_video(req: VideoRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, De
 
     let path_bytes = std.bytes.of_str(req.path)
     let sound: u32 = if req.sound { 1 } else { 0 }
+    let gif: u32 = if kind == .Gif { 1 } else { 0 }
     let pause: u32 = if req.pause { 1 } else { 0 }
     let message: Vec<u8> = std.Vec.filled(256, 0)
     let rc = Desktop.run_video(
         path_bytes.view_of(),
         req.volume,
         sound,
+        gif,
         pause,
         left,
         top,

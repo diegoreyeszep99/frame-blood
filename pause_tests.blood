@@ -10,7 +10,7 @@ priv fn pause_facts(fullscreen: bool, maximized: bool, locked: bool, battery: bo
 }
 
 priv fn pause_state(mode: PauseMode, clear_ms: u64) -> PauseState {
-    PauseState { mode, clear_ms }
+    PauseState { mode, clear_ms, paused_ms: 0 }
 }
 
 test "pause policy pauses for every cause and combination" {
@@ -49,22 +49,55 @@ test "pause policy covers all sixteen combinations of causes" {
     }
 }
 
-test "pause policy stays paused without releasing while the cause lasts" {
+test "pause policy releases after thirty seconds of continuous pause" {
     let cause = pause_facts(true, false, false, false)
     let first = decide_pause(cause, pause_state(.Playing, 0), 1000)
     assert first.action == .Pause
     assert first.state.mode == .Paused
+    assert first.state.paused_ms == 0
     let held = loop (i: u64 = 0, s: PauseState = first.state) {
-        if i == 600 {
+        if i == 29 {
             break s
         }
         let step = decide_pause(cause, s, 1000)
         assert step.action == .Pause
         assert step.state.mode == .Paused
+        assert step.state.clear_ms == 0
         continue(i + 1, step.state)
     }
     assert held.mode == .Paused
-    assert held.clear_ms == 0
+    assert held.paused_ms == 29000
+    let release = decide_pause(cause, held, 1000)
+    assert release.action == .Release
+    assert release.state.mode == .Released
+    assert release.state.paused_ms == 30000
+    let stayed = decide_pause(cause, release.state, 1000)
+    assert stayed.action == .Release
+    assert stayed.state.mode == .Released
+    assert stayed.state.paused_ms == 30000
+}
+
+test "released pause resumes only after the clear hysteresis hold" {
+    let cause = pause_facts(false, false, true, false)
+    let clear = pause_facts(false, false, false, false)
+    let released = PauseState { mode: .Released, clear_ms: 0, paused_ms: 30000 }
+    let waiting = decide_pause(clear, released, 1000)
+    assert waiting.action == .Release
+    assert waiting.state.mode == .Released
+    assert waiting.state.clear_ms == 1000
+    let again = decide_pause(cause, waiting.state, 1000)
+    assert again.action == .Release
+    assert again.state.mode == .Released
+    assert again.state.clear_ms == 0
+    let resumed = decide_pause(clear, again.state, 500)
+    assert resumed.action == .Release
+    assert resumed.state.mode == .Released
+    assert resumed.state.clear_ms == 500
+    let back = decide_pause(clear, resumed.state, 1000)
+    assert back.action == .Play
+    assert back.state.mode == .Playing
+    assert back.state.clear_ms == 0
+    assert back.state.paused_ms == 0
 }
 
 test "pause policy hysteresis waits for the cause to stay clear" {

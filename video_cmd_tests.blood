@@ -119,27 +119,27 @@ test "media path rejects directories even with a video extension" {
     }
 }
 
-priv fn mp4_supported(kind: str) -> bool {
+priv fn mp4_kind(kind: str) -> Option<MediaKind> {
     let out: Vec<u8> = [0, 0, 0, 24]
     for i in 0..kind.len() {
         out.push(kind.byte(i))
     }
-    video_header_supported(out.view_of())
+    media_header_kind(out.view_of())
 }
 
 test "video header accepts gif, ebml and mp4 box signatures" {
     let gif87: Vec<u8> = [71, 73, 70, 56, 55, 97]
     let gif89: Vec<u8> = [71, 73, 70, 56, 57, 97]
     let ebml: Vec<u8> = [26, 69, 223, 163]
-    assert video_header_supported(gif87.view_of())
-    assert video_header_supported(gif89.view_of())
-    assert video_header_supported(ebml.view_of())
-    assert mp4_supported("ftyp")
-    assert mp4_supported("moov")
-    assert mp4_supported("mdat")
-    assert mp4_supported("free")
-    assert mp4_supported("skip")
-    assert mp4_supported("wide")
+    assert media_header_kind(gif87.view_of()) == .Some(.Gif)
+    assert media_header_kind(gif89.view_of()) == .Some(.Gif)
+    assert media_header_kind(ebml.view_of()) == .Some(.Video)
+    assert mp4_kind("ftyp") == .Some(.Video)
+    assert mp4_kind("moov") == .Some(.Video)
+    assert mp4_kind("mdat") == .Some(.Video)
+    assert mp4_kind("free") == .Some(.Video)
+    assert mp4_kind("skip") == .Some(.Video)
+    assert mp4_kind("wide") == .Some(.Video)
 }
 
 test "video header rejects playlists, text, empty and short headers" {
@@ -148,11 +148,11 @@ test "video header rejects playlists, text, empty and short headers" {
     let empty: Vec<u8> = []
     let short_gif: Vec<u8> = [71, 73, 70, 56]
     let short_mp4 = std.bytes.of_str("xxxxfty")
-    assert !video_header_supported(m3u.view_of())
-    assert !video_header_supported(text.view_of())
-    assert !video_header_supported(empty.view_of())
-    assert !video_header_supported(short_gif.view_of())
-    assert !video_header_supported(short_mp4.view_of())
+    assert media_header_kind(m3u.view_of()) == .None
+    assert media_header_kind(text.view_of()) == .None
+    assert media_header_kind(empty.view_of()) == .None
+    assert media_header_kind(short_gif.view_of()) == .None
+    assert media_header_kind(short_mp4.view_of()) == .None
 }
 
 test "media content accepts any known signature under any allowed extension" {
@@ -167,6 +167,49 @@ test "media content accepts any known signature under any allowed extension" {
         assert validate_media_content("clip.gif").is_ok()
         assert validate_media_content("movie.mkv").is_ok()
     }
+}
+
+test "media header kind separates gif from video containers" {
+    let gif: Vec<u8> = [71, 73, 70, 56, 57, 97]
+    let ebml: Vec<u8> = [26, 69, 223, 163]
+    let mp4: Vec<u8> = [0, 0, 0, 24, 102, 116, 121, 112]
+    let m3u = std.bytes.of_str("#EXTM3U\nclip.mp4\n")
+    assert media_header_kind(gif.view_of()) == .Some(.Gif)
+    assert media_header_kind(ebml.view_of()) == .Some(.Video)
+    assert media_header_kind(mp4.view_of()) == .Some(.Video)
+    assert media_header_kind(m3u.view_of()) == .None
+}
+
+test "media content reports gif and video kinds" {
+    provide { std.sys.MemFs } {
+        let gif: Vec<u8> = [71, 73, 70, 56, 57, 97]
+        let ebml: Vec<u8> = [26, 69, 223, 163]
+        std.sys.Fs.write("anim.gif", gif)?
+        std.sys.Fs.write("clip.webm", ebml)?
+        assert validate_media_content("anim.gif") == .Ok(.Gif)
+        assert validate_media_content("clip.webm") == .Ok(.Video)
+    }
+}
+
+test "player selection uses Media Foundation only for muted video" {
+    assert choose_backend(.Video, false, false, false) == .MediaFoundation
+    assert choose_backend(.Video, false, true, false) == .MediaFoundation
+    assert choose_backend(.Gif, false, true, false) == .LibMpv
+    assert choose_backend(.Gif, false, false, false) == .Unsupported
+    assert choose_backend(.Gif, false, true, true) == .LibMpv
+    assert choose_backend(.Gif, false, false, true) == .Unsupported
+    assert choose_backend(.Video, true, true, false) == .LibMpv
+    assert choose_backend(.Video, true, false, false) == .Unsupported
+    assert choose_backend(.Video, false, true, true) == .LibMpv
+    assert choose_backend(.Video, false, false, true) == .Unsupported
+    assert choose_backend(.Video, true, false, true) == .Unsupported
+}
+
+test "missing libmpv messages name libmpv and the README" {
+    assert missing_backend_message(false).contains("needs libmpv")
+    assert missing_backend_message(false).contains("README.md")
+    assert missing_backend_message(true).contains("needs libmpv")
+    assert missing_backend_message(true).contains("README.md")
 }
 
 test "media content rejects m3u, text, empty and short files" {

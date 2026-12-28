@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Internal C interfaces between hosting, picture surface, libmpv player and probes.
+// Internal C interfaces between hosting, picture surface, Media Foundation and libmpv players and probes.
 
 #ifndef FB_INTERNAL_H
 #define FB_INTERNAL_H
@@ -16,6 +16,12 @@
 #define FB_MAX_DIMENSION 16384u
 #define FB_MAX_PIXELS 67108864ull
 #define FB_WM_MPV_WAKE (WM_APP + 1)
+#define FB_WM_VIDEO_EVENT (WM_APP + 2)
+#define FB_VIDEO_EVENT_READY 1
+#define FB_VIDEO_EVENT_START_FAILED 2
+#define FB_VIDEO_EVENT_ERROR 3
+#define FB_VIDEO_EVENT_RELEASED 4
+#define FB_VIDEO_EVENT_HOST_ERROR 5
 
 static inline void fb_err_clear(uint8_t *err, size_t cap) {
     if (err && cap > 0) {
@@ -102,25 +108,69 @@ void fb_picture_detach(void);
 void fb_picture_destroy(void);
 
 // mpv.c: libmpv loaded from the executable directory, one player attached through wid.
-int fb_video_check_dll(uint8_t *err, size_t err_len);
-int fb_video_open(HWND hwnd, const uint8_t *path, size_t path_len,
-                  uint32_t volume, int sound, uint8_t *err, size_t err_len);
-int fb_video_recreate(HWND hwnd, uint8_t *err, size_t err_len);
-void fb_video_detach(void);
-void fb_video_close(void);
-int fb_video_drain(uint8_t *err, size_t err_len);
-int fb_video_get_flag(const char *name, int *out);
-int fb_video_get_i64(const char *name, int64_t *out);
-int fb_video_get_double(const char *name, double *out);
-int fb_video_set_paused(int paused);
-int fb_video_suspend(void);
-int fb_video_resume(HWND hwnd, int paused, uint8_t *err, size_t err_len);
-int fb_video_use_dll(const wchar_t *path, uint8_t *err, size_t err_len);
+int fb_mpv_dll_present(void);
+int fb_mpv_open(HWND hwnd, const uint8_t *path, size_t path_len,
+                uint32_t volume, int sound, uint8_t *err, size_t err_len);
+void fb_mpv_detach(void);
+void fb_mpv_close(void);
+int fb_mpv_drain(uint8_t *err, size_t err_len);
+int fb_mpv_get_flag(const char *name, int *out);
+int fb_mpv_get_i64(const char *name, int64_t *out);
+int fb_mpv_get_double(const char *name, double *out);
+int fb_mpv_set_paused(int paused);
+int fb_mpv_suspend(void);
+int fb_mpv_resume(HWND hwnd, int paused, uint8_t *err, size_t err_len);
+int fb_mpv_use_dll(const wchar_t *path, uint8_t *err, size_t err_len);
 
-// probe.c: hidden-window pause probe with the real libmpv-2.dll.
+// mf.c: Media Foundation playback thread with a D3D11 video processor and
+// two-buffer composition swapchain. UI thread owns the window and messages.
+typedef struct FbMfStats {
+    int ready;
+    int running;
+    int released;
+    int paused;
+    int wraps;
+    int hw;
+    int device_lost;
+    uint64_t frames;
+    uint64_t late;
+    double first_pts;
+    double last_pts;
+    double saved_pos;
+} FbMfStats;
+
+int fb_mf_open_start(HWND hwnd, const uint8_t *path, size_t path_len,
+                     uint32_t out_w, uint32_t out_h, uint8_t *err, size_t err_len);
+int fb_mf_resume(HWND hwnd, int start_paused, uint8_t *err, size_t err_len);
+void fb_mf_set_paused(int paused);
+int fb_mf_release_paused(void);
+void fb_mf_stop(void);
+void fb_mf_close(void);
+uint32_t fb_mf_generation(void);
+void fb_mf_test_set_saved_position(double pos);
+double fb_mf_saved_position(void);
+void fb_mf_get_stats(FbMfStats *out);
+void fb_mf_get_error(uint8_t *err, size_t err_len);
+
+// probe.c: hidden-window probes with the real files.
 int32_t fb_test_pause(const uint8_t *path, size_t path_len,
                       uint8_t *report, size_t report_len,
                       uint8_t *err, size_t err_len);
+int32_t fb_test_mf(const uint8_t *path, size_t path_len,
+                   uint8_t *report, size_t report_len,
+                   uint8_t *err, size_t err_len);
+int32_t fb_test_mf_file(const uint8_t *path, size_t path_len, uint32_t gif_flag,
+                        uint8_t *report, size_t report_len,
+                        uint8_t *err, size_t err_len);
+int32_t fb_test_mf_resume_past_end(const uint8_t *path, size_t path_len,
+                                   uint8_t *report, size_t report_len,
+                                   uint8_t *err, size_t err_len);
+int32_t fb_test_mf_no_frames(const uint8_t *path, size_t path_len,
+                             uint8_t *report, size_t report_len,
+                             uint8_t *err, size_t err_len);
+int32_t fb_test_mf_stale(const uint8_t *path, size_t path_len,
+                         uint8_t *report, size_t report_len,
+                         uint8_t *err, size_t err_len);
 
 // Internal loader used by production and the missing-DLL probe.
 HMODULE fb_load_dll_module(const wchar_t *path, uint8_t *err, size_t err_len);

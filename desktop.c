@@ -38,8 +38,10 @@
 #define FB_WTS_NOTIFY_THIS_SESSION 0u
 #define FB_PAUSE_MODE_PLAYING 0u
 #define FB_PAUSE_MODE_PAUSED 1u
+#define FB_PAUSE_MODE_RELEASED 2u
 #define FB_PAUSE_ACTION_PLAY 0
 #define FB_PAUSE_ACTION_PAUSE 1
+#define FB_PAUSE_ACTION_RELEASE 2
 #define FB_PAUSE_DESKTOP_CAP 16
 
 typedef enum FbHostKind {
@@ -47,6 +49,12 @@ typedef enum FbHostKind {
     FB_HOST_PICTURE,
     FB_HOST_VIDEO,
 } FbHostKind;
+
+typedef enum FbVideoPlayer {
+    FB_PLAYER_NONE = 0,
+    FB_PLAYER_MF,
+    FB_PLAYER_MPV,
+} FbVideoPlayer;
 
 // Implemented by Blood (`@c_fn("frame_blood_select_target")`).
 // Writes parent and insert-after handles into two uint64_t slots and returns the mode:
@@ -58,6 +66,9 @@ extern int32_t frame_blood_window_cover(uint64_t data);
 extern int32_t frame_blood_pause_step(uint64_t fullscreen, uint64_t maximized,
                                       uint64_t session_locked, uint64_t battery_saver,
                                       uint64_t dt_ms, uint64_t state);
+extern int32_t frame_blood_video_backend(uint64_t gif, uint64_t sound,
+                                         uint64_t libmpv_available, uint64_t mf_failed);
+extern int32_t frame_blood_backend_message(uint64_t sound, uint64_t out, uint64_t cap);
 
 typedef struct FbFacts {
     uint64_t progman;
@@ -96,9 +107,21 @@ static int g_pause_enabled;
 static int g_session_locked;
 static int g_wts_registered;
 static HANDLE g_power_notify;
-static uint64_t g_pause_state[2];
+static uint64_t g_pause_state[3];
 static ULONGLONG g_pause_last_ms;
 static int g_pause_have_last;
+static FbVideoPlayer g_video_player = FB_PLAYER_NONE;
+static int g_video_released;
+static int g_video_releasing;
+static int g_video_resume_pending;
+static int g_video_failed_pending;
+static uint8_t g_video_error[256];
+static uint8_t *g_video_path;
+static size_t g_video_path_len;
+static uint32_t g_video_volume;
+static int g_video_sound;
+static int g_video_gif;
+static HWND g_insert_after;
 static const GUID FB_GUID_POWER_SAVING_STATUS = {
     0xE00958C0, 0xC213, 0x4ACE, { 0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5 }
 };
@@ -357,6 +380,131 @@ static int32_t scan_cover(void) {
     return ctx.cover;
 }
 
+static void set_missing_libmpv_error(uint8_t *err, size_t err_len, int sound) {
+    fb_err_clear(err, err_len);
+    if (!err || err_len == 0) {
+        return;
+    }
+    if (frame_blood_backend_message(sound ? 1u : 0u, (uint64_t)(uintptr_t)err,
+                                    (uint64_t)err_len) == 0) {
+        fb_err_set(err, err_len, "this video format needs libmpv: see README.md");
+    }
+}
+
+static void video_params_free(void) {
+    if (g_video_path) {
+        HeapFree(GetProcessHeap(), 0, g_video_path);
+        g_video_path = NULL;
+    }
+    g_video_path_len = 0;
+    g_video_volume = 0;
+    g_video_sound = 0;
+    g_video_gif = 0;
+}
+
+static void host_video_close(void) {
+    if (g_video_player == FB_PLAYER_MF) {
+        fb_mf_close();
+    } else if (g_video_player == FB_PLAYER_MPV) {
+        fb_mpv_close();
+    }
+    g_video_player = FB_PLAYER_NONE;
+    g_video_released = 0;
+    g_video_releasing = 0;
+    g_video_resume_pending = 0;
+    g_video_failed_pending = 0;
+    g_video_error[0] = 0;
+    video_params_free();
+}
+
+static void host_video_detach(void) {
+    if (g_video_player == FB_PLAYER_MF) {
+        fb_mf_stop();
+    } else if (g_video_player == FB_PLAYER_MPV) {
+        fb_mpv_detach();
+    }
+}
+
+static void host_video_suspend(void) {
+    if (g_video_player == FB_PLAYER_MPV) {
+        (void)fb_mpv_suspend();
+    } else if (g_video_player == FB_PLAYER_MF) {
+        fb_mf_stop();
+        if (g_video_released || g_video_releasing ||
+            g_pause_state[0] == FB_PAUSE_MODE_RELEASED) {
+            g_video_released = 1;
+            g_video_releasing = 0;
+            g_video_resume_pending = 0;
+        }
+    }
+}
+
+static int host_video_resume(HWND hwnd, int pause_mode, uint8_t *err, size_t err_len) {
+    if (g_video_player == FB_PLAYER_MPV) {
+        int paused = pause_mode != FB_PAUSE_MODE_PLAYING ? 1 : 0;
+        return fb_mpv_resume(hwnd, paused, err, err_len);
+    }
+    if (g_video_player == FB_PLAYER_MF) {
+        if (g_video_released) {
+            return 1;
+        }
+        int start_paused = pause_mode != FB_PAUSE_MODE_PLAYING ? 1 : 0;
+        return fb_mf_resume(hwnd, start_paused, err, err_len);
+    }
+    fb_err_set(err, err_len, "no video to resume");
+    return 0;
+}
+
+static void host_video_set_paused(int paused) {
+    if (g_video_player == FB_PLAYER_MF) {
+        fb_mf_set_paused(paused);
+    } else if (g_video_player == FB_PLAYER_MPV) {
+        (void)fb_mpv_set_paused(paused);
+    }
+}
+
+static void host_video_release_paused(void) {
+    if (g_video_player != FB_PLAYER_MF) {
+        return;
+    }
+    if (g_video_released || g_video_releasing) {
+        return;
+    }
+    g_video_releasing = 1;
+    if (!fb_mf_release_paused()) {
+        g_video_releasing = 0;
+    }
+}
+
+static void host_video_play_from_pause(int prev_mode) {
+    if (g_video_player == FB_PLAYER_MPV) {
+        (void)fb_mpv_set_paused(0);
+        return;
+    }
+    if (g_video_player != FB_PLAYER_MF) {
+        return;
+    }
+    if (g_video_released) {
+        g_video_released = 0;
+        g_video_resume_pending = 0;
+        if (!fb_mf_resume(g_hwnd, 0, g_video_error, sizeof(g_video_error))) {
+            g_video_failed_pending = 1;
+            if (g_main_thread != 0) {
+                (void)PostThreadMessageW(g_main_thread, FB_WM_VIDEO_EVENT,
+                                         (WPARAM)FB_VIDEO_EVENT_HOST_ERROR, 0);
+            }
+        }
+        return;
+    }
+    if (g_video_releasing) {
+        g_video_resume_pending = 1;
+        return;
+    }
+    if (prev_mode == FB_PAUSE_MODE_PAUSED) {
+        fb_mf_set_paused(0);
+    }
+}
+
 static void pause_check(void) {
     if (!g_pause_enabled || g_host_kind != FB_HOST_VIDEO) {
         return;
@@ -382,12 +530,15 @@ static void pause_check(void) {
         (uint64_t)fullscreen, (uint64_t)maximized, (uint64_t)locked, (uint64_t)battery, dt,
         (uint64_t)(uintptr_t)g_pause_state);
     uint64_t new_mode = g_pause_state[0];
-    if (action == FB_PAUSE_ACTION_PLAY && prev_mode == FB_PAUSE_MODE_PAUSED &&
+    if (action == FB_PAUSE_ACTION_PLAY && prev_mode != FB_PAUSE_MODE_PLAYING &&
         new_mode == FB_PAUSE_MODE_PLAYING) {
-        (void)fb_video_set_paused(0);
+        host_video_play_from_pause((int)prev_mode);
     } else if (action == FB_PAUSE_ACTION_PAUSE && prev_mode == FB_PAUSE_MODE_PLAYING &&
                new_mode == FB_PAUSE_MODE_PAUSED) {
-        (void)fb_video_set_paused(1);
+        host_video_set_paused(1);
+    } else if (action == FB_PAUSE_ACTION_RELEASE && prev_mode == FB_PAUSE_MODE_PAUSED &&
+               new_mode == FB_PAUSE_MODE_RELEASED) {
+        host_video_release_paused();
     }
 }
 
@@ -395,6 +546,7 @@ static void pause_start(void) {
     g_pause_enabled = 1;
     g_pause_state[0] = FB_PAUSE_MODE_PLAYING;
     g_pause_state[1] = 0;
+    g_pause_state[2] = 0;
     g_pause_last_ms = GetTickCount64();
     g_pause_have_last = 1;
     g_session_locked = 0;
@@ -422,6 +574,7 @@ static void pause_stop(void) {
     g_pause_enabled = 0;
     g_pause_state[0] = FB_PAUSE_MODE_PLAYING;
     g_pause_state[1] = 0;
+    g_pause_state[2] = 0;
     g_pause_have_last = 0;
     g_session_locked = 0;
 }
@@ -582,7 +735,7 @@ static void fail_recovery(void) {
     if (g_host_kind == FB_HOST_PICTURE) {
         fb_picture_detach();
     } else if (g_host_kind == FB_HOST_VIDEO) {
-        fb_video_detach();
+        host_video_detach();
     }
     if (g_hwnd && IsWindow(g_hwnd)) {
         DestroyWindow(g_hwnd);
@@ -602,28 +755,37 @@ static void try_reattach_once(void) {
     HWND insert = NULL;
     // Recovery only probes; it never sends 0x052C or sleeps, so it stays fast.
     if (resolve_target(0, &parent, &insert)) {
-        if (!g_hwnd || !IsWindow(g_hwnd)) {
+        g_insert_after = insert;
+        int existed = (g_hwnd && IsWindow(g_hwnd)) ? 1 : 0;
+        if (!existed) {
             if (g_host_kind == FB_HOST_PICTURE) {
                 fb_picture_detach();
             } else if (g_host_kind == FB_HOST_VIDEO) {
-                (void)fb_video_suspend();
+                host_video_suspend();
             }
             g_content_ready = 0;
             g_hwnd = NULL;
             if (register_class()) {
-                g_hwnd = create_top_level_window(g_host_kind == FB_HOST_VIDEO ? 1 : 0);
+                g_hwnd = create_top_level_window(0);
             }
         }
-        int visible = g_host_kind == FB_HOST_VIDEO ? 1 : 0;
+        int visible = 0;
+        if (g_host_kind == FB_HOST_VIDEO) {
+            if (g_video_player == FB_PLAYER_MPV) {
+                visible = 1;
+            } else if (g_video_player == FB_PLAYER_MF && existed && g_content_ready &&
+                       !g_video_released) {
+                visible = 1;
+            }
+        }
         if (g_hwnd && attach_window(g_hwnd, parent, insert, visible)) {
             if (!g_content_ready) {
                 int ok = 0;
                 if (g_host_kind == FB_HOST_PICTURE) {
                     ok = fb_picture_recreate(g_hwnd, g_recovery_error, sizeof(g_recovery_error));
                 } else if (g_host_kind == FB_HOST_VIDEO) {
-                    int paused = g_pause_state[0] == FB_PAUSE_MODE_PAUSED ? 1 : 0;
-                    ok = fb_video_resume(g_hwnd, paused, g_recovery_error,
-                                         sizeof(g_recovery_error));
+                    ok = host_video_resume(g_hwnd, (int)g_pause_state[0], g_recovery_error,
+                                           sizeof(g_recovery_error));
                 }
                 if (!ok) {
                     fail_recovery();
@@ -631,7 +793,22 @@ static void try_reattach_once(void) {
                 }
                 g_content_ready = 1;
             }
-            show_window(g_hwnd, insert);
+            int show = 0;
+            if (g_host_kind == FB_HOST_PICTURE) {
+                show = 1;
+            } else if (g_host_kind == FB_HOST_VIDEO) {
+                if (g_video_player == FB_PLAYER_MPV && !g_video_released) {
+                    show = 1;
+                } else if (g_video_player == FB_PLAYER_MF && existed && g_content_ready &&
+                           !g_video_released) {
+                    show = 1;
+                }
+            }
+            if (show) {
+                show_window(g_hwnd, insert);
+            } else if (g_host_kind == FB_HOST_VIDEO && g_video_released) {
+                ShowWindow(g_hwnd, SW_HIDE);
+            }
             stop_recovery();
             return;
         }
@@ -702,8 +879,11 @@ static void cleanup_all(void) {
     if (g_host_kind == FB_HOST_PICTURE) {
         fb_picture_destroy();
     } else if (g_host_kind == FB_HOST_VIDEO) {
-        fb_video_close();
+        host_video_close();
+    } else {
+        video_params_free();
     }
+    g_insert_after = NULL;
     g_content_ready = 0;
     HWND parent = g_parent;
     if (g_hwnd && IsWindow(g_hwnd)) {
@@ -732,15 +912,118 @@ static void reset_run_state(uint8_t *err, size_t err_len) {
     g_pause_enabled = 0;
     g_pause_state[0] = FB_PAUSE_MODE_PLAYING;
     g_pause_state[1] = 0;
+    g_pause_state[2] = 0;
     g_pause_have_last = 0;
     g_session_locked = 0;
+    g_video_player = FB_PLAYER_NONE;
+    g_video_released = 0;
+    g_video_releasing = 0;
+    g_video_resume_pending = 0;
+    g_video_failed_pending = 0;
+    g_video_error[0] = 0;
+    g_insert_after = NULL;
+    video_params_free();
+}
+
+static int host_video_event(UINT ev, uint32_t generation, uint8_t *err, size_t err_len) {
+    if (ev == FB_VIDEO_EVENT_HOST_ERROR) {
+        if (g_video_failed_pending) {
+            g_video_failed_pending = 0;
+            fb_err_set(err, err_len, (const char *)g_video_error);
+            return 1;
+        }
+        return 0;
+    }
+    if (generation == 0 || generation != fb_mf_generation()) {
+        return 0;
+    }
+    if (ev == FB_VIDEO_EVENT_READY) {
+        if (g_video_player != FB_PLAYER_MF) {
+            return 0;
+        }
+        g_content_ready = 1;
+        g_video_released = 0;
+        if (g_hwnd && IsWindow(g_hwnd)) {
+            show_window(g_hwnd, g_insert_after);
+        }
+        if (g_pause_enabled && g_pause_state[0] != FB_PAUSE_MODE_PLAYING) {
+            fb_mf_set_paused(1);
+        }
+        return 0;
+    }
+    if (ev == FB_VIDEO_EVENT_RELEASED) {
+        if (g_video_player != FB_PLAYER_MF) {
+            return 0;
+        }
+        g_video_releasing = 0;
+        g_video_released = 1;
+        g_content_ready = 0;
+        fb_mf_stop();
+        if (g_hwnd && IsWindow(g_hwnd)) {
+            ShowWindow(g_hwnd, SW_HIDE);
+        }
+        if (g_pause_state[0] == FB_PAUSE_MODE_PLAYING || g_video_resume_pending) {
+            g_video_resume_pending = 0;
+            g_video_released = 0;
+            if (!fb_mf_resume(g_hwnd, 0, err, err_len)) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (ev == FB_VIDEO_EVENT_START_FAILED) {
+        if (g_video_player != FB_PLAYER_MF) {
+            return 0;
+        }
+        fb_mf_close();
+        g_video_releasing = 0;
+        g_video_released = 0;
+        g_video_resume_pending = 0;
+        int backend = frame_blood_video_backend(g_video_gif ? 1u : 0u,
+                                               g_video_sound ? 1u : 0u,
+                                               fb_mpv_dll_present() ? 1u : 0u, 1);
+        if (backend == 2) {
+            g_video_player = FB_PLAYER_MPV;
+            if (g_hwnd && IsWindow(g_hwnd)) {
+                show_window(g_hwnd, g_insert_after);
+            }
+            if (!fb_mpv_open(g_hwnd, g_video_path, g_video_path_len, g_video_volume,
+                             g_video_sound, err, err_len)) {
+                g_video_player = FB_PLAYER_NONE;
+                return 1;
+            }
+            g_content_ready = 1;
+            if (g_pause_enabled && g_pause_state[0] != FB_PAUSE_MODE_PLAYING) {
+                (void)fb_mpv_set_paused(1);
+            }
+            return 0;
+        }
+        g_video_player = FB_PLAYER_NONE;
+        set_missing_libmpv_error(err, err_len, g_video_sound);
+        return 1;
+    }
+    if (ev == FB_VIDEO_EVENT_ERROR) {
+        if (g_video_player != FB_PLAYER_MF) {
+            return 0;
+        }
+        fb_mf_get_error(err, err_len);
+        if (!err || err_len == 0 || err[0] == 0) {
+            fb_err_set(err, err_len, "video playback failed");
+        }
+        return 1;
+    }
+    return 0;
 }
 
 static int run_host_loop(uint8_t *err, size_t err_len) {
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (g_host_kind == FB_HOST_VIDEO && msg.message == FB_WM_MPV_WAKE) {
-            if (fb_video_drain(err, err_len) != 0) {
+            if (g_video_player == FB_PLAYER_MPV && fb_mpv_drain(err, err_len) != 0) {
+                return 1;
+            }
+        } else if (g_host_kind == FB_HOST_VIDEO && msg.message == FB_WM_VIDEO_EVENT) {
+            if (host_video_event((UINT)msg.wParam, (uint32_t)msg.lParam, err, err_len) != 0) {
                 return 1;
             }
         } else {
@@ -897,7 +1180,7 @@ int32_t fb_run(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint32_t h,
 }
 
 int32_t fb_run_video(const uint8_t *path, size_t path_len, uint32_t volume, uint32_t sound,
-                     uint32_t pause, int32_t mon_left, int32_t mon_top,
+                     uint32_t gif, uint32_t pause, int32_t mon_left, int32_t mon_top,
                      uint32_t mon_w, uint32_t mon_h, uint8_t *err, size_t err_len) {
     reset_run_state(err, err_len);
     if (!path || path_len == 0) {
@@ -926,9 +1209,29 @@ int32_t fb_run_video(const uint8_t *path, size_t path_len, uint32_t volume, uint
         fb_err_set(err, err_len, "monitor dimensions exceed the pixel limit");
         return -1;
     }
-    if (!fb_video_check_dll(err, err_len)) {
+    int sound_flag = sound != 0 ? 1 : 0;
+    int gif_flag = gif != 0 ? 1 : 0;
+    int backend = frame_blood_video_backend((uint64_t)(gif_flag ? 1u : 0u),
+                                            (uint64_t)(sound_flag ? 1u : 0u),
+                                            fb_mpv_dll_present() ? 1u : 0u, 0u);
+    if (backend == 0) {
+        set_missing_libmpv_error(err, err_len, sound_flag);
         return -1;
     }
+    uint8_t *path_copy = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, path_len + 1);
+    if (!path_copy) {
+        fb_err_set(err, err_len, "could not allocate the video path");
+        return -1;
+    }
+    for (size_t i = 0; i < path_len; i++) {
+        path_copy[i] = path[i];
+    }
+    path_copy[path_len] = 0;
+    g_video_path = path_copy;
+    g_video_path_len = path_len;
+    g_video_volume = volume;
+    g_video_sound = sound_flag;
+    g_video_gif = gif_flag;
     if (!host_setup_common(mon_left, mon_top, mon_w, mon_h, FB_HOST_VIDEO, err, err_len)) {
         cleanup_all();
         return -1;
@@ -940,13 +1243,15 @@ int32_t fb_run_video(const uint8_t *path, size_t path_len, uint32_t volume, uint
         cleanup_all();
         return -1;
     }
-    g_hwnd = create_top_level_window(1);
+    g_insert_after = insert_after;
+    int window_visible = backend == 2 ? 1 : 0;
+    g_hwnd = create_top_level_window(window_visible);
     if (!g_hwnd) {
         fb_err_set_win32(err, err_len, "CreateWindowExW", GetLastError());
         cleanup_all();
         return -1;
     }
-    if (!attach_window(g_hwnd, parent, insert_after, 1)) {
+    if (!attach_window(g_hwnd, parent, insert_after, window_visible)) {
         fb_err_set_win32(err, err_len, "SetParent/SetWindowPos", GetLastError());
         cleanup_all();
         return -1;
@@ -963,12 +1268,23 @@ int32_t fb_run_video(const uint8_t *path, size_t path_len, uint32_t volume, uint
         return -1;
     }
     g_console_handler_installed = 1;
-    if (!fb_video_open(g_hwnd, path, path_len, volume, sound != 0 ? 1 : 0, err, err_len)) {
-        cleanup_all();
-        return -1;
+    if (backend == 1) {
+        g_video_player = FB_PLAYER_MF;
+        if (!fb_mf_open_start(g_hwnd, g_video_path, g_video_path_len, mon_w, mon_h,
+                              err, err_len)) {
+            cleanup_all();
+            return -1;
+        }
+    } else {
+        g_video_player = FB_PLAYER_MPV;
+        if (!fb_mpv_open(g_hwnd, g_video_path, g_video_path_len, g_video_volume,
+                         g_video_sound, err, err_len)) {
+            cleanup_all();
+            return -1;
+        }
+        g_content_ready = 1;
+        show_window(g_hwnd, insert_after);
     }
-    g_content_ready = 1;
-    show_window(g_hwnd, insert_after);
     if (pause != 0) {
         pause_start();
         pause_check();
