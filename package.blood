@@ -10,10 +10,10 @@ Package {
     }
     deps: [Dep { name: "image", source: .Blood }]
     ffi: .Some { value: Ffi {
-        symbols: ["fb_primary_monitor", "fb_run", "fb_run_video", "fb_test_composition", "fb_test_video", "fb_test_missing_dll", "fb_test_pause", "fb_test_mf", "fb_test_mf_file", "fb_test_mf_resume_past_end", "fb_test_mf_no_frames", "fb_test_mf_stale", "frame_blood_select_target", "frame_blood_window_cover", "frame_blood_pause_step", "frame_blood_video_backend", "frame_blood_backend_message"]
+        symbols: ["fb_run_image", "fb_run_video", "fb_test_composition", "fb_test_video", "fb_test_missing_dll", "fb_test_pause", "fb_test_mf", "fb_test_mf_file", "fb_test_mf_resume_past_end", "fb_test_mf_no_frames", "fb_test_mf_stale", "fb_test_mf_multi", "fb_test_callbacks", "frame_blood_select_target", "frame_blood_window_cover", "frame_blood_pause_step", "frame_blood_video_backend", "frame_blood_backend_message", "frame_blood_monitor_select", "frame_blood_monitor_diff", "frame_blood_monitor_pause", "frame_blood_primary_monitor_index", "frame_blood_cover_crop", "frame_blood_image_scale"]
         windows: Link {
-            c_sources: ["desktop.c", "picture.c", "mpv.c", "mf.c", "probe.c"]
-            libs: ["user32", "d3d11", "dxgi", "dcomp", "dwmapi", "wtsapi32", "psapi", "mfplat", "mfreadwrite", "mfuuid", "ole32", "shlwapi", "winmm"]
+            c_sources: ["desktop.c", "layout.c", "pause_host.c", "picture.c", "mpv.c", "mf.c", "probe.c"]
+            libs: ["user32", "d3d11", "dxgi", "dcomp", "dwmapi", "wtsapi32", "psapi", "mfplat", "mfreadwrite", "mfuuid", "ole32", "shlwapi", "winmm", "shcore"]
         }
     } }
 }

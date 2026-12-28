@@ -12,56 +12,74 @@ priv fn report_image_error(path: str, err: ImageError) needs { std.sys.Stdio } {
     }
 }
 
+pub struct ImageRequest {
+    pub path: str
+    pub monitor: MonitorChoice
+}
+
+pub fn parse_image_args(args: [str]) -> Result<ImageRequest, str> {
+    if args.len() == 0 || args[0] != "image" {
+        return .Err("missing path for image")
+    }
+    let path: Option<str> = .None
+    let monitor: MonitorChoice = .All
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--monitor" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --monitor (use all, primary or a number)")
+            }
+            let raw = args[i + 1].clone()
+            match parse_monitor_choice(raw) {
+                .Some(choice) => monitor = choice,
+                .None => {
+                    return .Err("invalid --monitor '$raw' (use all, primary or a number from 1)")
+                },
+            }
+            i += 2
+        } else if arg.starts_with("--") {
+            return .Err("unknown image option '$arg'")
+        } else if path is .Some(_) {
+            return .Err("unexpected argument '$arg' for image")
+        } else {
+            if arg.is_empty() {
+                return .Err("missing path for image")
+            }
+            path = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(chosen) = path else { return .Err("missing path for image") }
+    .Ok(ImageRequest { path: chosen, monitor })
+}
+
 /// Shows a static image behind the desktop icons until Ctrl+C or console close.
-pub fn show_image(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } {
-    let bytes = std.sys.Fs.read(path) catch {
+pub fn show_image(req: ImageRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } {
+    let bytes = std.sys.Fs.read(req.path) catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("frame-blood: cannot read image '$path'")
+            std.sys.Stdio.eprintln("frame-blood: cannot read image '${req.path}'")
             return 1
         }
     }
     let decoded = decode_image(bytes) catch {
         err => {
-            report_image_error(path, err)
+            report_image_error(req.path, err)
             return 1
         }
     }
-
-    let monitor: Vec<i32> = std.Vec.filled(4, 0)
-    let query = Desktop.primary_monitor(mut monitor.view_of_mut())
-    if query != 0 {
-        std.sys.Stdio.eprintln("frame-blood: cannot query the primary monitor")
-        return 1
+    let (monitor_kind, monitor_index) = match req.monitor {
+        .All => (0u32, 0u32),
+        .Primary => (1u32, 0u32),
+        .Number(n) => (2u32, n),
     }
-    let left = monitor[0]
-    let top = monitor[1]
-    if monitor[2] <= 0 || monitor[3] <= 0 {
-        std.sys.Stdio.eprintln("frame-blood: primary monitor has invalid dimensions")
-        return 1
-    }
-    let mon_w = monitor[2].to_u32()
-    let mon_h = monitor[3].to_u32()
-    if !dimensions_ok(mon_w, mon_h) {
-        std.sys.Stdio.eprintln("frame-blood: primary monitor has invalid dimensions")
-        return 1
-    }
-
-    let fitted = scale_cover(decoded, mon_w, mon_h) catch {
-        err => {
-            std.sys.Stdio.eprintln("frame-blood: cannot scale image '$path'")
-            return 1
-        }
-    }
-
-    let message: Vec<u8> = std.Vec.filled(256, 0)
-    let rc = Desktop.run_host(
-        fitted.pixels.view_of(),
-        mon_w,
-        mon_h,
-        left,
-        top,
-        mon_w,
-        mon_h,
+    let message: Vec<u8> = std.Vec.filled(512, 0)
+    let rc = Desktop.run_image(
+        decoded.pixels.view_of(),
+        decoded.w,
+        decoded.h,
+        monitor_kind,
+        monitor_index,
         mut message.view_of_mut(),
     )
     if rc != 0 {

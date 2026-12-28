@@ -17,10 +17,7 @@ typedef struct FbComposition {
     FbDCompSurface *surface;
 } FbComposition;
 
-static FbComposition g_picture_comp;
-static const uint8_t *g_picture_rgba;
-static uint32_t g_picture_w;
-static uint32_t g_picture_h;
+static FbComposition g_picture_comp[FB_MAX_TARGETS];
 
 // Composition content kept alive while the window exists; the WARP D3D11 device,
 // context and temporary upload buffer are released right after the one-time upload.
@@ -50,27 +47,9 @@ static void release_composition(FbComposition *comp) {
 // One-time WARP upload into a DirectComposition B8G8R8A8 surface (alpha ignored).
 // WARP is a software D3D11 device: it copies the picture once without waking the
 // GPU, has no idle render work, and cannot report hardware device loss/reset.
-static int create_composition(HWND hwnd, const uint8_t *rgba, uint32_t w, uint32_t h,
+static int create_composition(HWND hwnd, const uint8_t *bgra, uint32_t w, uint32_t h,
                               FbComposition *out, uint8_t *err, size_t err_len) {
     memset(out, 0, sizeof(*out));
-    uint64_t count = (uint64_t)w * (uint64_t)h;
-    if (count > (uint64_t)(SIZE_MAX / 4)) {
-        fb_err_set(err, err_len, "image size overflows the upload buffer");
-        return 0;
-    }
-    size_t byte_count = (size_t)count * 4;
-    uint8_t *bgra = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, byte_count);
-    if (!bgra) {
-        fb_err_set(err, err_len, "could not allocate the upload buffer");
-        return 0;
-    }
-    for (size_t i = 0; i < (size_t)count; i++) {
-        bgra[i * 4 + 0] = rgba[i * 4 + 2];
-        bgra[i * 4 + 1] = rgba[i * 4 + 1];
-        bgra[i * 4 + 2] = rgba[i * 4 + 0];
-        bgra[i * 4 + 3] = 255;
-    }
-
     HRESULT hr;
     ID3D11Device *d3d = NULL;
     ID3D11DeviceContext *context = NULL;
@@ -209,7 +188,6 @@ static int create_composition(HWND hwnd, const uint8_t *rgba, uint32_t w, uint32
     if (d3d) {
         (void)d3d->lpVtbl->Release(d3d);
     }
-    HeapFree(GetProcessHeap(), 0, bgra);
     return 1;
 
 fail:
@@ -228,43 +206,28 @@ fail:
     if (d3d) {
         (void)d3d->lpVtbl->Release(d3d);
     }
-    HeapFree(GetProcessHeap(), 0, bgra);
     release_composition(out);
     return 0;
 }
 
-int fb_picture_create(HWND hwnd, const uint8_t *rgba, uint32_t w, uint32_t h,
+int fb_picture_create(int slot, HWND hwnd, const uint8_t *bgra, uint32_t w, uint32_t h,
                       uint8_t *err, size_t err_len) {
-    release_composition(&g_picture_comp);
-    if (!create_composition(hwnd, rgba, w, h, &g_picture_comp, err, err_len)) {
-        g_picture_rgba = NULL;
-        g_picture_w = 0;
-        g_picture_h = 0;
+    if (slot < 0 || slot >= FB_MAX_TARGETS) {
+        fb_err_set(err, err_len, "invalid picture slot");
         return 0;
     }
-    g_picture_rgba = rgba;
-    g_picture_w = w;
-    g_picture_h = h;
-    return 1;
+    release_composition(&g_picture_comp[slot]);
+    return create_composition(hwnd, bgra, w, h, &g_picture_comp[slot], err, err_len);
 }
 
-int fb_picture_recreate(HWND hwnd, uint8_t *err, size_t err_len) {
-    if (!g_picture_rgba || g_picture_w == 0 || g_picture_h == 0) {
-        fb_err_set(err, err_len, "no picture to recreate");
-        return 0;
+void fb_picture_detach(int slot) {
+    if (slot >= 0 && slot < FB_MAX_TARGETS) {
+        release_composition(&g_picture_comp[slot]);
     }
-    release_composition(&g_picture_comp);
-    return create_composition(hwnd, g_picture_rgba, g_picture_w, g_picture_h,
-                              &g_picture_comp, err, err_len);
 }
 
-void fb_picture_detach(void) {
-    release_composition(&g_picture_comp);
-}
-
-void fb_picture_destroy(void) {
-    release_composition(&g_picture_comp);
-    g_picture_rgba = NULL;
-    g_picture_w = 0;
-    g_picture_h = 0;
+void fb_picture_destroy_all(void) {
+    for (int i = 0; i < FB_MAX_TARGETS; i++) {
+        release_composition(&g_picture_comp[i]);
+    }
 }

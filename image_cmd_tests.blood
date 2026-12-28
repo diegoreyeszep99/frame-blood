@@ -32,33 +32,22 @@ test "oversized image has its own error message" {
     }
 }
 
-test "fb_run rejects a short pixel buffer before touching the desktop" {
-    provide { Desktop } {
-        let pixels: Vec<u8> = std.Vec.filled(23, 0)
-        let message: Vec<u8> = std.Vec.filled(256, 0)
-        let rc = Desktop.run_host(pixels.view_of(), 3, 2, 0, 0, 3, 2, mut message.view_of_mut())
-        assert rc == -1
-        assert c_message(message.view_of()) == "pixel buffer is smaller than the image"
+test "image option parsing accepts monitor choices and rejects bad values" {
+    match parse_image_args(["image", "picture.png", "--monitor", "all"]) {
+        .Ok(req) => assert req.monitor == .All,
+        .Err(_) => assert false,
     }
-}
-
-test "fb_run rejects a mismatched monitor height before touching the desktop" {
-    provide { Desktop } {
-        let pixels: Vec<u8> = std.Vec.filled(24, 0)
-        let message: Vec<u8> = std.Vec.filled(256, 0)
-        let rc = Desktop.run_host(pixels.view_of(), 3, 2, 0, 0, 3, 4, mut message.view_of_mut())
-        assert rc == -1
-        assert c_message(message.view_of()) == "scaled image does not match the monitor size"
+    match parse_image_args(["image", "--monitor", "1", "picture.png"]) {
+        .Ok(req) => assert req.monitor == .Number(1),
+        .Err(_) => assert false,
     }
-}
-
-test "fb_run rejects a mismatched monitor width before touching the desktop" {
-    provide { Desktop } {
-        let pixels: Vec<u8> = std.Vec.filled(24, 0)
-        let message: Vec<u8> = std.Vec.filled(256, 0)
-        let rc = Desktop.run_host(pixels.view_of(), 3, 2, 0, 0, 4, 2, mut message.view_of_mut())
-        assert rc == -1
-        assert c_message(message.view_of()) == "scaled image does not match the monitor size"
+    match parse_image_args(["image", "picture.png", "--monitor", "0"]) {
+        .Ok(req) => assert req.monitor == .Number(0),
+        .Err(_) => assert false,
+    }
+    match parse_image_args(["image", "picture.png", "--monitor", "left"]) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg == "invalid --monitor 'left' (use all, primary or a number from 1)",
     }
 }
 

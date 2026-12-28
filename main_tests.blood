@@ -11,7 +11,7 @@ test "version prints the version and exits zero" {
 test "help prints help and exits zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run(["--help"])? == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path>    Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path> [--monitor all|primary|N]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. Monitors are numbered from 1 left to right, then top to bottom.\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
@@ -20,7 +20,7 @@ test "no arguments prints usage on stderr and exits non-zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run([])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path> | video <path> [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
     }
 }
 
@@ -28,32 +28,57 @@ test "unknown argument prints usage on stderr and exits non-zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run(["--bogus"])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path> | video <path> [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
     }
 }
 
-test "parse accepts an image path" {
+test "parse accepts an image path and monitor choice" {
     let cmd = parse(["image", "picture.png"])
     match cmd {
-        .Image(path) => assert path == "picture.png",
+        .Image(req) => {
+            assert req.path == "picture.png"
+            assert req.monitor == .All
+        },
+        _ => assert false,
+    }
+    let cmd2 = parse(["image", "--monitor", "2", "picture.png"])
+    match cmd2 {
+        .Image(req) => {
+            assert req.path == "picture.png"
+            assert req.monitor == .Number(2)
+        },
+        _ => assert false,
+    }
+    let cmd3 = parse(["image", "picture.png", "--monitor", "primary"])
+    match cmd3 {
+        .Image(req) => assert req.monitor == .Primary,
         _ => assert false,
     }
 }
 
-test "parse rejects image without a path or with extra arguments" {
-    let missing = parse(["image"])
-    let extra = parse(["image", "a.png", "b.png"])
-    let empty = parse(["image", ""])
-    match missing {
-        .Usage => assert true,
+test "parse rejects image without a path, unknown options or bad monitor values" {
+    match parse(["image"]) {
+        .Invalid(msg) => assert msg == "missing path for image",
         _ => assert false,
     }
-    match extra {
-        .Usage => assert true,
+    match parse(["image", "a.png", "b.png"]) {
+        .Invalid(msg) => assert msg == "unexpected argument 'b.png' for image",
         _ => assert false,
     }
-    match empty {
-        .Usage => assert true,
+    match parse(["image", ""]) {
+        .Invalid(msg) => assert msg == "missing path for image",
+        _ => assert false,
+    }
+    match parse(["image", "--bogus", "a.png"]) {
+        .Invalid(msg) => assert msg == "unknown image option '--bogus'",
+        _ => assert false,
+    }
+    match parse(["image", "--monitor", "left", "a.png"]) {
+        .Invalid(msg) => assert msg == "invalid --monitor 'left' (use all, primary or a number from 1)",
+        _ => assert false,
+    }
+    match parse(["image", "--monitor"]) {
+        .Invalid(msg) => assert msg == "missing value for --monitor (use all, primary or a number)",
         _ => assert false,
     }
 }

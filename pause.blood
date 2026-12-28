@@ -95,6 +95,36 @@ pub struct PauseFacts {
     pub battery_saver: bool
 }
 
+@derive(Copy, Eq)
+pub struct MonitorPauseState {
+    pub covered: bool
+    pub clear_ms: u64
+}
+
+@derive(Copy, Eq)
+pub struct MonitorPauseStep {
+    pub covered: bool
+    pub clear_ms: u64
+    pub present: bool
+}
+
+/// Per-monitor cover policy with the same clear hysteresis as the single
+/// monitor policy. A covered monitor stops presenting; session lock and
+/// battery saver are folded into `covered_now` by the host.
+pub fn decide_monitor_cover(covered_now: bool, prev: MonitorPauseState, dt_ms: u64) -> MonitorPauseStep {
+    if covered_now {
+        return MonitorPauseStep { covered: true, clear_ms: 0, present: false }
+    }
+    if prev.covered {
+        let clear = prev.clear_ms + dt_ms
+        if clear >= RESUME_HOLD_MS {
+            return MonitorPauseStep { covered: false, clear_ms: 0, present: true }
+        }
+        return MonitorPauseStep { covered: true, clear_ms: clear, present: false }
+    }
+    MonitorPauseStep { covered: false, clear_ms: 0, present: true }
+}
+
 /// Pure pause policy: default settings from upstream PausePolicy::default():
 /// pause_on_fullscreen, pause_on_maximized, pause_on_session_lock and
 /// pause_on_battery_saver on; pause_on_battery off; per-monitor scope.

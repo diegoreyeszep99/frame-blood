@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-only
+﻿// SPDX-License-Identifier: GPL-3.0-only
 // Test-only entry points kept out of the production hosting path: they exercise
 // composition and libmpv playback on a hidden, unparented top-level window of our
 // own. Success here never proves visibility on the user's desktop.
 
-#include "fb_internal.h"
+#include "host_internal.h"
 #include <psapi.h>
 #include <string.h>
 
@@ -64,8 +64,8 @@ int32_t fb_test_composition(const uint8_t *pixels, size_t pixels_len, uint32_t w
     if (!hwnd) {
         return -1;
     }
-    int ok = fb_picture_create(hwnd, pixels, w, h, err, err_len);
-    fb_picture_destroy();
+    int ok = fb_picture_create(0, hwnd, pixels, w, h, err, err_len);
+    fb_picture_destroy_all();
     probe_destroy_window(hwnd, cls);
     return ok ? 0 : -1;
 }
@@ -363,6 +363,35 @@ static int probe_pump_video_ms(uint32_t ms, ProbeVideoEvents *ev, uint8_t *err, 
     return 1;
 }
 
+static int probe_mf_set_single(HWND hwnd, uint32_t w, uint32_t h) {
+    FbMfTargetSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.id = 1;
+    spec.hwnd = hwnd;
+    spec.width = w;
+    spec.height = h;
+    spec.present = 1;
+    return fb_mf_set_targets(&spec, 1);
+}
+
+static int probe_mf_start_single(HWND hwnd, const uint8_t *path, size_t path_len,
+                                 uint32_t w, uint32_t h, uint8_t *err, size_t err_len) {
+    if (!probe_mf_set_single(hwnd, w, h)) {
+        fb_err_set(err, err_len, "could not set the Media Foundation target");
+        return 0;
+    }
+    return fb_mf_open_start(path, path_len, err, err_len);
+}
+
+static int probe_mf_resume_single(HWND hwnd, uint32_t w, uint32_t h, int paused,
+                                  uint8_t *err, size_t err_len) {
+    if (!probe_mf_set_single(hwnd, w, h)) {
+        fb_err_set(err, err_len, "could not set the Media Foundation target");
+        return 0;
+    }
+    return fb_mf_resume(paused, err, err_len);
+}
+
 static void probe_append_kv_u32(uint8_t *report, size_t report_len, size_t *at,
                                 const char *key, unsigned long value) {
     fb_err_append(report, report_len, at, key);
@@ -398,7 +427,7 @@ int32_t fb_test_mf(const uint8_t *path, size_t path_len,
     uint64_t wraps = 0;
     int recovered = 0;
 
-    if (!fb_mf_open_start(hwnd, path, path_len, 2560, 1440, err, err_len)) {
+    if (!probe_mf_start_single(hwnd, path, path_len, 2560, 1440, err, err_len)) {
         goto done;
     }
     opened = 1;
@@ -540,7 +569,7 @@ int32_t fb_test_mf(const uint8_t *path, size_t path_len,
     }
     int ready_target = ev.ready_count + 1;
     t0 = GetTickCount64();
-    if (!fb_mf_resume(hwnd, 0, err, err_len)) {
+    if (!probe_mf_resume_single(hwnd, 2560, 1440, 0, err, err_len)) {
         goto done;
     }
     for (;;) {
@@ -595,7 +624,7 @@ int32_t fb_test_mf(const uint8_t *path, size_t path_len,
         goto done;
     }
     int ready_paused_target = ev.ready_count + 1;
-    if (!fb_mf_resume(hwnd, 1, err, err_len)) {
+    if (!probe_mf_resume_single(hwnd, 2560, 1440, 1, err, err_len)) {
         goto done;
     }
     t0 = GetTickCount64();
@@ -719,7 +748,7 @@ int32_t fb_test_mf_file(const uint8_t *path, size_t path_len, uint32_t gif_flag,
     memset(&ev, 0, sizeof(ev));
     uint8_t mf_err[256];
     memset(mf_err, 0, sizeof(mf_err));
-    if (fb_mf_open_start(hwnd, path, path_len, 640, 360, err, err_len)) {
+    if (probe_mf_start_single(hwnd, path, path_len, 640, 360, err, err_len)) {
         uint64_t t0 = GetTickCount64();
         for (;;) {
             if (!probe_pump_video(&ev, err, err_len)) {
@@ -1028,7 +1057,7 @@ int32_t fb_test_mf_resume_past_end(const uint8_t *path, size_t path_len,
     memset(&ev, 0, sizeof(ev));
     int opened = 0;
     int ok = 0;
-    if (!fb_mf_open_start(hwnd, path, path_len, 2560, 1440, err, err_len)) {
+    if (!probe_mf_start_single(hwnd, path, path_len, 2560, 1440, err, err_len)) {
         goto done;
     }
     opened = 1;
@@ -1061,7 +1090,7 @@ int32_t fb_test_mf_resume_past_end(const uint8_t *path, size_t path_len,
     uint8_t play_err[256];
     memset(play_err, 0, sizeof(play_err));
     t0 = GetTickCount64();
-    if (!fb_mf_resume(hwnd, 0, play_err, sizeof(play_err))) {
+    if (!probe_mf_resume_single(hwnd, 2560, 1440, 0, play_err, sizeof(play_err))) {
         fb_err_set(err, err_len, (const char *)play_err);
         goto done;
     }
@@ -1158,7 +1187,7 @@ int32_t fb_test_mf_no_frames(const uint8_t *path, size_t path_len,
     uint8_t thread_err[256];
     memset(thread_err, 0, sizeof(thread_err));
     uint64_t t0 = GetTickCount64();
-    if (!fb_mf_open_start(hwnd, temp_utf8, temp_len, 640, 360, err, err_len)) {
+    if (!probe_mf_start_single(hwnd, temp_utf8, temp_len, 640, 360, err, err_len)) {
         goto done;
     }
     opened = 1;
@@ -1222,7 +1251,7 @@ int32_t fb_test_mf_stale(const uint8_t *path, size_t path_len,
     memset(&ev, 0, sizeof(ev));
     int opened = 0;
     int ok = 0;
-    if (!fb_mf_open_start(hwnd, path, path_len, 2560, 1440, err, err_len)) {
+    if (!probe_mf_start_single(hwnd, path, path_len, 2560, 1440, err, err_len)) {
         goto done;
     }
     opened = 1;
@@ -1288,7 +1317,7 @@ int32_t fb_test_mf_stale(const uint8_t *path, size_t path_len,
                              (LPARAM)old_generation);
     int ready_target = ev.ready_count + 1;
     t0 = GetTickCount64();
-    if (!fb_mf_resume(hwnd, 0, err, err_len)) {
+    if (!probe_mf_resume_single(hwnd, 2560, 1440, 0, err, err_len)) {
         goto done;
     }
     for (;;) {
@@ -1341,6 +1370,664 @@ done:
     }
     probe_destroy_window(hwnd, cls);
     return ok ? 0 : -1;
+}
+
+static int probe_mf_wait_ready(ProbeVideoEvents *ev, int ready_target, int failed_target,
+                               int error_target, uint32_t timeout_ms,
+                               uint8_t *err, size_t err_len) {
+    uint64_t t0 = GetTickCount64();
+    for (;;) {
+        if (!probe_pump_video(ev, err, err_len)) {
+            return 0;
+        }
+        if (ev->ready_count >= ready_target) {
+            return 1;
+        }
+        if (ev->start_failed_count >= failed_target || ev->error_count >= error_target) {
+            fb_mf_get_error(err, err_len);
+            return 0;
+        }
+        if (GetTickCount64() - t0 >= (uint64_t)timeout_ms) {
+            fb_err_set(err, err_len, "timed out waiting for Media Foundation ready");
+            return 0;
+        }
+        Sleep(1);
+    }
+}
+
+static int probe_mf_target_frames(uint64_t id, FbMfTargetStats *out) {
+    return fb_mf_get_target_stats(id, out);
+}
+
+int32_t fb_test_mf_multi(const uint8_t *path, size_t path_len,
+                         uint8_t *report, size_t report_len,
+                         uint8_t *err, size_t err_len) {
+    fb_err_clear(err, err_len);
+    fb_err_clear(report, report_len);
+    const wchar_t *cls1 = L"FrameBloodProbeMfMulti1";
+    const wchar_t *cls2 = L"FrameBloodProbeMfMulti2";
+    const wchar_t *cls3 = L"FrameBloodProbeMfMulti3";
+    HWND hwnd1 = probe_create_window(cls1, WS_EX_NOREDIRECTIONBITMAP, 2560, 1440, err, err_len);
+    if (!hwnd1) {
+        return -1;
+    }
+    HWND hwnd2 = probe_create_window(cls2, WS_EX_NOREDIRECTIONBITMAP, 1600, 1200, err, err_len);
+    if (!hwnd2) {
+        probe_destroy_window(hwnd1, cls1);
+        return -1;
+    }
+    HWND hwnd3 = probe_create_window(cls3, WS_EX_NOREDIRECTIONBITMAP, 1920, 1080, err, err_len);
+    if (!hwnd3) {
+        probe_destroy_window(hwnd1, cls1);
+        probe_destroy_window(hwnd2, cls2);
+        return -1;
+    }
+    ProbeVideoEvents ev;
+    memset(&ev, 0, sizeof(ev));
+    FbMfTargetSpec specs[2];
+    int opened = 0;
+    int ok = 0;
+    int crop1_ok = 0, crop2_ok = 0;
+    int local_failure_ok = 0, pending_ok = 0;
+    int covered_ok = 0, rejoin_ok = 0, released_ok = 0, resumed_ok = 0;
+    int added_ok = 0, removed_ok = 0, stops_ok = 0;
+    uint64_t f1 = 0, f2 = 0, f3 = 0;
+    uint64_t t0 = 0;
+
+    memset(specs, 0, sizeof(specs));
+    specs[0].id = 1;
+    specs[0].hwnd = hwnd1;
+    specs[0].width = 2560;
+    specs[0].height = 1440;
+    specs[0].present = 1;
+    specs[1].id = 2;
+    specs[1].hwnd = hwnd2;
+    specs[1].width = 1600;
+    specs[1].height = 1200;
+    specs[1].present = 1;
+    if (!fb_mf_set_targets(specs, 2)) {
+        fb_err_set(err, err_len, "could not set two Media Foundation targets");
+        goto done;
+    }
+    if (!fb_mf_open_start(path, path_len, err, err_len)) {
+        goto done;
+    }
+    opened = 1;
+    if (!probe_mf_wait_ready(&ev, 1, 1, 1, 8000, err, err_len)) {
+        goto done;
+    }
+    // Let both targets present a few frames and verify independent crops.
+    if (!probe_pump_video_ms(350, &ev, err, err_len)) {
+        goto done;
+    }
+    FbMfTargetStats st1, st2, st3;
+    memset(&st1, 0, sizeof(st1));
+    memset(&st2, 0, sizeof(st2));
+    if (!probe_mf_target_frames(1, &st1) || !probe_mf_target_frames(2, &st2)) {
+        fb_err_set(err, err_len, "both Media Foundation targets were not published");
+        goto done;
+    }
+    crop1_ok = st1.src_x == 0 && st1.src_y == 0 && st1.src_w == 2560 && st1.src_h == 1440;
+    crop2_ok = st2.src_x == 320 && st2.src_y == 0 && st2.src_w == 1920 && st2.src_h == 1440;
+    if (!crop1_ok || !crop2_ok) {
+        fb_err_set(err, err_len, "per-monitor cover crop was wrong");
+        goto done;
+    }
+    f1 = st1.frames;
+    f2 = st2.frames;
+    if (!probe_pump_video_ms(350, &ev, err, err_len)) {
+        goto done;
+    }
+    if (!probe_mf_target_frames(1, &st1) || !probe_mf_target_frames(2, &st2)) {
+        goto done;
+    }
+    if (st1.frames <= f1 || st2.frames <= f2) {
+        fb_err_set(err, err_len, "both targets did not advance from one decoder");
+        goto done;
+    }
+
+    // Inject one output failure: target 2 drops locally while target 1 advances.
+    uint64_t f1_before_fail = st1.frames;
+    fb_mf_test_fail_target(2, 1);
+    if (!probe_pump_video_ms(300, &ev, err, err_len)) {
+        goto done;
+    }
+    memset(&st1, 0, sizeof(st1));
+    memset(&st2, 0, sizeof(st2));
+    if (!probe_mf_target_frames(1, &st1) || st1.frames <= f1_before_fail ||
+        probe_mf_target_frames(2, &st2)) {
+        fb_err_set(err, err_len, "one failed output stopped the surviving output");
+        goto done;
+    }
+    uint64_t f1_before_retry = st1.frames;
+    if (!fb_mf_set_targets(specs, 2) || !fb_mf_wait_targets(1000)) {
+        fb_err_set(err, err_len, "failed output retry target update did not apply");
+        goto done;
+    }
+    t0 = GetTickCount64();
+    for (;;) {
+        memset(&st1, 0, sizeof(st1));
+        memset(&st2, 0, sizeof(st2));
+        if (probe_mf_target_frames(1, &st1) && probe_mf_target_frames(2, &st2) &&
+            st1.frames > f1_before_retry && st2.frames > 0) {
+            break;
+        }
+        if (GetTickCount64() - t0 >= 3000) {
+            fb_err_set(err, err_len, "failed output did not recover on retry");
+            goto done;
+        }
+        if (!probe_pump_video_ms(20, &ev, err, err_len)) {
+            goto done;
+        }
+    }
+    local_failure_ok = 1;
+
+    // One covered target stops presenting while the other keeps playing.
+    specs[0].present = 0;
+    specs[1].present = 1;
+    if (!fb_mf_set_targets(specs, 2) || !fb_mf_wait_targets(1000)) {
+        fb_err_set(err, err_len, "covered target update did not apply");
+        goto done;
+    }
+    if (!probe_pump_video_ms(200, &ev, err, err_len)) {
+        goto done;
+    }
+    memset(&st1, 0, sizeof(st1));
+    memset(&st2, 0, sizeof(st2));
+    if (!probe_mf_target_frames(1, &st1) || !probe_mf_target_frames(2, &st2)) {
+        goto done;
+    }
+    uint64_t stopped_f1 = st1.frames;
+    uint64_t playing_f2 = st2.frames;
+    if (!probe_pump_video_ms(450, &ev, err, err_len)) {
+        goto done;
+    }
+    if (!probe_mf_target_frames(1, &st1) || !probe_mf_target_frames(2, &st2)) {
+        goto done;
+    }
+    covered_ok = st1.frames == stopped_f1 && st2.frames > playing_f2;
+    if (!covered_ok) {
+        fb_err_set(err, err_len, "covered target presented or playing target stopped");
+        goto done;
+    }
+    // Uncover it: it rejoins at the current frame.
+    specs[0].present = 1;
+    specs[1].present = 1;
+    if (!fb_mf_set_targets(specs, 2) || !fb_mf_wait_targets(1000)) {
+        fb_err_set(err, err_len, "rejoin target update did not apply");
+        goto done;
+    }
+    uint64_t rejoin_before = st1.frames;
+    if (!probe_pump_video_ms(400, &ev, err, err_len)) {
+        goto done;
+    }
+    if (!probe_mf_target_frames(1, &st1) || !probe_mf_target_frames(2, &st2)) {
+        goto done;
+    }
+    double rejoin_delta = st1.last_pts - st2.last_pts;
+    if (rejoin_delta < 0.0) rejoin_delta = -rejoin_delta;
+    rejoin_ok = st1.frames > rejoin_before && rejoin_delta <= 0.12;
+    if (!rejoin_ok) {
+        fb_err_set(err, err_len, "uncovered target did not rejoin at the current frame");
+        goto done;
+    }
+
+    // Both paused, released, then resumed on the same monitor set.
+    specs[0].present = 0;
+    specs[1].present = 0;
+    if (!fb_mf_set_targets(specs, 2)) {
+        goto done;
+    }
+    fb_mf_set_paused(1);
+    if (!probe_pump_video_ms(250, &ev, err, err_len)) {
+        goto done;
+    }
+    memset(&st1, 0, sizeof(st1));
+    if (!probe_mf_target_frames(1, &st1)) {
+        goto done;
+    }
+    uint64_t paused_f1 = st1.frames;
+    if (!probe_pump_video_ms(350, &ev, err, err_len)) {
+        goto done;
+    }
+    if (!probe_mf_target_frames(1, &st1) || st1.frames != paused_f1) {
+        fb_err_set(err, err_len, "targets advanced while all covered and paused");
+        goto done;
+    }
+    int released_target = ev.released_count + 1;
+    if (!fb_mf_release_paused()) {
+        fb_err_set(err, err_len, "could not release paused Media Foundation player");
+        goto done;
+    }
+    t0 = GetTickCount64();
+    for (;;) {
+        if (!probe_pump_video(&ev, err, err_len)) {
+            goto done;
+        }
+        if (ev.released_count >= released_target) {
+            break;
+        }
+        if (GetTickCount64() - t0 >= 4000) {
+            fb_err_set(err, err_len, "timed out waiting for multi-target release");
+            goto done;
+        }
+        Sleep(1);
+    }
+    FbMfStats gst;
+    fb_mf_get_stats(&gst);
+    released_ok = gst.released && !gst.running;
+    if (!released_ok) {
+        fb_err_set(err, err_len, "multi-target release left the player running");
+        goto done;
+    }
+    specs[0].present = 1;
+    specs[1].present = 1;
+    (void)fb_mf_set_targets(specs, 2);
+    int ready_target = ev.ready_count + 1;
+    int failed_target = ev.start_failed_count + 1;
+    int error_target = ev.error_count + 1;
+    if (!fb_mf_resume(0, err, err_len)) {
+        goto done;
+    }
+    if (!probe_mf_wait_ready(&ev, ready_target, failed_target, error_target, 6000, err, err_len)) {
+        goto done;
+    }
+    t0 = GetTickCount64();
+    for (;;) {
+        memset(&st1, 0, sizeof(st1));
+        memset(&st2, 0, sizeof(st2));
+        if (probe_mf_target_frames(1, &st1) && probe_mf_target_frames(2, &st2) &&
+            st1.frames > 0 && st2.frames > 0) {
+            break;
+        }
+        if (GetTickCount64() - t0 >= 3000) {
+            fb_err_set(err, err_len, "resumed targets produced no frames");
+            goto done;
+        }
+        if (!probe_pump_video_ms(20, &ev, err, err_len)) {
+            goto done;
+        }
+    }
+    resumed_ok = 1;
+
+    // Remove one target and add another during playback on the same decoder.
+    // Hold the playback thread longer than the old 1 s UI wait and verify the
+    // pending window survives until playback confirms the new target epoch.
+    fb_mf_get_stats(&gst);
+    uint64_t frames_before_change = gst.frames;
+    if (!probe_mf_target_frames(2, &st2)) {
+        goto done;
+    }
+    uint64_t id2_before = st2.frames;
+    FbMfTargetSpec next_specs[2];
+    memset(next_specs, 0, sizeof(next_specs));
+    next_specs[0].id = 2;
+    next_specs[0].hwnd = hwnd2;
+    next_specs[0].width = 1600;
+    next_specs[0].height = 1200;
+    next_specs[0].present = 1;
+    next_specs[1].id = 3;
+    next_specs[1].hwnd = hwnd3;
+    next_specs[1].width = 1920;
+    next_specs[1].height = 1080;
+    next_specs[1].present = 1;
+    fb_mf_test_hold_targets(2200);
+    FbTarget removed_target;
+    memset(&removed_target, 0, sizeof(removed_target));
+    removed_target.active = 1;
+    removed_target.id = 1;
+    removed_target.hwnd = hwnd1;
+    removed_target.width = 2560;
+    removed_target.height = 1440;
+    removed_target.present = 1;
+    layout_defer_removal(&removed_target);
+    if (!fb_mf_set_targets(next_specs, 2)) {
+        fb_err_set(err, err_len, "target remove/add update failed");
+        goto done;
+    }
+    layout_finish_pending_removals();
+    uint64_t hold_start = GetTickCount64();
+    for (;;) {
+        if (!probe_pump_video_ms(25, &ev, err, err_len)) {
+            goto done;
+        }
+        if (GetTickCount64() - hold_start >= 1100) {
+            break;
+        }
+    }
+    if (!IsWindow(hwnd1)) {
+        fb_err_set(err, err_len, "held target removal destroyed the pending window");
+        goto done;
+    }
+    if (IsWindowVisible(hwnd1)) {
+        fb_err_set(err, err_len, "held target removal left the pending window visible");
+        goto done;
+    }
+    if (layout_pending_count() <= 0) {
+        fb_err_set(err, err_len, "held target removal did not keep pending state");
+        goto done;
+    }
+    if (fb_mf_targets_applied()) {
+        fb_err_set(err, err_len, "held target update applied before the hold ended");
+        goto done;
+    }
+    t0 = GetTickCount64();
+    while (!fb_mf_targets_applied()) {
+        if (!probe_pump_video_ms(20, &ev, err, err_len)) {
+            goto done;
+        }
+        if (GetTickCount64() - t0 >= 5000) {
+            fb_err_set(err, err_len, "held target update never applied");
+            goto done;
+        }
+    }
+    layout_finish_pending_removals();
+    if (layout_pending_count() != 0 || IsWindow(hwnd1)) {
+        fb_err_set(err, err_len, "pending removal did not finish after playback confirmation");
+        goto done;
+    }
+    pending_ok = 1;
+    t0 = GetTickCount64();
+    for (;;) {
+        memset(&st3, 0, sizeof(st3));
+        memset(&st2, 0, sizeof(st2));
+        if (probe_mf_target_frames(3, &st3) && probe_mf_target_frames(2, &st2) &&
+            st3.frames > 0 && st2.frames > id2_before) {
+            break;
+        }
+        if (GetTickCount64() - t0 >= 3000) {
+            fb_err_set(err, err_len, "added target or surviving target did not advance");
+            goto done;
+        }
+        if (!probe_pump_video_ms(20, &ev, err, err_len)) {
+            goto done;
+        }
+    }
+    added_ok = st3.src_x == 0 && st3.src_y == 0 && st3.src_w == 2560 && st3.src_h == 1440;
+    removed_ok = !probe_mf_target_frames(1, &st1);
+    fb_mf_get_stats(&gst);
+    if (gst.frames <= frames_before_change) {
+        removed_ok = 0;
+    }
+    if (!added_ok || !removed_ok) {
+        fb_err_set(err, err_len, "target remove/add check failed");
+        goto done;
+    }
+    f3 = st3.frames;
+    probe_destroy_window(hwnd1, cls1);
+    hwnd1 = NULL;
+
+    // Stop in each state: playing, one covered, paused, released.
+    int stops_good = 1;
+    t0 = GetTickCount64();
+    fb_mf_stop();
+    if (GetTickCount64() - t0 > 4000) {
+        stops_good = 0;
+    }
+    // Playing stop done; restart for one-covered stop.
+    if (stops_good) {
+        ready_target = ev.ready_count + 1;
+        failed_target = ev.start_failed_count + 1;
+        error_target = ev.error_count + 1;
+        if (!fb_mf_resume(0, err, err_len) ||
+            !probe_mf_wait_ready(&ev, ready_target, failed_target, error_target, 6000, err, err_len)) {
+            stops_good = 0;
+        }
+    }
+    if (stops_good) {
+        next_specs[0].present = 1;
+        next_specs[1].present = 0;
+        (void)fb_mf_set_targets(next_specs, 2);
+        (void)fb_mf_wait_targets(1000);
+        (void)probe_pump_video_ms(120, &ev, err, err_len);
+        t0 = GetTickCount64();
+        fb_mf_stop();
+        if (GetTickCount64() - t0 > 4000) {
+            stops_good = 0;
+        }
+    }
+    if (stops_good) {
+        ready_target = ev.ready_count + 1;
+        failed_target = ev.start_failed_count + 1;
+        error_target = ev.error_count + 1;
+        if (!fb_mf_resume(0, err, err_len) ||
+            !probe_mf_wait_ready(&ev, ready_target, failed_target, error_target, 6000, err, err_len)) {
+            stops_good = 0;
+        }
+    }
+    if (stops_good) {
+        fb_mf_set_paused(1);
+        (void)probe_pump_video_ms(150, &ev, err, err_len);
+        t0 = GetTickCount64();
+        fb_mf_stop();
+        if (GetTickCount64() - t0 > 4000) {
+            stops_good = 0;
+        }
+    }
+    if (stops_good) {
+        ready_target = ev.ready_count + 1;
+        failed_target = ev.start_failed_count + 1;
+        error_target = ev.error_count + 1;
+        if (!fb_mf_resume(0, err, err_len) ||
+            !probe_mf_wait_ready(&ev, ready_target, failed_target, error_target, 6000, err, err_len)) {
+            stops_good = 0;
+        }
+    }
+    if (stops_good) {
+        fb_mf_set_paused(1);
+        (void)probe_pump_video_ms(120, &ev, err, err_len);
+        int rel_target = ev.released_count + 1;
+        if (!fb_mf_release_paused()) {
+            stops_good = 0;
+        } else {
+            uint64_t rt = GetTickCount64();
+            for (;;) {
+                if (!probe_pump_video(&ev, err, err_len)) {
+                    stops_good = 0;
+                    break;
+                }
+                if (ev.released_count >= rel_target) {
+                    break;
+                }
+                if (GetTickCount64() - rt >= 4000) {
+                    stops_good = 0;
+                    break;
+                }
+                Sleep(1);
+            }
+        }
+        if (stops_good) {
+            t0 = GetTickCount64();
+            fb_mf_stop();
+            if (GetTickCount64() - t0 > 4000) {
+                stops_good = 0;
+            }
+        }
+    }
+    stops_ok = stops_good ? 1 : 0;
+    if (!stops_ok) {
+        fb_err_set(err, err_len, "stop in one of the multi-target states failed");
+        goto done;
+    }
+    if (report && report_len > 0) {
+        size_t at = 0;
+        fb_err_append(report, report_len, &at, "multi=ok");
+        probe_append_kv_u32(report, report_len, &at, " f1=", (unsigned long)f1);
+        probe_append_kv_u32(report, report_len, &at, " f2=", (unsigned long)f2);
+        probe_append_kv_u32(report, report_len, &at, " f3=", (unsigned long)f3);
+        fb_err_append(report, report_len, &at, crop1_ok ? " crop1=yes" : " crop1=no");
+        fb_err_append(report, report_len, &at, crop2_ok ? " crop2=yes" : " crop2=no");
+        fb_err_append(report, report_len, &at, local_failure_ok ? " failure=local" : " failure=no");
+        fb_err_append(report, report_len, &at, pending_ok ? " pending=yes" : " pending=no");
+        fb_err_append(report, report_len, &at, covered_ok ? " covered=yes" : " covered=no");
+        fb_err_append(report, report_len, &at, rejoin_ok ? " rejoin=yes" : " rejoin=no");
+        fb_err_append(report, report_len, &at, released_ok ? " released=yes" : " released=no");
+        fb_err_append(report, report_len, &at, resumed_ok ? " resumed=yes" : " resumed=no");
+        fb_err_append(report, report_len, &at, added_ok ? " added=yes" : " added=no");
+        fb_err_append(report, report_len, &at, removed_ok ? " removed=yes" : " removed=no");
+        fb_err_append(report, report_len, &at, " stops=ok");
+    }
+    ok = 1;
+
+done:
+    if (opened) {
+        fb_mf_close();
+    }
+    layout_discard_pending();
+    if (hwnd1) {
+        probe_destroy_window(hwnd1, cls1);
+    }
+    if (hwnd2) {
+        probe_destroy_window(hwnd2, cls2);
+    }
+    if (hwnd3) {
+        probe_destroy_window(hwnd3, cls3);
+    }
+    return ok ? 0 : -1;
+}
+
+extern int32_t frame_blood_monitor_select(uint64_t count, uint64_t facts, uint64_t kind,
+                                          uint64_t index, uint64_t out, uint64_t out_cap,
+                                          uint64_t msg, uint64_t msg_cap);
+extern int32_t frame_blood_monitor_diff(uint64_t old_count, uint64_t old_facts,
+                                        uint64_t new_count, uint64_t new_facts,
+                                        uint64_t out_removed, uint64_t out_changed,
+                                        uint64_t out_added, uint64_t out_counts);
+extern int32_t frame_blood_monitor_pause(uint64_t covered_now, uint64_t prev_covered,
+                                         uint64_t clear_ms, uint64_t dt_ms, uint64_t out);
+extern int32_t frame_blood_primary_monitor_index(uint64_t count, uint64_t facts);
+extern int32_t frame_blood_cover_crop(uint64_t src_w, uint64_t src_h, uint64_t dst_w,
+                                      uint64_t dst_h, uint64_t out);
+extern int64_t frame_blood_image_scale(uint64_t src_ptr, uint64_t src_len,
+                                       uint64_t src_w, uint64_t src_h,
+                                       uint64_t dst_w, uint64_t dst_h,
+                                       uint64_t out_ptr, uint64_t out_cap);
+
+static void probe_pack_fact(int32_t *p, uint64_t id, int32_t left, int32_t top,
+                            uint32_t w, uint32_t h, uint32_t dpi, uint32_t primary) {
+    p[0] = (int32_t)(id & 0xFFFFu);
+    p[1] = (int32_t)((id >> 16) & 0xFFFFu);
+    p[2] = (int32_t)((id >> 32) & 0xFFFFu);
+    p[3] = (int32_t)((id >> 48) & 0xFFFFu);
+    p[4] = left;
+    p[5] = top;
+    p[6] = (int32_t)w;
+    p[7] = (int32_t)h;
+    p[8] = (int32_t)dpi;
+    p[9] = (int32_t)primary;
+}
+
+int32_t fb_test_callbacks(uint8_t *report, size_t report_len, uint8_t *err, size_t err_len) {
+    fb_err_clear(err, err_len);
+    fb_err_clear(report, report_len);
+    int32_t facts[20];
+    memset(facts, 0, sizeof(facts));
+    probe_pack_fact(&facts[0], 0x0001000200030004ull, 0, 0, 2560, 1440, 96, 1);
+    probe_pack_fact(&facts[10], 0x123456789ull, -2560, 0, 1920, 1080, 120, 0);
+    uint64_t out[FB_MAX_TARGETS];
+    uint8_t msg[512];
+    memset(out, 0, sizeof(out));
+    memset(msg, 0, sizeof(msg));
+    int n = frame_blood_monitor_select(2, (uint64_t)(uintptr_t)facts, 0, 0,
+                                       (uint64_t)(uintptr_t)out, FB_MAX_TARGETS,
+                                       (uint64_t)(uintptr_t)msg, sizeof(msg));
+    if (n != 2 || out[0] != 1 || out[1] != 0) {
+        fb_err_set(err, err_len, "monitor selection callback order was wrong");
+        return -1;
+    }
+    int bad = frame_blood_monitor_select(2, (uint64_t)(uintptr_t)facts, 2, 3,
+                                         (uint64_t)(uintptr_t)out, FB_MAX_TARGETS,
+                                         (uint64_t)(uintptr_t)msg, sizeof(msg));
+    if (bad != -2 || strstr((char *)msg, "invalid --monitor 3") == NULL ||
+        strstr((char *)msg, "-2560,0") == NULL || strstr((char *)msg, "(primary)") == NULL) {
+        fb_err_set(err, err_len, "invalid monitor callback did not list monitors");
+        return -1;
+    }
+    int one = frame_blood_monitor_select(2, (uint64_t)(uintptr_t)facts, 1, 0,
+                                         (uint64_t)(uintptr_t)out, FB_MAX_TARGETS,
+                                         (uint64_t)(uintptr_t)msg, sizeof(msg));
+    if (one != 1 || out[0] != 0) {
+        fb_err_set(err, err_len, "primary monitor callback was wrong");
+        return -1;
+    }
+    if (frame_blood_primary_monitor_index(2, (uint64_t)(uintptr_t)facts) != 0) {
+        fb_err_set(err, err_len, "primary monitor index callback was wrong");
+        return -1;
+    }
+    int32_t no_primary[20];
+    memset(no_primary, 0, sizeof(no_primary));
+    probe_pack_fact(&no_primary[0], 0x0001000200030004ull, 0, 0, 2560, 1440, 96, 0);
+    probe_pack_fact(&no_primary[10], 0x123456789ull, -2560, 0, 1920, 1080, 120, 0);
+    if (frame_blood_primary_monitor_index(2, (uint64_t)(uintptr_t)no_primary) != 1) {
+        fb_err_set(err, err_len, "primary monitor fallback callback was wrong");
+        return -1;
+    }
+    uint64_t crop[4] = { 99, 99, 99, 99 };
+    if (frame_blood_cover_crop(2560, 1440, 1600, 1200, (uint64_t)(uintptr_t)crop) != 1 ||
+        crop[0] != 320 || crop[1] != 0 || crop[2] != 1920 || crop[3] != 1440) {
+        fb_err_set(err, err_len, "video cover crop callback was wrong");
+        return -1;
+    }
+
+    int32_t new_facts[20];
+    memset(new_facts, 0, sizeof(new_facts));
+    probe_pack_fact(&new_facts[0], 0x0001000200030004ull, 0, 0, 3840, 2160, 144, 1);
+    probe_pack_fact(&new_facts[10], 99, 2560, 0, 2560, 1440, 96, 0);
+    uint64_t removed[FB_MAX_TARGETS], changed[FB_MAX_TARGETS], added[FB_MAX_TARGETS];
+    uint64_t counts[3] = { 9, 9, 9 };
+    if (!frame_blood_monitor_diff(2, (uint64_t)(uintptr_t)facts,
+                                  2, (uint64_t)(uintptr_t)new_facts,
+                                  (uint64_t)(uintptr_t)removed,
+                                  (uint64_t)(uintptr_t)changed,
+                                  (uint64_t)(uintptr_t)added,
+                                  (uint64_t)(uintptr_t)counts)) {
+        fb_err_set(err, err_len, "monitor diff callback failed");
+        return -1;
+    }
+    if (counts[0] != 1 || counts[1] != 1 || counts[2] != 1 ||
+        removed[0] != 0x123456789ull || changed[0] != 0x0001000200030004ull || added[0] != 99) {
+        fb_err_set(err, err_len, "monitor diff callback returned the wrong sets");
+        return -1;
+    }
+
+    uint64_t pause_out[3];
+    memset(pause_out, 0, sizeof(pause_out));
+    if (frame_blood_monitor_pause(1, 0, 0, 1000, (uint64_t)(uintptr_t)pause_out) != 0 ||
+        pause_out[0] != 1 || pause_out[2] != 0) {
+        fb_err_set(err, err_len, "covered monitor pause callback was wrong");
+        return -1;
+    }
+    if (frame_blood_monitor_pause(0, 1, 0, 1000, (uint64_t)(uintptr_t)pause_out) != 0 ||
+        pause_out[0] != 1 || pause_out[1] != 1000) {
+        fb_err_set(err, err_len, "monitor pause clear hysteresis was wrong");
+        return -1;
+    }
+    if (frame_blood_monitor_pause(0, 1, 1000, 600, (uint64_t)(uintptr_t)pause_out) != 1 ||
+        pause_out[0] != 0 || pause_out[1] != 0 || pause_out[2] != 1) {
+        fb_err_set(err, err_len, "monitor pause resume callback was wrong");
+        return -1;
+    }
+
+    uint8_t src[16] = { 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255 };
+    uint8_t dst[8];
+    memset(dst, 0, sizeof(dst));
+    int64_t scaled = frame_blood_image_scale((uint64_t)(uintptr_t)src, sizeof(src), 2, 2, 2, 1,
+                                             (uint64_t)(uintptr_t)dst, sizeof(dst));
+    if (scaled != 8) {
+        fb_err_set(err, err_len, "image scale callback returned the wrong length");
+        return -1;
+    }
+    for (int i = 0; i < 8; i += 4) {
+        if (dst[i] != 10 || dst[i + 1] != 20 || dst[i + 2] != 30 || dst[i + 3] != 255) {
+            fb_err_set(err, err_len, "image scale callback produced the wrong pixels");
+            return -1;
+        }
+    }
+    if (report && report_len > 0) {
+        size_t at = 0;
+        fb_err_append(report, report_len, &at, "callbacks=ok");
+    }
+    return 0;
 }
 
 int32_t fb_test_pause(const uint8_t *path, size_t path_len,

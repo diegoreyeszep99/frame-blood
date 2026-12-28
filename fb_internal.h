@@ -15,6 +15,7 @@
 // 16384 is also the D3D11 2D texture limit (D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION).
 #define FB_MAX_DIMENSION 16384u
 #define FB_MAX_PIXELS 67108864ull
+#define FB_MAX_TARGETS 8
 #define FB_WM_MPV_WAKE (WM_APP + 1)
 #define FB_WM_VIDEO_EVENT (WM_APP + 2)
 #define FB_VIDEO_EVENT_READY 1
@@ -22,6 +23,8 @@
 #define FB_VIDEO_EVENT_ERROR 3
 #define FB_VIDEO_EVENT_RELEASED 4
 #define FB_VIDEO_EVENT_HOST_ERROR 5
+#define FB_VIDEO_EVENT_TARGETS 6
+#define FB_VIDEO_EVENT_TARGET_CHECK 7
 
 static inline void fb_err_clear(uint8_t *err, size_t cap) {
     if (err && cap > 0) {
@@ -100,12 +103,15 @@ static inline void fb_err_set_hresult(uint8_t *err, size_t cap, const char *call
     fb_err_append(err, cap, &at, ")");
 }
 
-// picture.c: one DirectComposition still surface.
-int fb_picture_create(HWND hwnd, const uint8_t *rgba, uint32_t w, uint32_t h,
+// pause_host.c: per-monitor cover scan and system power facts.
+int fb_pause_scan_cover(HMONITOR monitor, const HWND *own, int own_count);
+int fb_pause_query_battery(void);
+
+// picture.c: one DirectComposition still surface per target slot, uploaded from BGRA.
+int fb_picture_create(int slot, HWND hwnd, const uint8_t *bgra, uint32_t w, uint32_t h,
                       uint8_t *err, size_t err_len);
-int fb_picture_recreate(HWND hwnd, uint8_t *err, size_t err_len);
-void fb_picture_detach(void);
-void fb_picture_destroy(void);
+void fb_picture_detach(int slot);
+void fb_picture_destroy_all(void);
 
 // mpv.c: libmpv loaded from the executable directory, one player attached through wid.
 int fb_mpv_dll_present(void);
@@ -139,9 +145,35 @@ typedef struct FbMfStats {
     double saved_pos;
 } FbMfStats;
 
-int fb_mf_open_start(HWND hwnd, const uint8_t *path, size_t path_len,
-                     uint32_t out_w, uint32_t out_h, uint8_t *err, size_t err_len);
-int fb_mf_resume(HWND hwnd, int start_paused, uint8_t *err, size_t err_len);
+typedef struct FbMfTargetSpec {
+    uint64_t id;
+    HWND hwnd;
+    uint32_t width;
+    uint32_t height;
+    int present;
+} FbMfTargetSpec;
+
+typedef struct FbMfTargetStats {
+    uint64_t id;
+    uint64_t frames;
+    double last_pts;
+    int active;
+    int present;
+    uint32_t out_w;
+    uint32_t out_h;
+    int32_t src_x;
+    int32_t src_y;
+    int32_t src_w;
+    int32_t src_h;
+} FbMfTargetStats;
+
+int fb_mf_set_targets(const FbMfTargetSpec *specs, int count);
+int fb_mf_wait_targets(uint32_t timeout_ms);
+int fb_mf_targets_applied(void);
+void fb_mf_test_fail_target(uint64_t id, uint32_t count);
+void fb_mf_test_hold_targets(uint32_t ms);
+int fb_mf_open_start(const uint8_t *path, size_t path_len, uint8_t *err, size_t err_len);
+int fb_mf_resume(int start_paused, uint8_t *err, size_t err_len);
 void fb_mf_set_paused(int paused);
 int fb_mf_release_paused(void);
 void fb_mf_stop(void);
@@ -150,6 +182,7 @@ uint32_t fb_mf_generation(void);
 void fb_mf_test_set_saved_position(double pos);
 double fb_mf_saved_position(void);
 void fb_mf_get_stats(FbMfStats *out);
+int fb_mf_get_target_stats(uint64_t id, FbMfTargetStats *out);
 void fb_mf_get_error(uint8_t *err, size_t err_len);
 
 // probe.c: hidden-window probes with the real files.
@@ -171,6 +204,11 @@ int32_t fb_test_mf_no_frames(const uint8_t *path, size_t path_len,
 int32_t fb_test_mf_stale(const uint8_t *path, size_t path_len,
                          uint8_t *report, size_t report_len,
                          uint8_t *err, size_t err_len);
+int32_t fb_test_mf_multi(const uint8_t *path, size_t path_len,
+                         uint8_t *report, size_t report_len,
+                         uint8_t *err, size_t err_len);
+int32_t fb_test_callbacks(uint8_t *report, size_t report_len,
+                          uint8_t *err, size_t err_len);
 
 // Internal loader used by production and the missing-DLL probe.
 HMODULE fb_load_dll_module(const wchar_t *path, uint8_t *err, size_t err_len);
