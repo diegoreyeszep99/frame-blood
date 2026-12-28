@@ -30,6 +30,75 @@ pub struct Target {
     pub insert_after: u64
 }
 
+@derive(Copy, Eq)
+pub enum DesktopChild {
+    Other
+    DefView
+    WorkerW
+    Own
+}
+
+/// Whether Explorer should be asked for its WorkerW layer before attaching.
+/// Raised desktops (Progman has WS_EX_NOREDIRECTIONBITMAP) need a child WorkerW;
+/// classic desktops need a top-level sibling WorkerW. Wait until DefView exists.
+pub fn trigger_needed(f: Facts) -> bool {
+    if f.progman == 0 || f.progman_child_defview == 0 {
+        return false
+    }
+    if f.has_no_redirection_bitmap {
+        return f.progman_child_workerw == 0
+    }
+    f.classic_sibling_workerw == 0
+}
+
+/// Whether our windows need to be moved back directly behind SHELLDLL_DefView.
+/// Children are listed in Z order from front to back. Our own siblings in
+/// between are fine; a WorkerW or other foreign child in front, or an own
+/// window that is not in the contiguous block after DefView, is out of place.
+pub fn order_out_of_place(children: [DesktopChild]) -> bool {
+    let own_count: u64 = 0
+    let first_own: i64 = -1
+    let last_own: i64 = -1
+    let def_index: i64 = -1
+    for i in 0..children.len() {
+        match children[i] {
+            .Own => {
+                if own_count == 0 {
+                    first_own = i.to_i64()
+                }
+                own_count += 1
+                last_own = i.to_i64()
+            },
+            .DefView => {
+                if def_index < 0 {
+                    def_index = i.to_i64()
+                }
+            },
+            .WorkerW => {},
+            .Other => {},
+        }
+    }
+    if own_count == 0 {
+        return false
+    }
+    if def_index < 0 || first_own < def_index {
+        return true
+    }
+    for i in 0..children.len() {
+        if children[i] == .WorkerW && i.to_i64() < last_own {
+            return true
+        }
+    }
+    let i = def_index + 1
+    while i <= last_own {
+        if children[i.to_u64()] != .Own {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 /// Pure strategy selector mapping observed desktop facts to an embed target.
 pub fn select_target(f: Facts) -> Target {
     if f.progman == 0 {

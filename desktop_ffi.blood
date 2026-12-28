@@ -52,6 +52,56 @@ fn select_target_cb(
     }
 }
 
+@c_fn("frame_blood_trigger_needed")
+fn trigger_needed_cb(
+    progman: u64,
+    has_no_redirection_bitmap: u64,
+    progman_child_defview: u64,
+    progman_child_workerw: u64,
+    classic_sibling_workerw: u64,
+) -> i32 {
+    let f = Facts {
+        progman
+        has_no_redirection_bitmap: has_no_redirection_bitmap != 0
+        progman_child_defview
+        progman_child_workerw
+        classic_sibling_workerw
+    }
+    if trigger_needed(f) {
+        1
+    } else {
+        0
+    }
+}
+
+@c_fn("frame_blood_order_out_of_place")
+fn order_out_of_place_cb(count: u64, roles: u64) -> i32 {
+    if count == 0 {
+        return 0
+    }
+    if count > 256 || roles == 0 {
+        return 1
+    }
+    let children: Vec<DesktopChild> = Vec.with_capacity(count)
+    provide { std.Unsafe } {
+        let p = std.ffi.Ptr<i32>.from_raw(roles)
+        for i in 0..count {
+            let role = match p.read_at(i) {
+                1 => DesktopChild.DefView,
+                2 => DesktopChild.WorkerW,
+                3 => DesktopChild.Own,
+                _ => DesktopChild.Other,
+            }
+            children.push(role)
+        }
+    }
+    if order_out_of_place(children.view_of()) {
+        1
+    } else {
+        0
+    }
+}
+
 @c_fn("frame_blood_window_cover")
 fn window_cover_cb(data: u64) -> i32 {
     if data == 0 {
@@ -86,6 +136,71 @@ fn window_cover_cb(data: u64) -> i32 {
         }
     }
     result
+}
+
+/// One monitor's coverage: records are 6 i32 each (left, top, right, bottom,
+/// zoomed, titled); data is 8 i32 (monitor rect then work rect).
+@c_fn("frame_blood_union_cover")
+fn union_cover_cb(count: u64, records: u64, data: u64) -> i32 {
+    if count == 0 || records == 0 || data == 0 {
+        return 0
+    }
+    let check_count = if count < MAX_COVER_WINDOWS { count } else { MAX_COVER_WINDOWS }
+    let overflow = count > MAX_COVER_WINDOWS
+    let monitor: Rect = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    let work: Rect = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    provide { std.Unsafe } {
+        let dp = std.ffi.Ptr<i32>.from_raw(data)
+        monitor = Rect {
+            left: dp.read_at(0)
+            top: dp.read_at(1)
+            right: dp.read_at(2)
+            bottom: dp.read_at(3)
+        }
+        work = Rect {
+            left: dp.read_at(4)
+            top: dp.read_at(5)
+            right: dp.read_at(6)
+            bottom: dp.read_at(7)
+        }
+    }
+    let windows: Vec<Rect> = Vec.with_capacity(check_count)
+    let early: i32 = 0
+    provide { std.Unsafe } {
+        let p = std.ffi.Ptr<i32>.from_raw(records)
+        for i in 0..check_count {
+            let base = i * 6
+            let rect = Rect {
+                left: p.read_at(base)
+                top: p.read_at(base + 1)
+                right: p.read_at(base + 2)
+                bottom: p.read_at(base + 3)
+            }
+            let cover = window_cover(
+                rect,
+                monitor,
+                work,
+                p.read_at(base + 4) != 0,
+                p.read_at(base + 5) != 0,
+            )
+            if cover != .None {
+                early = 1
+                break
+            }
+            windows.push(rect)
+        }
+    }
+    if early != 0 {
+        return 1
+    }
+    if overflow {
+        return 0
+    }
+    if union_cover(windows.view_of(), monitor, work) {
+        1
+    } else {
+        0
+    }
 }
 
 @c_fn("frame_blood_pause_step")

@@ -43,6 +43,14 @@
 #define FB_RECOVERY_WINDOW_TRIES 1
 #define FB_DISPLAY_TIMER_ID 3u
 #define FB_LAYOUT_DEBOUNCE_MS 400u
+#define FB_GUARD_TIMER_ID 5u
+#define FB_GUARD_TICK_MS 1000u
+#define FB_TRIGGER_TIMEOUT_FIRST_MS 1000u
+#define FB_TRIGGER_TIMEOUT_RECOVERY_MS 100u
+#define FB_TRIGGER_TIMEOUT_GUARD_MS 100u
+#define FB_RECOVERY_TRIGGER_COOLDOWN_TICKS 5
+#define FB_GUARD_TRIGGER_COOLDOWN_MS 5000ull
+#define FB_GUARD_MAX_CHILDREN 256
 
 // Implemented by Blood (`@c_fn("frame_blood_select_target")`).
 // Writes parent and insert-after handles into two uint64_t slots and returns the mode:
@@ -50,6 +58,11 @@
 extern int32_t frame_blood_select_target(uint64_t progman, uint64_t has_no_redirection_bitmap,
                                          uint64_t progman_child_defview, uint64_t progman_child_workerw,
                                          uint64_t classic_sibling_workerw, uint64_t out_slots);
+extern int32_t frame_blood_trigger_needed(uint64_t progman, uint64_t has_no_redirection_bitmap,
+                                          uint64_t progman_child_defview,
+                                          uint64_t progman_child_workerw,
+                                          uint64_t classic_sibling_workerw);
+extern int32_t frame_blood_order_out_of_place(uint64_t count, uint64_t roles);
 extern int32_t frame_blood_window_cover(uint64_t data);
 extern int32_t frame_blood_pause_step(uint64_t all_covered, uint64_t maximized,
                                       uint64_t session_locked, uint64_t battery_saver,
@@ -82,6 +95,8 @@ static int g_recovering;
 static ULONGLONG g_recovery_deadline;
 static int g_recovery_failed;
 static uint8_t g_recovery_error[256];
+static int g_recovery_trigger_cooldown;
+static ULONGLONG g_last_guard_trigger_ms;
 static int g_class_registered;
 static int g_console_handler_installed;
 static int g_dpi_done;
@@ -193,39 +208,156 @@ static int select_via_blood(const FbFacts *f, HWND *out_parent, HWND *out_insert
     return 1;
 }
 
-// Probes Explorer's desktop hierarchy, asking Explorer for the WorkerW layer only when needed,
-// then lets Blood's pure selector choose the parent and Z-order.
+static int own_windows(HWND *out, int cap);
+
+static int trigger_needed_blood(const FbFacts *f) {
+    return frame_blood_trigger_needed(
+        f->progman, (uint64_t)(f->has_no_redirection_bitmap ? 1u : 0u),
+        f->progman_child_defview, f->progman_child_workerw,
+        f->classic_sibling_workerw) != 0;
+}
+
+static void send_spawn_trigger(HWND progman, WPARAM wp, LPARAM lp, UINT timeout_ms) {
+    DWORD_PTR result = 0;
+    (void)SendMessageTimeoutW(progman, FB_WM_SPAWN_WORKER, wp, lp,
+                              SMTO_NORMAL | SMTO_ABORTIFHUNG, timeout_ms, &result);
+}
+
+// Ask Explorer for its WorkerW wallpaper layer before attaching. Raised desktops
+// need the Progman child WorkerW; classic shells need the sibling WorkerW and
+// keep the older (0, 0) fallback. The Blood rule decides when it is needed.
+static void trigger_workerw(FbFacts *f, UINT timeout_ms, int classic_poll) {
+    if (f->progman == 0 || !trigger_needed_blood(f)) {
+        return;
+    }
+    HWND progman = (HWND)(uintptr_t)f->progman;
+    g_last_guard_trigger_ms = GetTickCount64();
+    send_spawn_trigger(progman, (WPARAM)FB_SPAWN_WORKER_WPARAM,
+                       (LPARAM)FB_SPAWN_WORKER_LPARAM, timeout_ms);
+    probe_facts(f);
+    if (trigger_needed_blood(f) && !f->has_no_redirection_bitmap) {
+        send_spawn_trigger(progman, (WPARAM)0, (LPARAM)0, timeout_ms);
+        probe_facts(f);
+        if (classic_poll) {
+            for (int i = 0; i < 4; i++) {
+                if (!trigger_needed_blood(f)) {
+                    break;
+                }
+                Sleep(FB_RETRY_SLEEP_MS);
+                probe_facts(f);
+            }
+        }
+    }
+}
+
+// Probes Explorer's desktop hierarchy, asking Explorer for the WorkerW layer when
+// Blood says the layer is missing (before attaching), then lets Blood's pure
+// selector choose the parent and Z-order.
 int resolve_target(int allow_trigger, HWND *out_parent, HWND *out_insert) {
     FbFacts f;
     probe_facts(&f);
     if (allow_trigger && f.progman != 0) {
-        // 24H2 raised desktops already have the right hierarchy; classic shells need 0x052C.
-        if (!(f.has_no_redirection_bitmap && f.progman_child_defview != 0) &&
-            f.classic_sibling_workerw == 0) {
-            HWND progman = (HWND)(uintptr_t)f.progman;
-            DWORD_PTR result = 0;
-            // Ask Explorer to spawn the wallpaper WorkerW layer: wParam 0xD, lParam 0x1.
-            SendMessageTimeoutW(progman, FB_WM_SPAWN_WORKER, (WPARAM)FB_SPAWN_WORKER_WPARAM,
-                                (LPARAM)FB_SPAWN_WORKER_LPARAM,
-                                SMTO_NORMAL | SMTO_ABORTIFHUNG, 1000, &result);
-            probe_facts(&f);
-            if (f.progman_child_workerw == 0 && f.classic_sibling_workerw == 0 &&
-                !f.has_no_redirection_bitmap) {
-                // Older shells expect the (0, 0) fallback trigger.
-                SendMessageTimeoutW(progman, FB_WM_SPAWN_WORKER, (WPARAM)0, (LPARAM)0,
-                                    SMTO_NORMAL | SMTO_ABORTIFHUNG, 1000, &result);
-                for (int i = 0; i < 4; i++) {
-                    probe_facts(&f);
-                    if (f.progman_child_workerw != 0 || f.classic_sibling_workerw != 0 ||
-                        f.has_no_redirection_bitmap) {
-                        break;
-                    }
-                    Sleep(FB_RETRY_SLEEP_MS);
-                }
-            }
-        }
+        trigger_workerw(&f, FB_TRIGGER_TIMEOUT_FIRST_MS, 1);
     }
     return select_via_blood(&f, out_parent, out_insert);
+}
+
+static int own_matches(HWND child, const HWND *own, int own_count) {
+    for (int i = 0; i < own_count; i++) {
+        if (own[i] == child) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int classify_order_child(HWND child, HWND defview, const HWND *own, int own_count) {
+    if (child == defview) {
+        return 1; // DefView
+    }
+    if (own_matches(child, own, own_count)) {
+        return 3; // Own
+    }
+    wchar_t cls[64];
+    int len = GetClassNameW(child, cls, 64);
+    if (len > 0) {
+        cls[len < 64 ? len : 63] = 0;
+        if (lstrcmpW(cls, L"WorkerW") == 0) {
+            return 2; // WorkerW
+        }
+    }
+    return 0; // Other
+}
+
+int desktop_order_out_of_place(HWND parent, HWND defview, const HWND *own, int own_count) {
+    if (!parent || !IsWindow(parent) || !defview || !IsWindow(defview) || own_count <= 0) {
+        return 0;
+    }
+    int32_t roles[FB_GUARD_MAX_CHILDREN];
+    int n = 0;
+    int overflow = 0;
+    for (HWND c = GetWindow(parent, GW_CHILD); c != NULL; c = GetWindow(c, GW_HWNDNEXT)) {
+        if (n >= FB_GUARD_MAX_CHILDREN) {
+            overflow = 1;
+            break;
+        }
+        roles[n++] = classify_order_child(c, defview, own, own_count);
+    }
+    if (overflow) {
+        return 1; // too many children to prove order: put ours back
+    }
+    if (n <= 0) {
+        return 0;
+    }
+    return frame_blood_order_out_of_place((uint64_t)n, (uint64_t)(uintptr_t)roles) != 0;
+}
+
+void desktop_fix_order(HWND parent, HWND defview, const HWND *own, int own_count) {
+    (void)parent;
+    if (!defview || !IsWindow(defview)) {
+        return;
+    }
+    for (int i = 0; i < own_count; i++) {
+        if (own[i] && IsWindow(own[i])) {
+            (void)SetWindowPos(own[i], defview, 0, 0, 0, 0,
+                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+// Z-order guard and limited-rate WorkerW request, run on the 1 s guard timer,
+// after display changes and once after startup. Safe for image and --no-pause.
+void desktop_guard_order(void) {
+    if (g_host_kind == FB_HOST_NONE || g_target_count <= 0 || g_recovering) {
+        return;
+    }
+    if (!g_parent || !IsWindow(g_parent)) {
+        return;
+    }
+    FbFacts f;
+    probe_facts(&f);
+    if (trigger_needed_blood(&f) && f.progman != 0) {
+        ULONGLONG now = GetTickCount64();
+        if (g_last_guard_trigger_ms == 0 ||
+            now - g_last_guard_trigger_ms >= FB_GUARD_TRIGGER_COOLDOWN_MS) {
+            g_last_guard_trigger_ms = now;
+            trigger_workerw(&f, FB_TRIGGER_TIMEOUT_GUARD_MS, 0);
+        }
+    }
+    if (f.progman == 0 || f.progman_child_defview == 0 ||
+        (HWND)(uintptr_t)f.progman != g_parent) {
+        return;
+    }
+    HWND own[FB_MAX_TARGETS];
+    int own_n = own_windows(own, FB_MAX_TARGETS);
+    if (own_n <= 0) {
+        return;
+    }
+    HWND defview = (HWND)(uintptr_t)f.progman_child_defview;
+    if (desktop_order_out_of_place(g_parent, defview, own, own_n)) {
+        desktop_fix_order(g_parent, defview, own, own_n);
+        g_insert_after = defview;
+    }
 }
 
 static int own_windows(HWND *out, int cap) {
@@ -426,17 +558,29 @@ static void pause_check(void) {
     int battery = fb_pause_query_battery() != 0;
     HWND own[FB_MAX_TARGETS];
     int own_n = own_windows(own, FB_MAX_TARGETS);
+    HMONITOR monitors[FB_MAX_TARGETS];
+    uint8_t covers[FB_MAX_TARGETS];
+    memset(covers, 0, sizeof(covers));
+    if (!(locked || battery)) {
+        int mon_n = 0;
+        for (int i = 0; i < g_target_count && mon_n < FB_MAX_TARGETS; i++) {
+            if (g_targets[i].active) {
+                monitors[mon_n++] = g_targets[i].hmon;
+            }
+        }
+        // One pass collects all eligible windows for every monitor this tick.
+        fb_pause_scan_covers(monitors, mon_n, own, own_n, covers);
+    }
     int all_covered = g_target_count > 0;
     int present_changed = 0;
+    int monitor_i = 0;
     for (int i = 0; i < g_target_count; i++) {
         FbTarget *t = &g_targets[i];
         if (!t->active) {
             continue;
         }
-        int covered_now = (locked || battery) ? 1 : 0;
-        if (!covered_now) {
-            covered_now = fb_pause_scan_cover(t->hmon, own, own_n) > 0 ? 1 : 0;
-        }
+        int covered_now = (locked || battery) ? 1 : (covers[monitor_i] != 0 ? 1 : 0);
+        monitor_i++;
         uint64_t out[3] = { t->covered ? 1u : 0u, t->clear_ms, t->present ? 1u : 0u };
         int present = frame_blood_monitor_pause((uint64_t)(covered_now ? 1u : 0u),
                                                 (uint64_t)(t->covered ? 1u : 0u),
@@ -559,6 +703,10 @@ static LRESULT CALLBACK fb_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == (WPARAM)FB_PENDING_TIMER_ID) {
                 layout_finish_pending_removals();
+                return 0;
+            }
+            if (wp == (WPARAM)FB_GUARD_TIMER_ID) {
+                desktop_guard_order();
                 return 0;
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -805,10 +953,31 @@ static void show_all_targets(int show) {
 
 // One non-blocking recovery step per timer tick, while the message loop keeps running.
 static void try_reattach_once(void) {
+    if (g_recovery_trigger_cooldown > 0) {
+        g_recovery_trigger_cooldown--;
+    }
+    FbFacts facts;
+    probe_facts(&facts);
+    if (facts.progman == 0 ||
+        (facts.progman_child_defview == 0 && facts.classic_sibling_workerw == 0)) {
+        // Wait for Explorer to create its DefView before asking for WorkerW. On classic
+        // shells another program may already have moved DefView out of Progman.
+        if (GetTickCount64() >= g_recovery_deadline) {
+            fb_err_set(g_recovery_error, sizeof(g_recovery_error),
+                       "could not reattach the wallpaper windows after Explorer restarted");
+            fail_recovery();
+        }
+        return;
+    }
+    if (trigger_needed_blood(&facts) && g_recovery_trigger_cooldown == 0) {
+        // Short timeout and at most one attempt every few 100 ms recovery ticks;
+        // attach anyway if the layer never appears.
+        trigger_workerw(&facts, FB_TRIGGER_TIMEOUT_RECOVERY_MS, 0);
+        g_recovery_trigger_cooldown = FB_RECOVERY_TRIGGER_COOLDOWN_TICKS;
+    }
     HWND parent = NULL;
     HWND insert = NULL;
-    // Recovery only probes; it never sends 0x052C or sleeps, so it stays fast.
-    if (resolve_target(0, &parent, &insert)) {
+    if (select_via_blood(&facts, &parent, &insert)) {
         g_parent = parent;
         g_insert_after = insert;
         int missing = 0;
@@ -931,6 +1100,7 @@ static void try_reattach_once(void) {
 
 static void begin_recovery(void) {
     g_recovering = 1;
+    g_recovery_trigger_cooldown = 0;
     g_recovery_deadline = GetTickCount64() + FB_RESTART_TIMEOUT_MS;
     try_reattach_once();
     if (g_recovering && g_observer && IsWindow(g_observer)) {
@@ -982,6 +1152,7 @@ static void cleanup_all(void) {
         KillTimer(g_observer, FB_RESTART_TIMER_ID);
         KillTimer(g_observer, FB_DISPLAY_TIMER_ID);
         KillTimer(g_observer, FB_PENDING_TIMER_ID);
+        KillTimer(g_observer, FB_GUARD_TIMER_ID);
         DestroyWindow(g_observer);
     }
     g_observer = NULL;
@@ -1035,6 +1206,8 @@ static void reset_run_state(uint8_t *err, size_t err_len) {
     g_insert_after = NULL;
     g_parent = NULL;
     g_layout_dirty = 0;
+    g_recovery_trigger_cooldown = 0;
+    g_last_guard_trigger_ms = 0;
     g_fallback_note_printed = 0;
     g_monitor_overflow_printed = 0;
     layout_discard_pending();
@@ -1232,7 +1405,9 @@ int32_t fb_run_image(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint3
         return -1;
     }
     g_console_handler_installed = 1;
+    (void)SetTimer(g_observer, FB_GUARD_TIMER_ID, FB_GUARD_TICK_MS, NULL);
     show_all_targets(1);
+    desktop_guard_order();
 
     int failed = run_host_loop(err, err_len);
     cleanup_all();
@@ -1313,6 +1488,8 @@ int32_t fb_run_video(const uint8_t *path, size_t path_len, uint32_t volume, uint
         return -1;
     }
     g_console_handler_installed = 1;
+    (void)SetTimer(g_observer, FB_GUARD_TIMER_ID, FB_GUARD_TICK_MS, NULL);
+    desktop_guard_order();
     if (backend == 1) {
         if (!fb_mf_open_start(g_video_path, g_video_path_len, err, err_len)) {
             cleanup_all();

@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Per-monitor cover detection for automatic pause. C collects the facts and
-// Blood's pause.blood owns the tolerances and policy.
+// Per-monitor cover detection for automatic pause. C collects opaque eligible
+// window rectangles once per tick in one EnumWindows pass and Blood's pause.blood
+// owns the tolerance, union coverage and policy.
 
 #include "fb_internal.h"
 #include <dwmapi.h>
 #include <string.h>
 
 #define FB_PAUSE_DESKTOP_CAP 16
+// Keep in sync with MAX_COVER_WINDOWS in pause.blood.
+#define FB_PAUSE_MAX_WINDOWS 64
+#define FB_PAUSE_RECORD_WORDS 6
 
-extern int32_t frame_blood_window_cover(uint64_t data);
+extern int32_t frame_blood_union_cover(uint64_t count, uint64_t records, uint64_t data);
 
 static int wstr_eq_ascii(const wchar_t *w, const char *a) {
     size_t i = 0;
@@ -48,6 +52,34 @@ static int is_cloaked(HWND hwnd) {
     return SUCCEEDED(hr) && cloaked != 0;
 }
 
+// Conservative opacity test: only a fully opaque plain rectangle may hide what
+// is behind it. Layered windows with alpha or color key, unknown layered
+// composition, and windows with a window region are rejected.
+static int is_not_fully_opaque(HWND hwnd, LONG_PTR ex) {
+    RECT rgn_box;
+    if (GetWindowRgnBox(hwnd, &rgn_box) != ERROR) {
+        return 1;
+    }
+    if ((ex & WS_EX_LAYERED) != 0) {
+        COLORREF key = 0;
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (!GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) {
+            return 1;
+        }
+        if ((flags & LWA_COLORKEY) != 0) {
+            return 1;
+        }
+        if ((flags & (LWA_COLORKEY | LWA_ALPHA)) == 0) {
+            return 1;
+        }
+        if ((flags & LWA_ALPHA) != 0 && alpha != 255) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int collect_desktop_windows(HWND *out, int cap) {
     int n = 0;
     HWND shell = GetShellWindow();
@@ -68,17 +100,18 @@ static int collect_desktop_windows(HWND *out, int cap) {
     return n;
 }
 
-typedef struct FbPauseScan {
+typedef struct FbPauseCollect {
     const HWND *own;
     int own_count;
     HWND desktop[FB_PAUSE_DESKTOP_CAP];
     int desktop_count;
-    MONITORINFO info;
-    int32_t cover;
-} FbPauseScan;
+    int32_t windows[FB_PAUSE_MAX_WINDOWS * FB_PAUSE_RECORD_WORDS];
+    int stored;
+    int eligible;
+} FbPauseCollect;
 
 static BOOL CALLBACK fb_pause_enum_proc(HWND hwnd, LPARAM lp) {
-    FbPauseScan *ctx = (FbPauseScan *)(uintptr_t)lp;
+    FbPauseCollect *ctx = (FbPauseCollect *)(uintptr_t)lp;
     if (!hwnd) {
         return TRUE;
     }
@@ -109,13 +142,8 @@ static BOOL CALLBACK fb_pause_enum_proc(HWND hwnd, LPARAM lp) {
             return TRUE;
         }
     }
-    if ((ex & WS_EX_LAYERED) != 0) {
-        BYTE alpha = 255;
-        DWORD flags = 0;
-        if (GetLayeredWindowAttributes(hwnd, NULL, &alpha, &flags) && (flags & LWA_ALPHA) != 0 &&
-            alpha < 16) {
-            return TRUE;
-        }
+    if (is_not_fully_opaque(hwnd, ex)) {
+        return TRUE;
     }
     RECT rect;
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rect, sizeof(rect)))) {
@@ -123,46 +151,59 @@ static BOOL CALLBACK fb_pause_enum_proc(HWND hwnd, LPARAM lp) {
             return TRUE;
         }
     }
-    int32_t data[14];
-    data[0] = ctx->info.rcMonitor.left;
-    data[1] = ctx->info.rcMonitor.top;
-    data[2] = ctx->info.rcMonitor.right;
-    data[3] = ctx->info.rcMonitor.bottom;
-    data[4] = ctx->info.rcWork.left;
-    data[5] = ctx->info.rcWork.top;
-    data[6] = ctx->info.rcWork.right;
-    data[7] = ctx->info.rcWork.bottom;
-    data[8] = rect.left;
-    data[9] = rect.top;
-    data[10] = rect.right;
-    data[11] = rect.bottom;
-    data[12] = IsZoomed(hwnd) ? 1 : 0;
-    data[13] = (style & WS_CAPTION) == WS_CAPTION ? 1 : 0;
-    int32_t cover = frame_blood_window_cover((uint64_t)(uintptr_t)data);
-    if (cover > 0) {
-        // A full-screen covering window outranks a work-area only window.
-        if (cover > ctx->cover) {
-            ctx->cover = cover;
-        }
+    ctx->eligible++;
+    if (ctx->stored < FB_PAUSE_MAX_WINDOWS) {
+        int32_t *p = ctx->windows + ctx->stored * FB_PAUSE_RECORD_WORDS;
+        p[0] = rect.left;
+        p[1] = rect.top;
+        p[2] = rect.right;
+        p[3] = rect.bottom;
+        p[4] = IsZoomed(hwnd) ? 1 : 0;
+        p[5] = (style & WS_CAPTION) == WS_CAPTION ? 1 : 0;
+        ctx->stored++;
     }
     return TRUE;
 }
 
-int fb_pause_scan_cover(HMONITOR monitor, const HWND *own, int own_count) {
-    if (!monitor) {
-        return 0;
+void fb_pause_scan_covers(const HMONITOR *monitors, int monitor_count,
+                          const HWND *own, int own_count, uint8_t *covered_out) {
+    if (!monitors || !covered_out || monitor_count <= 0) {
+        return;
     }
-    FbPauseScan ctx;
+    for (int i = 0; i < monitor_count; i++) {
+        covered_out[i] = 0;
+    }
+    FbPauseCollect ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.own = own;
     ctx.own_count = own_count;
-    ctx.info.cbSize = sizeof(ctx.info);
-    if (!GetMonitorInfoW(monitor, &ctx.info)) {
-        return 0;
-    }
     ctx.desktop_count = collect_desktop_windows(ctx.desktop, FB_PAUSE_DESKTOP_CAP);
     (void)EnumWindows(fb_pause_enum_proc, (LPARAM)(uintptr_t)&ctx);
-    return ctx.cover;
+
+    for (int i = 0; i < monitor_count; i++) {
+        if (!monitors[i]) {
+            continue;
+        }
+        MONITORINFO info;
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(monitors[i], &info)) {
+            continue;
+        }
+        int32_t data[8];
+        data[0] = info.rcMonitor.left;
+        data[1] = info.rcMonitor.top;
+        data[2] = info.rcMonitor.right;
+        data[3] = info.rcMonitor.bottom;
+        data[4] = info.rcWork.left;
+        data[5] = info.rcWork.top;
+        data[6] = info.rcWork.right;
+        data[7] = info.rcWork.bottom;
+        int32_t cover = frame_blood_union_cover(
+            (uint64_t)ctx.eligible, (uint64_t)(uintptr_t)ctx.windows,
+            (uint64_t)(uintptr_t)data);
+        covered_out[i] = cover > 0 ? 1 : 0;
+    }
 }
 
 int fb_pause_query_battery(void) {
