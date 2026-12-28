@@ -8,6 +8,7 @@
 // the UI thread; the wakeup callback only posts a message and never calls libmpv.
 
 #include "fb_internal.h"
+#include <stdio.h>
 #include <string.h>
 
 #ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
@@ -89,6 +90,9 @@ static HMODULE g_mpv_module;
 static int g_mpv_ready;
 static FbVideoState g_video;
 static DWORD g_ui_thread;
+static double g_resume_pos;
+static double g_pending_seek;
+static wchar_t g_mpv_override[32768];
 
 HMODULE fb_load_dll_module(const wchar_t *path, uint8_t *err, size_t err_len) {
     HMODULE module = LoadLibraryExW(path, NULL, FB_DLL_SEARCH_FLAGS);
@@ -136,23 +140,32 @@ int fb_video_check_dll(uint8_t *err, size_t err_len) {
     }
     if (!g_mpv_module) {
         wchar_t path[32768];
-        DWORD len = GetModuleFileNameW(NULL, path, 32768);
-        if (len == 0 || len >= 32768) {
-            fb_err_set_win32(err, err_len, "GetModuleFileNameW", GetLastError());
-            return 0;
-        }
-        DWORD cut = len;
-        while (cut > 0 && path[cut - 1] != L'\\' && path[cut - 1] != L'/') {
-            cut--;
-        }
-        const wchar_t *dll_name = L"libmpv-2.dll";
-        size_t name_chars = sizeof(L"libmpv-2.dll") / sizeof(wchar_t);
-        if ((size_t)cut + name_chars > 32768u) {
-            fb_err_set(err, err_len, "the libmpv-2.dll path is too long");
-            return 0;
-        }
-        for (size_t i = 0; i < name_chars; i++) {
-            path[(size_t)cut + i] = dll_name[i];
+        if (g_mpv_override[0] != 0) {
+            size_t n = 0;
+            while (g_mpv_override[n] != 0 && n + 1 < 32768u) {
+                path[n] = g_mpv_override[n];
+                n++;
+            }
+            path[n] = 0;
+        } else {
+            DWORD len = GetModuleFileNameW(NULL, path, 32768);
+            if (len == 0 || len >= 32768) {
+                fb_err_set_win32(err, err_len, "GetModuleFileNameW", GetLastError());
+                return 0;
+            }
+            DWORD cut = len;
+            while (cut > 0 && path[cut - 1] != L'\\' && path[cut - 1] != L'/') {
+                cut--;
+            }
+            const wchar_t *dll_name = L"libmpv-2.dll";
+            size_t name_chars = sizeof(L"libmpv-2.dll") / sizeof(wchar_t);
+            if ((size_t)cut + name_chars > 32768u) {
+                fb_err_set(err, err_len, "the libmpv-2.dll path is too long");
+                return 0;
+            }
+            for (size_t i = 0; i < name_chars; i++) {
+                path[(size_t)cut + i] = dll_name[i];
+            }
         }
         g_mpv_module = fb_load_dll_module(path, err, err_len);
         if (!g_mpv_module) {
@@ -310,7 +323,7 @@ static const FbOption FB_TUNING_OPTIONS[] = {
     { "dither-depth", "no" },
 };
 
-static int start_player(HWND hwnd, uint8_t *err, size_t err_len) {
+static int start_player(HWND hwnd, double start_pos, int start_paused, uint8_t *err, size_t err_len) {
     if (!g_mpv_ready) {
         fb_err_set(err, err_len, "libmpv is not loaded");
         return 0;
@@ -345,6 +358,12 @@ static int start_player(HWND hwnd, uint8_t *err, size_t err_len) {
     }
     if (!set_required_option(handle, "mute", g_video.sound ? "no" : "yes", err, err_len)) {
         goto done;
+    }
+    g_pending_seek = start_pos > 0.0 ? start_pos : 0.0;
+    if (start_paused) {
+        if (!set_required_option(handle, "pause", "yes", err, err_len)) {
+            goto done;
+        }
     }
     rc = g_mpv.initialize(handle);
     if (rc < 0) {
@@ -426,7 +445,7 @@ int fb_video_open(HWND hwnd, const uint8_t *path, size_t path_len, uint32_t volu
     g_video.path_len = path_len;
     g_video.volume = volume;
     g_video.sound = sound ? 1 : 0;
-    if (!start_player(hwnd, err, err_len)) {
+    if (!start_player(hwnd, 0.0, 0, err, err_len)) {
         fb_video_close();
         return 0;
     }
@@ -442,7 +461,7 @@ int fb_video_recreate(HWND hwnd, uint8_t *err, size_t err_len) {
     if (!fb_video_check_dll(err, err_len)) {
         return 0;
     }
-    return start_player(hwnd, err, err_len);
+    return start_player(hwnd, 0.0, 0, err, err_len);
 }
 
 void fb_video_detach(void) {
@@ -467,6 +486,8 @@ void fb_video_close(void) {
     g_video.path_len = 0;
     g_video.volume = 0;
     g_video.sound = 0;
+    g_resume_pos = 0.0;
+    g_pending_seek = 0.0;
 }
 
 int fb_video_drain(uint8_t *err, size_t err_len) {
@@ -480,6 +501,17 @@ int fb_video_drain(uint8_t *err, size_t err_len) {
         }
         if (ev->event_id == FB_MPV_EVENT_FILE_LOADED) {
             g_video.file_loaded = 1;
+            if (g_pending_seek > 0.0) {
+                char seek_buf[64];
+                snprintf(seek_buf, sizeof(seek_buf), "%.3f", g_pending_seek);
+                g_pending_seek = 0.0;
+                const char *argv[4];
+                argv[0] = "seek";
+                argv[1] = seek_buf;
+                argv[2] = "absolute+exact";
+                argv[3] = NULL;
+                (void)g_mpv.command(g_video.handle, argv);
+            }
         } else if (ev->event_id == FB_MPV_EVENT_END_FILE) {
             if (!ev->data) {
                 fb_err_set(err, err_len, "video playback failed: missing end-file details");
@@ -537,4 +569,59 @@ int fb_video_get_double(const char *name, double *out) {
     }
     *out = value;
     return 0;
+}
+
+// Pause support: freeze the running player without unloading it. Releasing
+// libmpv leaked ~120 MB per cycle on Windows, so the player stays loaded.
+int fb_video_set_paused(int paused) {
+    if (!g_mpv_ready || !g_video.handle) {
+        return -1;
+    }
+    int flag = paused ? 1 : 0;
+    return g_mpv.set_property(g_video.handle, "pause", FB_MPV_FORMAT_FLAG, &flag) < 0 ? -1 : 0;
+}
+
+// Explorer recovery: remember the position before detaching the old player,
+// then build a new one at that position (paused when the host was paused).
+int fb_video_suspend(void) {
+    if (!g_video.handle) {
+        return 0;
+    }
+    double pos = 0.0;
+    if (fb_video_get_double("time-pos", &pos) == 0 && pos >= 0.0) {
+        g_resume_pos = pos;
+    }
+    fb_video_detach();
+    return 1;
+}
+
+int fb_video_resume(HWND hwnd, int paused, uint8_t *err, size_t err_len) {
+    if (!g_video.path) {
+        fb_err_set(err, err_len, "no video to resume");
+        return 0;
+    }
+    if (g_video.handle) {
+        return fb_video_set_paused(paused) == 0;
+    }
+    if (!fb_video_check_dll(err, err_len)) {
+        return 0;
+    }
+    return start_player(hwnd, g_resume_pos, paused, err, err_len);
+}
+
+int fb_video_use_dll(const wchar_t *path, uint8_t *err, size_t err_len) {
+    if (!path || path[0] == 0) {
+        fb_err_set(err, err_len, "missing test libmpv path");
+        return 0;
+    }
+    if (g_mpv_ready) {
+        return 1;
+    }
+    size_t n = 0;
+    while (path[n] != 0 && n + 1 < 32768u) {
+        g_mpv_override[n] = path[n];
+        n++;
+    }
+    g_mpv_override[n] = 0;
+    return fb_video_check_dll(err, err_len);
 }

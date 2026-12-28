@@ -17,7 +17,7 @@ scenes, settings and the manager are still to come.
 .\frame_blood.exe --version
 .\frame_blood.exe --help
 .\frame_blood.exe image <path>
-.\frame_blood.exe video <path> [--volume 0..100]
+.\frame_blood.exe video <path> [--volume 0..100] [--no-pause]
 ```
 
 `image` decodes and scales the picture to cover the primary monitor with a
@@ -37,6 +37,14 @@ window is created. Playback uses libmpv attached to our embedded window with
 Direct3D 11; exiting is intended to destroy the player before the window and
 restore the desktop. Explorer restart is intended to recreate the window and
 player if the window is destroyed.
+
+Automatic pause is on by default: the video pauses while a fullscreen or
+maximized window covers the wallpaper's monitor, while the session is locked,
+or while Windows Battery Saver is active. Windows on other monitors are
+ignored. Pausing keeps the loaded player and frees no memory (re-creating it
+leaked about 120 MB per cycle in libmpv on Windows), and resumes after about
+two seconds of clear signals. `--no-pause` disables all detection and pause.
+`image` does not pause.
 
 Running `image` or `video` changes the live desktop of the current session.
 
@@ -85,4 +93,6 @@ blood test
 blood build
 ```
 
-`blood build` writes `frame_blood.exe` to the repository root.
+`blood build` writes `frame_blood.exe` to the repository root. The hidden-window
+libmpv pause probe runs when `FRAME_BLOOD_TEST_CLIP` names a local short video
+file; without it the probe test is skipped.

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/desktop-host/src/{pause,monitor}.rs, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood (one monitor, fixed defaults).
+
+namespace frame_blood
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+/// Pixel tolerances from upstream monitor.rs and pause.rs.
+pub const FULLSCREEN_TOLERANCE_PX: i32 = 2
+pub const WORK_AREA_TOLERANCE_PX: i32 = 4
+pub const MAXIMIZED_TOLERANCE_PX: i32 = 12
+pub const MIN_WINDOW_PX: i32 = 200
+
+/// Upstream has no explicit hysteresis; it polls every 500 ms. Here a 1 s timer
+/// needs two clear samples so a one-tick blip cannot flap pause/resume.
+pub const RESUME_HOLD_MS: u64 = 1500
+
+priv fn rect_covers(area: Rect, window: Rect, tolerance: i32) -> bool {
+    window.left <= area.left + tolerance
+        && window.top <= area.top + tolerance
+        && window.right >= area.right - tolerance
+        && window.bottom >= area.bottom - tolerance
+}
+
+@derive(Copy, Eq)
+pub enum WindowCover {
+    None
+    WorkArea
+    Fullscreen
+}
+
+/// Classifies a visible application window against the wallpaper monitor, with
+/// upstream's size filter and cover tolerances (pause.rs sample_maximized_windows).
+priv fn window_cover(window: Rect, monitor: Rect, work: Rect, zoomed: bool, titled: bool) -> WindowCover {
+    if window.right - window.left < MIN_WINDOW_PX || window.bottom - window.top < MIN_WINDOW_PX {
+        return .None
+    }
+    let covers_work = rect_covers(
+        work,
+        window,
+        if zoomed { MAXIMIZED_TOLERANCE_PX } else { WORK_AREA_TOLERANCE_PX },
+    )
+    if !covers_work {
+        return .None
+    }
+    if rect_covers(monitor, window, FULLSCREEN_TOLERANCE_PX) && !(zoomed && titled) {
+        return .Fullscreen
+    }
+    .WorkArea
+}
+
+@derive(Copy, Eq)
+pub enum PauseMode {
+    Playing
+    Paused
+}
+
+@derive(Copy, Eq)
+pub struct PauseState {
+    pub mode: PauseMode
+    pub clear_ms: u64
+}
+
+@derive(Copy, Eq)
+pub enum PauseAction {
+    Play
+    Pause
+}
+
+@derive(Copy, Eq)
+pub struct PauseStep {
+    pub action: PauseAction
+    pub state: PauseState
+}
+
+@derive(Copy, Eq)
+pub struct PauseFacts {
+    pub fullscreen: bool
+    pub maximized: bool
+    pub session_locked: bool
+    pub battery_saver: bool
+}
+
+/// Pure pause policy: default settings from upstream PausePolicy::default():
+/// pause_on_fullscreen, pause_on_maximized, pause_on_session_lock and
+/// pause_on_battery_saver on; pause_on_battery off; per-monitor scope.
+/// The player stays loaded while paused (releasing it leaks memory in libmpv).
+pub fn decide_pause(facts: PauseFacts, prev: PauseState, dt_ms: u64) -> PauseStep {
+    let cause = facts.fullscreen || facts.maximized || facts.session_locked || facts.battery_saver
+    if cause {
+        match prev.mode {
+            .Playing => PauseStep { action: .Pause, state: PauseState { mode: .Paused, clear_ms: 0 } },
+            .Paused => PauseStep { action: .Pause, state: PauseState { mode: .Paused, clear_ms: 0 } },
+        }
+    } else {
+        match prev.mode {
+            .Playing => PauseStep { action: .Play, state: PauseState { mode: .Playing, clear_ms: 0 } },
+            .Paused => {
+                let clear = prev.clear_ms + dt_ms
+                if clear >= RESUME_HOLD_MS {
+                    PauseStep { action: .Play, state: PauseState { mode: .Playing, clear_ms: 0 } }
+                } else {
+                    PauseStep { action: .Pause, state: PauseState { mode: .Paused, clear_ms: clear } }
+                }
+            },
+        }
+    }
+}

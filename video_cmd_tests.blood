@@ -10,15 +10,38 @@ priv fn video_error(args: [str]) -> str {
     }
 }
 
-test "video defaults to muted with volume 50" {
+test "video defaults to muted with volume 50 and automatic pause on" {
     match parse_video_args(["video", "clip.mp4"]) {
         .Ok(req) => {
             assert req.path == "clip.mp4"
             assert req.volume == 50
             assert !req.sound
+            assert req.pause
         },
         .Err(_) => assert false,
     }
+}
+
+test "video --no-pause disables automatic pause in any position" {
+    match parse_video_args(["video", "clip.mp4", "--no-pause"]) {
+        .Ok(req) => {
+            assert req.path == "clip.mp4"
+            assert !req.pause
+            assert !req.sound
+            assert req.volume == 50
+        },
+        .Err(_) => assert false,
+    }
+    match parse_video_args(["video", "--no-pause", "clip.mp4", "--volume", "20"]) {
+        .Ok(req) => {
+            assert req.path == "clip.mp4"
+            assert !req.pause
+            assert req.sound
+            assert req.volume == 20
+        },
+        .Err(_) => assert false,
+    }
+    assert video_error(["video", "clip.mp4", "--no-pause=1"]) == "unknown video option '--no-pause=1'"
 }
 
 test "video --volume accepts the inclusive 0 to 100 range" {

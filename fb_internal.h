@@ -112,6 +112,15 @@ int fb_video_drain(uint8_t *err, size_t err_len);
 int fb_video_get_flag(const char *name, int *out);
 int fb_video_get_i64(const char *name, int64_t *out);
 int fb_video_get_double(const char *name, double *out);
+int fb_video_set_paused(int paused);
+int fb_video_suspend(void);
+int fb_video_resume(HWND hwnd, int paused, uint8_t *err, size_t err_len);
+int fb_video_use_dll(const wchar_t *path, uint8_t *err, size_t err_len);
+
+// probe.c: hidden-window pause probe with the real libmpv-2.dll.
+int32_t fb_test_pause(const uint8_t *path, size_t path_len,
+                      uint8_t *report, size_t report_len,
+                      uint8_t *err, size_t err_len);
 
 // Internal loader used by production and the missing-DLL probe.
 HMODULE fb_load_dll_module(const wchar_t *path, uint8_t *err, size_t err_len);

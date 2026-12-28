@@ -7,7 +7,19 @@
 // Explorer restart recovery, console handling, message loop and clean teardown.
 
 #include "fb_internal.h"
+#include <dwmapi.h>
 #include <string.h>
+#include <wtsapi32.h>
+
+#ifndef WM_WTSSESSION_CHANGE
+#define WM_WTSSESSION_CHANGE 0x02B1u
+#endif
+#ifndef PBT_POWERSETTINGCHANGE
+#define PBT_POWERSETTINGCHANGE 0x8013u
+#endif
+#ifndef PBT_APMPOWERSTATUSCHANGE
+#define PBT_APMPOWERSTATUSCHANGE 0x000Au
+#endif
 
 // 0x052C with wParam 0xD and lParam 0x1 is Explorer's undocumented trigger
 // that spawns the wallpaper WorkerW layer; (0,0) is the older-shell fallback.
@@ -19,6 +31,16 @@
 #define FB_RESTART_TICK_MS 100u
 #define FB_RESTART_TIMER_ID 1u
 #define FB_RETRY_SLEEP_MS 40u
+#define FB_PAUSE_TIMER_ID 2u
+#define FB_PAUSE_TICK_MS 1000u
+#define FB_WTS_SESSION_LOCK 7u
+#define FB_WTS_SESSION_UNLOCK 8u
+#define FB_WTS_NOTIFY_THIS_SESSION 0u
+#define FB_PAUSE_MODE_PLAYING 0u
+#define FB_PAUSE_MODE_PAUSED 1u
+#define FB_PAUSE_ACTION_PLAY 0
+#define FB_PAUSE_ACTION_PAUSE 1
+#define FB_PAUSE_DESKTOP_CAP 16
 
 typedef enum FbHostKind {
     FB_HOST_NONE = 0,
@@ -32,6 +54,10 @@ typedef enum FbHostKind {
 extern int32_t frame_blood_select_target(uint64_t progman, uint64_t has_no_redirection_bitmap,
                                          uint64_t progman_child_defview, uint64_t progman_child_workerw,
                                          uint64_t classic_sibling_workerw, uint64_t out_slots);
+extern int32_t frame_blood_window_cover(uint64_t data);
+extern int32_t frame_blood_pause_step(uint64_t fullscreen, uint64_t maximized,
+                                      uint64_t session_locked, uint64_t battery_saver,
+                                      uint64_t dt_ms, uint64_t state);
 
 typedef struct FbFacts {
     uint64_t progman;
@@ -65,6 +91,17 @@ static int g_console_handler_installed;
 static int g_dpi_done;
 static FbHostKind g_host_kind = FB_HOST_NONE;
 static int g_content_ready;
+static HMONITOR g_monitor;
+static int g_pause_enabled;
+static int g_session_locked;
+static int g_wts_registered;
+static HANDLE g_power_notify;
+static uint64_t g_pause_state[2];
+static ULONGLONG g_pause_last_ms;
+static int g_pause_have_last;
+static const GUID FB_GUID_POWER_SAVING_STATUS = {
+    0xE00958C0, 0xC213, 0x4ACE, { 0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5 }
+};
 
 static void enable_per_monitor_dpi(void) {
     if (g_dpi_done) {
@@ -162,6 +199,233 @@ static int resolve_target(int allow_trigger, HWND *out_parent, HWND *out_insert)
     return select_via_blood(&f, out_parent, out_insert);
 }
 
+// Automatic pause detection: C collects observed facts (shell/power state and
+// candidate windows on this monitor) and Blood owns the geometry and policy.
+static int wstr_eq_ascii(const wchar_t *w, const char *a) {
+    size_t i = 0;
+    while (a[i] != 0) {
+        if (w[i] != (wchar_t)(unsigned char)a[i]) {
+            return 0;
+        }
+        i++;
+    }
+    return w[i] == 0;
+}
+
+static int is_shell_or_desktop_class(const wchar_t *cls) {
+    static const char *const names[] = {
+        "Progman", "WorkerW", "SHELLDLL_DefView", "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd", "DummyDWMListenerWindow", "EdgeUiInputTopWndClass",
+        "MultitaskingViewFrame", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow",
+        "Xaml_WindowedPopupClass", "TopLevelWindowForOverflowXamlIsland", "ForegroundStaging",
+        "SysDragImage", "Shell_InputSwitchTopLevelWindow", "ApplicationManager_DesktopShellWindow",
+        "Windows.UI.Input.InputSite.WindowClass", "TaskListThumbnailWnd", "NativeHWNDHost", "Ghost"
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (wstr_eq_ascii(cls, names[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int is_overlay_tool_style(LONG_PTR ex) {
+    return (ex & (LONG_PTR)(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0;
+}
+
+static int is_cloaked(HWND hwnd) {
+    DWORD cloaked = 0;
+    HRESULT hr = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    return SUCCEEDED(hr) && cloaked != 0;
+}
+
+static int collect_desktop_windows(HWND *out, int cap) {
+    int n = 0;
+    HWND shell = GetShellWindow();
+    if (shell && n < cap) {
+        out[n++] = shell;
+    }
+    HWND after = NULL;
+    for (;;) {
+        HWND worker = FindWindowExW(NULL, after, L"WorkerW", NULL);
+        if (!worker) {
+            break;
+        }
+        if (FindWindowExW(worker, NULL, L"SHELLDLL_DefView", NULL) && n < cap) {
+            out[n++] = worker;
+        }
+        after = worker;
+    }
+    return n;
+}
+
+typedef struct FbPauseScan {
+    HWND desktop[FB_PAUSE_DESKTOP_CAP];
+    int desktop_count;
+    MONITORINFO info;
+    int32_t cover;
+} FbPauseScan;
+
+static BOOL CALLBACK fb_pause_enum_proc(HWND hwnd, LPARAM lp) {
+    FbPauseScan *ctx = (FbPauseScan *)(uintptr_t)lp;
+    if (!hwnd || hwnd == g_hwnd || hwnd == g_observer) {
+        return TRUE;
+    }
+    for (int i = 0; i < ctx->desktop_count; i++) {
+        if (ctx->desktop[i] == hwnd) {
+            return IsWindowVisible(hwnd) ? FALSE : TRUE;
+        }
+    }
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return TRUE;
+    }
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((style & WS_DISABLED) != 0 || GetWindow(hwnd, GW_OWNER) != NULL ||
+        is_overlay_tool_style(ex) || is_cloaked(hwnd)) {
+        return TRUE;
+    }
+    wchar_t cls[128];
+    int len = GetClassNameW(hwnd, cls, 128);
+    if (len > 0) {
+        cls[len < 128 ? len : 127] = 0;
+        if (is_shell_or_desktop_class(cls)) {
+            return TRUE;
+        }
+    }
+    if ((ex & WS_EX_LAYERED) != 0) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(hwnd, NULL, &alpha, &flags) && (flags & LWA_ALPHA) != 0 &&
+            alpha < 16) {
+            return TRUE;
+        }
+    }
+    RECT rect;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rect, sizeof(rect)))) {
+        if (!GetWindowRect(hwnd, &rect)) {
+            return TRUE;
+        }
+    }
+    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != g_monitor) {
+        return TRUE;
+    }
+    int32_t data[14];
+    data[0] = ctx->info.rcMonitor.left;
+    data[1] = ctx->info.rcMonitor.top;
+    data[2] = ctx->info.rcMonitor.right;
+    data[3] = ctx->info.rcMonitor.bottom;
+    data[4] = ctx->info.rcWork.left;
+    data[5] = ctx->info.rcWork.top;
+    data[6] = ctx->info.rcWork.right;
+    data[7] = ctx->info.rcWork.bottom;
+    data[8] = rect.left;
+    data[9] = rect.top;
+    data[10] = rect.right;
+    data[11] = rect.bottom;
+    data[12] = IsZoomed(hwnd) ? 1 : 0;
+    data[13] = (style & WS_CAPTION) == WS_CAPTION ? 1 : 0;
+    int32_t cover = frame_blood_window_cover((uint64_t)(uintptr_t)data);
+    if (cover > 0) {
+        ctx->cover = cover;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static int query_battery_saver(void) {
+    SYSTEM_POWER_STATUS status;
+    memset(&status, 0, sizeof(status));
+    if (!GetSystemPowerStatus(&status)) {
+        return 0;
+    }
+    return status.SystemStatusFlag == 1 ? 1 : 0;
+}
+
+static int32_t scan_cover(void) {
+    if (!g_monitor) {
+        return 0;
+    }
+    FbPauseScan ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.info.cbSize = sizeof(ctx.info);
+    if (!GetMonitorInfoW(g_monitor, &ctx.info)) {
+        return 0;
+    }
+    ctx.desktop_count = collect_desktop_windows(ctx.desktop, FB_PAUSE_DESKTOP_CAP);
+    (void)EnumWindows(fb_pause_enum_proc, (LPARAM)(uintptr_t)&ctx);
+    return ctx.cover;
+}
+
+static void pause_check(void) {
+    if (!g_pause_enabled || g_host_kind != FB_HOST_VIDEO) {
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    uint64_t dt = g_pause_have_last ? (uint64_t)(now - g_pause_last_ms) : 0;
+    g_pause_last_ms = now;
+    g_pause_have_last = 1;
+    int locked = g_session_locked != 0;
+    int battery = query_battery_saver() != 0;
+    int fullscreen = 0;
+    int maximized = 0;
+    if (!locked && !battery) {
+        int32_t cover = scan_cover();
+        if (cover == 2) {
+            fullscreen = 1;
+        } else if (cover == 1) {
+            maximized = 1;
+        }
+    }
+    uint64_t prev_mode = g_pause_state[0];
+    int32_t action = frame_blood_pause_step(
+        (uint64_t)fullscreen, (uint64_t)maximized, (uint64_t)locked, (uint64_t)battery, dt,
+        (uint64_t)(uintptr_t)g_pause_state);
+    uint64_t new_mode = g_pause_state[0];
+    if (action == FB_PAUSE_ACTION_PLAY && prev_mode == FB_PAUSE_MODE_PAUSED &&
+        new_mode == FB_PAUSE_MODE_PLAYING) {
+        (void)fb_video_set_paused(0);
+    } else if (action == FB_PAUSE_ACTION_PAUSE && prev_mode == FB_PAUSE_MODE_PLAYING &&
+               new_mode == FB_PAUSE_MODE_PAUSED) {
+        (void)fb_video_set_paused(1);
+    }
+}
+
+static void pause_start(void) {
+    g_pause_enabled = 1;
+    g_pause_state[0] = FB_PAUSE_MODE_PLAYING;
+    g_pause_state[1] = 0;
+    g_pause_last_ms = GetTickCount64();
+    g_pause_have_last = 1;
+    g_session_locked = 0;
+    if (!g_observer || !IsWindow(g_observer)) {
+        return;
+    }
+    g_wts_registered = WTSRegisterSessionNotification(g_observer, FB_WTS_NOTIFY_THIS_SESSION) ? 1 : 0;
+    g_power_notify = (HANDLE)RegisterPowerSettingNotification(
+        (HANDLE)g_observer, &FB_GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
+    (void)SetTimer(g_observer, FB_PAUSE_TIMER_ID, FB_PAUSE_TICK_MS, NULL);
+}
+
+static void pause_stop(void) {
+    if (g_observer && IsWindow(g_observer)) {
+        KillTimer(g_observer, FB_PAUSE_TIMER_ID);
+        if (g_wts_registered) {
+            (void)WTSUnRegisterSessionNotification(g_observer);
+        }
+    }
+    g_wts_registered = 0;
+    if (g_power_notify) {
+        (void)UnregisterPowerSettingNotification((HPOWERNOTIFY)g_power_notify);
+        g_power_notify = NULL;
+    }
+    g_pause_enabled = 0;
+    g_pause_state[0] = FB_PAUSE_MODE_PLAYING;
+    g_pause_state[1] = 0;
+    g_pause_have_last = 0;
+    g_session_locked = 0;
+}
+
 static void try_reattach_once(void);
 
 static LRESULT CALLBACK fb_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -177,7 +441,25 @@ static LRESULT CALLBACK fb_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
+            if (wp == (WPARAM)FB_PAUSE_TIMER_ID) {
+                pause_check();
+                return 0;
+            }
             return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_WTSSESSION_CHANGE:
+            if (wp == (WPARAM)FB_WTS_SESSION_LOCK) {
+                g_session_locked = 1;
+                pause_check();
+            } else if (wp == (WPARAM)FB_WTS_SESSION_UNLOCK) {
+                g_session_locked = 0;
+                pause_check();
+            }
+            return 0;
+        case WM_POWERBROADCAST:
+            if (wp == (WPARAM)PBT_POWERSETTINGCHANGE || wp == (WPARAM)PBT_APMPOWERSTATUSCHANGE) {
+                pause_check();
+            }
+            return TRUE;
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATEANDEAT;
         case WM_NCHITTEST:
@@ -324,7 +606,7 @@ static void try_reattach_once(void) {
             if (g_host_kind == FB_HOST_PICTURE) {
                 fb_picture_detach();
             } else if (g_host_kind == FB_HOST_VIDEO) {
-                fb_video_detach();
+                (void)fb_video_suspend();
             }
             g_content_ready = 0;
             g_hwnd = NULL;
@@ -339,7 +621,9 @@ static void try_reattach_once(void) {
                 if (g_host_kind == FB_HOST_PICTURE) {
                     ok = fb_picture_recreate(g_hwnd, g_recovery_error, sizeof(g_recovery_error));
                 } else if (g_host_kind == FB_HOST_VIDEO) {
-                    ok = fb_video_recreate(g_hwnd, g_recovery_error, sizeof(g_recovery_error));
+                    int paused = g_pause_state[0] == FB_PAUSE_MODE_PAUSED ? 1 : 0;
+                    ok = fb_video_resume(g_hwnd, paused, g_recovery_error,
+                                         sizeof(g_recovery_error));
                 }
                 if (!ok) {
                     fail_recovery();
@@ -407,6 +691,7 @@ static void cleanup_all(void) {
         SetConsoleCtrlHandler(fb_console_ctrl, FALSE);
         g_console_handler_installed = 0;
     }
+    pause_stop();
     if (g_observer && IsWindow(g_observer)) {
         KillTimer(g_observer, FB_RESTART_TIMER_ID);
         DestroyWindow(g_observer);
@@ -444,6 +729,11 @@ static void reset_run_state(uint8_t *err, size_t err_len) {
     g_recovery_error[0] = 0;
     g_quit_requested = 0;
     g_restart_requested = 0;
+    g_pause_enabled = 0;
+    g_pause_state[0] = FB_PAUSE_MODE_PLAYING;
+    g_pause_state[1] = 0;
+    g_pause_have_last = 0;
+    g_session_locked = 0;
 }
 
 static int run_host_loop(uint8_t *err, size_t err_len) {
@@ -504,6 +794,12 @@ static int host_setup_common(int32_t mon_left, int32_t mon_top, uint32_t mon_w, 
     g_mon_top = mon_top;
     g_mon_w = mon_w;
     g_mon_h = mon_h;
+    RECT mon_rect;
+    mon_rect.left = mon_left;
+    mon_rect.top = mon_top;
+    mon_rect.right = mon_left + (LONG)mon_w;
+    mon_rect.bottom = mon_top + (LONG)mon_h;
+    g_monitor = MonitorFromRect(&mon_rect, MONITOR_DEFAULTTONEAREST);
     g_host_kind = kind;
     g_content_ready = 0;
     g_main_thread = GetCurrentThreadId();
@@ -601,8 +897,8 @@ int32_t fb_run(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint32_t h,
 }
 
 int32_t fb_run_video(const uint8_t *path, size_t path_len, uint32_t volume, uint32_t sound,
-                     int32_t mon_left, int32_t mon_top, uint32_t mon_w, uint32_t mon_h,
-                     uint8_t *err, size_t err_len) {
+                     uint32_t pause, int32_t mon_left, int32_t mon_top,
+                     uint32_t mon_w, uint32_t mon_h, uint8_t *err, size_t err_len) {
     reset_run_state(err, err_len);
     if (!path || path_len == 0) {
         fb_err_set(err, err_len, "missing video path");
@@ -673,6 +969,10 @@ int32_t fb_run_video(const uint8_t *path, size_t path_len, uint32_t volume, uint
     }
     g_content_ready = 1;
     show_window(g_hwnd, insert_after);
+    if (pause != 0) {
+        pause_start();
+        pause_check();
+    }
 
     int failed = run_host_loop(err, err_len);
     cleanup_all();

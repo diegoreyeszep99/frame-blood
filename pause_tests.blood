@@ -1,0 +1,156 @@
+namespace frame_blood
+
+priv fn pause_facts(fullscreen: bool, maximized: bool, locked: bool, battery: bool) -> PauseFacts {
+    PauseFacts {
+        fullscreen
+        maximized
+        session_locked: locked
+        battery_saver: battery
+    }
+}
+
+priv fn pause_state(mode: PauseMode, clear_ms: u64) -> PauseState {
+    PauseState { mode, clear_ms }
+}
+
+test "pause policy pauses for every cause and combination" {
+    let all: Vec<PauseFacts> = [
+        pause_facts(true, false, false, false),
+        pause_facts(false, true, false, false),
+        pause_facts(false, false, true, false),
+        pause_facts(false, false, false, true),
+        pause_facts(true, true, false, false),
+        pause_facts(false, false, true, true),
+        pause_facts(true, false, true, true),
+        pause_facts(true, true, true, true),
+    ]
+    for f in all {
+        let step = decide_pause(f, pause_state(.Playing, 0), 1000)
+        assert step.action == .Pause
+        assert step.state.mode == .Paused
+    }
+    let calm = decide_pause(pause_facts(false, false, false, false), pause_state(.Playing, 0), 1000)
+    assert calm.action == .Play
+    assert calm.state.mode == .Playing
+}
+
+test "pause policy covers all sixteen combinations of causes" {
+    for i in 0..15 {
+        let mask = i + 1
+        let f = pause_facts(
+            (mask & 1) != 0,
+            (mask & 2) != 0,
+            (mask & 4) != 0,
+            (mask & 8) != 0,
+        )
+        let step = decide_pause(f, pause_state(.Playing, 0), 1000)
+        assert step.action == .Pause
+        assert step.state.mode == .Paused
+    }
+}
+
+test "pause policy stays paused without releasing while the cause lasts" {
+    let cause = pause_facts(true, false, false, false)
+    let first = decide_pause(cause, pause_state(.Playing, 0), 1000)
+    assert first.action == .Pause
+    assert first.state.mode == .Paused
+    let held = loop (i: u64 = 0, s: PauseState = first.state) {
+        if i == 600 {
+            break s
+        }
+        let step = decide_pause(cause, s, 1000)
+        assert step.action == .Pause
+        assert step.state.mode == .Paused
+        continue(i + 1, step.state)
+    }
+    assert held.mode == .Paused
+    assert held.clear_ms == 0
+}
+
+test "pause policy hysteresis waits for the cause to stay clear" {
+    let cause = pause_facts(false, false, true, false)
+    let paused = decide_pause(cause, pause_state(.Playing, 0), 1000).state
+    let clear = pause_facts(false, false, false, false)
+    let first_clear = decide_pause(clear, paused, 1000)
+    assert first_clear.action == .Pause
+    assert first_clear.state.mode == .Paused
+    assert first_clear.state.clear_ms == 1000
+    let returned = decide_pause(cause, first_clear.state, 1000)
+    assert returned.action == .Pause
+    assert returned.state.clear_ms == 0
+    let again = decide_pause(clear, returned.state, 1000)
+    assert again.action == .Pause
+    assert again.state.clear_ms == 1000
+    let resumed = decide_pause(clear, again.state, 600)
+    assert resumed.action == .Play
+    assert resumed.state.mode == .Playing
+    assert resumed.state.clear_ms == 0
+}
+
+test "fullscreen window covering the monitor pauses" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    let window = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    assert window_cover(window, monitor, work, false, false) == .Fullscreen
+    assert window_cover(window, monitor, work, true, false) == .Fullscreen
+    assert window_cover(window, monitor, work, false, true) == .Fullscreen
+}
+
+test "maximized window with borders outside the monitor pauses as work area" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    let bordered = Rect { left: -8, top: -8, right: 2568, bottom: 1448 }
+    assert window_cover(bordered, monitor, work, true, true) == .WorkArea
+    let exact = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    assert window_cover(exact, monitor, work, true, true) == .WorkArea
+}
+
+test "window covering only the work area pauses" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    let window = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    assert window_cover(window, monitor, work, false, false) == .WorkArea
+}
+
+test "partly covered monitor or work area does not pause" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    assert window_cover(Rect { left: 0, top: 0, right: 2560, bottom: 1300 }, monitor, work, false, false) == .None
+    assert window_cover(Rect { left: 100, top: 0, right: 2560, bottom: 1400 }, monitor, work, false, false) == .None
+    assert window_cover(Rect { left: 0, top: 100, right: 2560, bottom: 1440 }, monitor, work, false, false) == .None
+    assert window_cover(Rect { left: 0, top: 0, right: 2400, bottom: 1440 }, monitor, work, false, false) == .None
+}
+
+test "tiny windows do not pause even when placed over the work area" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    assert window_cover(Rect { left: 0, top: 0, right: 199, bottom: 1400 }, monitor, work, false, false) == .None
+    assert window_cover(Rect { left: 0, top: 0, right: 2560, bottom: 199 }, monitor, work, false, false) == .None
+}
+
+test "window on another monitor with negative coordinates does not pause" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    let left_window = Rect { left: -2560, top: 0, right: 0, bottom: 1440 }
+    assert window_cover(left_window, monitor, work, false, false) == .None
+    assert window_cover(left_window, monitor, work, true, true) == .None
+
+    let left_monitor = Rect { left: -2560, top: 0, right: 0, bottom: 1440 }
+    let left_work = Rect { left: -2560, top: 0, right: 0, bottom: 1400 }
+    let right_window = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    assert window_cover(right_window, left_monitor, left_work, false, false) == .None
+    assert window_cover(left_window, left_monitor, left_work, false, false) == .Fullscreen
+}
+
+test "coverage tolerance matches upstream pixels" {
+    let monitor = Rect { left: 0, top: 0, right: 1920, bottom: 1080 }
+    assert rect_covers(monitor, Rect { left: -2, top: -2, right: 1922, bottom: 1082 }, 2)
+    assert !rect_covers(monitor, Rect { left: 0, top: 0, right: 1920, bottom: 1077 }, 2)
+    let work = Rect { left: 0, top: 0, right: 1920, bottom: 1040 }
+    let zoomed = Rect { left: -12, top: -12, right: 1932, bottom: 1052 }
+    assert rect_covers(work, zoomed, 12)
+    let not_zoomed = Rect { left: 0, top: 0, right: 1914, bottom: 1040 }
+    assert !rect_covers(work, not_zoomed, 4)
+    assert rect_covers(work, not_zoomed, 12)
+}
+

@@ -2,9 +2,9 @@ namespace frame_blood
 
 // Commands: version, help, the static image wallpaper and the video wallpaper.
 
-priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path>    Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--volume 0..100]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default)\n"
+priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path>    Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n"
 
-priv const USAGE: str = "Usage: frame-blood [--version | --help | image <path> | video <path> [--volume 0..100]]\nRun 'frame-blood --help' for details.\n"
+priv const USAGE: str = "Usage: frame-blood [--version | --help | image <path> | video <path> [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
 
 pub enum Command {
     Help
