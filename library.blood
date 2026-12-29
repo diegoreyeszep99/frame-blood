@@ -308,7 +308,7 @@ pub enum LibraryMsg {
 pub enum LibraryAction {
     AddFiles
     SetPaused { paused: bool }
-    SetWallpaper { path: str }
+    SetWallpaper { path: str, target: MonitorChoice }
     ChangeSettings { change: SettingsChange }
     RemoveItem { path: str }
     SetAutostart { on: bool }
@@ -317,7 +317,10 @@ pub enum LibraryAction {
 @derive(Eq)
 pub struct LibraryState {
     pub items: Vec<LibraryItem> = []
+    /// Monitor 1's effective wallpaper shown by the hero, not one global wallpaper.
     pub current: str = ""
+    pub default_wallpaper: str = ""
+    pub wallpapers: Map<str, str> = Map.new()
     pub selected: u64 = 0u64
     pub filter: LibraryFilter = .All
     pub paused: bool = false
@@ -372,21 +375,57 @@ pub fn new_library_item(path: str) -> LibraryItem needs { std.sys.Fs } {
     }
 }
 
+/// Effective wallpaper of monitor `number` (1-based) from the library's copy of
+/// the settings: its numeric entry else the default.
+pub fn library_monitor_path(default_wallpaper: str, wallpapers: Map<str, str>, number: u64) -> str {
+    let key = "${number}"
+    if wallpapers.lookup(key) is .Some(p) {
+        return p.clone()
+    }
+    default_wallpaper.clone()
+}
+
+/// Distinct wallpaper paths present in settings (effective per monitor first,
+/// then the default), in monitor order.
+pub fn settings_wallpaper_paths(settings: Settings, monitor_count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let count = if monitor_count == 0u64 { 1u64 } else { monitor_count }
+    for n in 1..=count {
+        let p = library_monitor_path(settings.default, settings.wallpapers, n)
+        if path_is_valid(p) && !library_contains(out.view_of(), p) {
+            out.push(p)
+        }
+    }
+    if path_is_valid(settings.default) && !library_contains(out.view_of(), settings.default) {
+        out.push(settings.default.clone())
+    }
+    out
+}
+
 /// Builds window state from the library file, settings and the detected monitor count.
-/// The current wallpaper is added as the first item when the library does not list it, so
-/// a fresh install is not empty. A saved monitor beyond `monitor_count` falls back to All.
+/// Wallpapers from settings are added in monitor order when the library does not list
+/// them, so a fresh install is not empty.
 pub fn library_state_from(lib: Library, settings: Settings, monitor_count: u64) -> LibraryState needs { std.sys.Fs } {
+    let default_wallpaper = settings.default.clone()
+    let wallpapers = settings.wallpapers.clone()
+    let current = library_monitor_path(default_wallpaper, wallpapers, 1u64)
     let s = LibraryState {
-        current: settings.wallpaper.clone()
-        monitor: normalize_monitor_choice(settings.monitor, monitor_count)
+        current
+        default_wallpaper
+        wallpapers
+        monitor: .All
         monitor_count
         muted: settings.muted
         volume: settings.volume
         auto_pause: settings.auto_pause
     }
     let paths: Vec<str> = []
-    if path_is_valid(settings.wallpaper) && !library_contains(lib.items, settings.wallpaper) {
-        paths.push(settings.wallpaper.clone())
+    let injected = settings_wallpaper_paths(settings, monitor_count)
+    for i in 0..injected.len() {
+        let p = injected[i].clone()
+        if !library_contains(lib.items, p) && !library_contains(paths.view_of(), p) {
+            paths.push(p)
+        }
     }
     for i in 0..lib.items.len() {
         paths.push(lib.items[i].clone())
@@ -410,6 +449,55 @@ fn initial_selection(s: LibraryState) -> u64 {
     0u64
 }
 
+/// Which target monitors show `path`: "" when none, "All monitors", "Monitor N"
+/// or "Monitors 1, 2".
+pub fn desktop_monitor_label(s: LibraryState, path: str) -> str {
+    let shown: Vec<u32> = []
+    if s.monitor_count > 0u64 {
+        for n in 1..=s.monitor_count {
+            let p = library_monitor_path(s.default_wallpaper, s.wallpapers, n)
+            if !p.is_empty() && same_path(p, path) {
+                shown.push(n.to_u32())
+            }
+        }
+    }
+    if shown.len() == 0u64 {
+        return ""
+    }
+    if shown.len() == s.monitor_count {
+        return "All monitors"
+    }
+    if shown.len() == 1u64 {
+        return "Monitor ${shown[0]}"
+    }
+    let out: str = "Monitors "
+    for i in 0..shown.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, shown[i].to_u64())
+    }
+    out
+}
+
+/// One line per monitor for the hero caption: "1 · name" or "1 · None".
+pub fn monitor_wallpaper_lines(s: LibraryState) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.monitor_count == 0u64 {
+        return out
+    }
+    for n in 1..=s.monitor_count {
+        let p = library_monitor_path(s.default_wallpaper, s.wallpapers, n)
+        let name = wallpaper_name(p)
+        if name.is_empty() {
+            out.push("${n} · None")
+        } else {
+            out.push("${n} · ${name}")
+        }
+    }
+    out
+}
+
 pub fn item_status_label(s: LibraryState, ix: u64) -> str {
     if ix >= s.items.len() {
         return ""
@@ -418,10 +506,32 @@ pub fn item_status_label(s: LibraryState, ix: u64) -> str {
     if it.missing {
         return "File not found"
     }
-    if same_path(it.path, s.current) {
-        return "On your desktop"
+    let badge = desktop_monitor_label(s, it.path)
+    if !badge.is_empty() {
+        return badge
     }
     kind_label(it.kind)
+}
+
+/// Whether applying `path` to the current apply target would change nothing.
+pub fn wallpaper_applied(s: LibraryState, path: str) -> bool {
+    match s.monitor {
+        .All => s.wallpapers.len() == 0u64 && !s.default_wallpaper.is_empty() &&
+            same_path(s.default_wallpaper, path),
+        .Primary => {
+            match s.wallpapers.lookup("primary") {
+                .Some(p) => same_path(p, path),
+                .None => false,
+            }
+        },
+        .Number(n) => {
+            match s.wallpapers.lookup("${n}") {
+                .Some(p) => same_path(p, path),
+                .None => false,
+            }
+        },
+        .List(_) => false,
+    }
 }
 
 /// Detail line under the preview: kind and original resolution, or the missing-file note.
@@ -444,7 +554,7 @@ pub fn apply_button_label(s: LibraryState) -> str {
     if it.missing {
         return "Remove from library"
     }
-    if same_path(it.path, s.current) {
+    if wallpaper_applied(s, it.path) {
         return "On your desktop"
     }
     "Set as wallpaper"
@@ -458,7 +568,7 @@ pub fn apply_button_enabled(s: LibraryState) -> bool {
     if s.items[s.selected].missing {
         return true
     }
-    !same_path(s.items[s.selected].path, s.current)
+    !wallpaper_applied(s, s.items[s.selected].path)
 }
 
 pub fn pause_label(s: LibraryState) -> str {
@@ -503,8 +613,13 @@ pub fn apply_manager_state(mut s: LibraryState, state: Option<ManagerState>) -> 
 
 /// Copies saved settings into the window after a save, or after a failure to show the real values.
 pub fn sync_state_settings(mut s: LibraryState, settings: Settings) {
-    s.current = settings.wallpaper.clone()
-    s.monitor = normalize_monitor_choice(settings.monitor, s.monitor_count)
+    let default_wallpaper = settings.default.clone()
+    let wallpapers = settings.wallpapers.clone()
+    let current = library_monitor_path(default_wallpaper, wallpapers, 1u64)
+    s.default_wallpaper = default_wallpaper
+    s.wallpapers = wallpapers
+    s.current = current
+    s.monitor = normalize_monitor_choice(s.monitor, s.monitor_count)
     s.muted = settings.muted
     s.volume = settings.volume
     s.auto_pause = settings.auto_pause
@@ -522,6 +637,7 @@ pub fn normalize_monitor_choice(choice: MonitorChoice, count: u64) -> MonitorCho
         .Number(n) => {
             if count >= 1u64 && n >= 1u32 && n.to_u64() <= count { .Number(n) } else { .All }
         },
+        .List(_) => .All,
     }
 }
 
@@ -538,6 +654,7 @@ pub fn active_monitor_button(choice: MonitorChoice, count: u64) -> u64 {
         .Number(n) => {
             if n >= 1u32 && n.to_u64() <= count { n.to_u64() } else { 0u64 }
         },
+        .List(_) => 0u64,
     }
 }
 
@@ -546,18 +663,12 @@ pub fn playing_status(s: LibraryState) -> str {
         return "Not running"
     }
     let base = if s.paused { "Paused" } else { "Playing" }
-    match s.monitor {
-        .All => {
-            if s.monitor_count == 0u64 {
-                base
-            } else if s.monitor_count == 1u64 {
-                "${base} on 1 monitor"
-            } else {
-                "${base} on ${s.monitor_count} monitors"
-            }
-        },
-        .Primary => "${base} on the primary monitor",
-        .Number(n) => "${base} on monitor ${n}",
+    if s.monitor_count == 0u64 {
+        base
+    } else if s.monitor_count == 1u64 {
+        "${base} on 1 monitor"
+    } else {
+        "${base} on ${s.monitor_count} monitors"
     }
 }
 
@@ -667,15 +778,33 @@ fn remove_index(mut s: LibraryState, ix: u64) -> str {
     removed
 }
 
-fn apply_current(mut s: LibraryState, ix: u64) -> Option<LibraryAction> {
+fn apply_wallpaper_at(mut s: LibraryState, ix: u64) -> Option<LibraryAction> {
     let path: str = s.items[ix].path.clone()
-    let changed = !same_path(path, s.current)
-    s.current = path.clone()
-    if changed {
-        .Some(.SetWallpaper { path })
-    } else {
-        .None
+    if wallpaper_applied(s, path) {
+        return .None
     }
+    let target = s.monitor.clone()
+    match target.clone() {
+        .All => {
+            s.default_wallpaper = path.clone()
+            s.wallpapers.clear()
+        },
+        .Primary => {
+            s.wallpapers.insert("primary", path.clone())
+        },
+        .Number(n) => {
+            s.wallpapers.insert("${n}", path.clone())
+        },
+        .List(nums) => {
+            for i in 0..nums.len() {
+                let key = "${nums[i]}"
+                s.wallpapers.insert(key, path.clone())
+            }
+        },
+    }
+    let current = library_monitor_path(s.default_wallpaper, s.wallpapers, 1u64)
+    s.current = current
+    .Some(.SetWallpaper { path, target })
 }
 
 /// Pure update: changes the window state and returns the side effect to request, if any.
@@ -693,7 +822,7 @@ pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<Libra
                 if s.items[ix].missing {
                     return .None
                 }
-                return apply_current(mut s, ix)
+                return apply_wallpaper_at(mut s, ix)
             }
             s.selected = ix
             s.click_ix = .Some(ix)
@@ -720,15 +849,12 @@ pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<Libra
                 let removed = remove_index(mut s, ix)
                 return .Some(.RemoveItem { path: removed })
             }
-            if same_path(s.items[ix].path, s.current) {
-                return .None
-            }
-            apply_current(mut s, ix)
+            apply_wallpaper_at(mut s, ix)
         },
         .AddFiles => if s.picking || s.pending_active { .None } else { .Some(.AddFiles) },
         .SetMonitor(button) => {
             s.monitor = if button == 0u64 { .All } else { .Number(button.to_u32()) }
-            .Some(.ChangeSettings { change: .Monitor(s.monitor) })
+            .None
         },
         .ToggleSound => {
             s.muted = !s.muted

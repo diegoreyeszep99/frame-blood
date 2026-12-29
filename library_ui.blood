@@ -553,8 +553,11 @@ fn refresh_manager_status(mut app: LibraryApp) -> bool needs { ManagerHost } {
     apply_manager_state(mut app.state, state_opt)
 }
 
-fn sync_from_disk_settings(mut app: LibraryApp, settings_path: str) needs { std.sys.Fs } {
-    let loaded = load_settings_at(settings_path)
+fn sync_from_disk_settings(mut app: LibraryApp, settings_path: str) needs { std.sys.Fs, SettingsLock } {
+    let loaded = load_settings_locked(settings_path)
+    if loaded.status == .Busy {
+        return
+    }
     sync_state_settings(mut app.state, loaded.settings)
 }
 
@@ -862,7 +865,7 @@ fn handle_action(mut app: LibraryApp, mut r: ui.app.Runner<ui.app.Main, LibraryM
             app.poll_needed = true
             false
         },
-        .SetWallpaper { path } => handle_settings_action(mut app, .Wallpaper(path), settings_path),
+        .SetWallpaper { path, target } => handle_settings_action(mut app, .SetWallpaper { path, target }, settings_path),
         .ChangeSettings { change } => handle_settings_action(mut app, move change, settings_path),
         .SetAutostart { on } => apply_autostart_change(mut app, on),
     }
@@ -1008,7 +1011,12 @@ priv fn run_library_inner(show_dialog: bool) -> u8 needs { std.sys.Stdio, std.sy
             return 1u8
         },
     }
-    let loaded_settings = load_settings_at(settings_path)
+    let loaded_settings = load_settings_locked(settings_path)
+    let tries: u64 = 0u64
+    while loaded_settings.status == .Busy && tries < SETTINGS_LOAD_RETRIES {
+        loaded_settings = load_settings_locked(settings_path)
+        tries += 1u64
+    }
     let loaded_lib = load_library_at(lib_path)
     let state = library_state_from(loaded_lib.library, loaded_settings.settings, LibraryHost.monitor_count().to_u64())
     let app = library_app(move state)
@@ -1518,9 +1526,11 @@ fn draw_hero(app: LibraryApp, main_w: f32, hero_h: f32, mut v: ui.View<LibraryMs
         let over_st = v.style(ui.Style {
             pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 14.0 }
         })
+        let mon_lines = monitor_wallpaper_lines(s)
+        let cap_h = 62.0 + mon_lines.len().to_f32() * 15.0
         v.col("hero_over", ui.Box { w: .Fill, h: .Fill, justify: .End, style: over_st }) { mut v =>
             let cap_st = v.style(ui.Style { bg: .Some(pal(PAL_GROUND)), radius: 18.0 })
-            v.row("cap", ui.Box { w: .Fill, h: .Fixed { pt: 62.0 }, align: .Center, gap: 14.0, style: cap_st }) { mut v =>
+            v.row("cap", ui.Box { w: .Fill, h: .Fixed { pt: cap_h }, align: .Center, gap: 14.0, style: cap_st }) { mut v =>
                 let cap_pad = v.style(ui.Style {
                     pad: ui.Insets { left: 18.0, top: 10.0, right: 12.0, bottom: 10.0 }
                 })
@@ -1537,6 +1547,13 @@ fn draw_hero(app: LibraryApp, main_w: f32, hero_h: f32, mut v: ui.View<LibraryMs
                             }) }) { mut _v => }
                             v.text("hero_st", playing_status(s), v.style(ui.Style {
                                 color: .Some(pal(PAL_MUTED)), font: font_reg_pt(13.0)
+                            }))
+                        }
+                        for li in 0..mon_lines.len() {
+                            let line_font = font_reg_pt(12.0)
+                            let shown_line = fit_text(mut v, mon_lines[li], line_font, max_name)
+                            v.text("hero_mon_${li}", shown_line, v.style(ui.Style {
+                                color: .Some(pal(PAL_MUTED)), font: line_font
                             }))
                         }
                     }
@@ -1717,7 +1734,7 @@ fn draw_side(app: LibraryApp, mut v: ui.View<LibraryMsg>) {
                 let apply_txt = apply_button_label(s)
                 let enabled = apply_button_enabled(s)
                 let tan = has_sel && sel_missing
-                let on_cur = has_sel && same_path(sel_path, s.current)
+                let on_cur = has_sel && wallpaper_applied(s, sel_path)
                 let quiet = tan || on_cur
                 let apply_st = v.style(ui.Style {
                     bg: .Some(pal(if quiet { PAL_SOFT } else { PAL_RED }))

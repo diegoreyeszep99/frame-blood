@@ -45,9 +45,13 @@ test "image option parsing accepts monitor choices and rejects bad values" {
         .Ok(req) => assert req.monitor == .Number(0),
         .Err(_) => assert false,
     }
+    match parse_image_args(["image", "picture.png", "--monitor", "1,2"]) {
+        .Ok(req) => assert req.monitor == .List([1u32, 2u32]),
+        .Err(_) => assert false,
+    }
     match parse_image_args(["image", "picture.png", "--monitor", "left"]) {
         .Ok(_) => assert false,
-        .Err(msg) => assert msg == "invalid --monitor 'left' (use all, primary or a number from 1)",
+        .Err(msg) => assert msg == "invalid --monitor 'left' (use all, primary, a number from 1 or a list like 1,2)",
     }
 }
 

@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 // Ported from frame-rust crates/desktop-host/src/{embed,window,host,raii,monitor}.rs,
 // v3.5.0 commit 01f5067. Copyright (C) frame-rust contributors;
 // modified for frame-blood (flat Win32 calls, concrete picture/video content).
@@ -1378,7 +1378,7 @@ static int host_video_event(UINT ev, uint32_t generation, uint8_t *err, size_t e
                                                fb_mpv_dll_present() ? 1u : 0u, 1);
         if (backend == 2) {
             int requested_multi = g_target_count > 1 ? 1 : 0;
-            if (!fallback_to_mpv_primary(requested_multi, err, err_len)) {
+            if (!fallback_to_mpv_first(requested_multi, err, err_len)) {
                 g_video_player = FB_PLAYER_NONE;
                 return 1;
             }

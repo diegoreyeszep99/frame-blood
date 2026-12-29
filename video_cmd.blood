@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 // Video/GIF wallpaper command: parse options and validate local files before the C host.
 
 namespace frame_blood
@@ -110,13 +110,13 @@ pub fn parse_video_args(args: [str]) -> Result<VideoRequest, str> {
             }
         } else if arg == "--monitor" {
             if i + 1 >= args.len() {
-                return .Err("missing value for --monitor (use all, primary or a number)")
+                return .Err("missing value for --monitor (use all, primary, a number or a list like 1,2)")
             }
             let raw = args[i + 1].clone()
-            match parse_monitor_choice(raw) {
+            match parse_monitor_target(raw) {
                 .Some(choice) => monitor = choice,
                 .None => {
-                    return .Err("invalid --monitor '$raw' (use all, primary or a number from 1)")
+                    return .Err("invalid --monitor '$raw' (use all, primary, a number from 1 or a list like 1,2)")
                 },
             }
             i += 2
@@ -296,11 +296,7 @@ pub fn show_video(req: VideoRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, De
     let sound: u32 = if req.sound { 1 } else { 0 }
     let gif: u32 = if kind == .Gif { 1 } else { 0 }
     let pause: u32 = if req.pause { 1 } else { 0 }
-    let (monitor_kind, monitor_index) = match req.monitor {
-        .All => (0u32, 0u32),
-        .Primary => (1u32, 0u32),
-        .Number(n) => (2u32, n),
-    }
+    let (monitor_kind, monitor_index) = monitor_choice_c(req.monitor)
     if req.manager_hwnd != 0u64 {
         if Desktop.set_manager(req.manager_hwnd) == 0 {
             std.sys.Stdio.eprintln("frame-blood: invalid manager window")
