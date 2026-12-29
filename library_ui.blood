@@ -569,12 +569,8 @@ fn handle_settings_action(mut app: LibraryApp, move change: SettingsChange, sett
     }
 }
 
-fn handle_add_files(mut app: LibraryApp, mut r: ui.app.Runner<ui.app.Main, LibraryMsg>) -> bool needs { ui.WindowHost, LibraryHost } {
-    let hwnd: u64 = 0u64
-    let _ = r.with_window(ui.app.Main {}, |mut sh| {
-        hwnd = sh.host_handle()
-    })
-    match pick_start(hwnd) {
+fn handle_add_files(mut app: LibraryApp) -> bool needs { LibraryHost } {
+    match pick_start() {
         .Ok(_) => {
             app.state.picking = true
             clear_notice(mut app.state)
@@ -667,7 +663,7 @@ fn handle_action(mut app: LibraryApp, mut r: ui.app.Runner<ui.app.Main, LibraryM
             }
             false
         },
-        .AddFiles => handle_add_files(mut app, mut r),
+        .AddFiles => handle_add_files(mut app),
         .SetPaused { paused } => {
             let hwnd = ManagerHost.find_window()
             if hwnd != 0u64 {

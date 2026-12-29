@@ -15,6 +15,7 @@
 #include <psapi.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #define LH_MAX_READS 150u
 #define LH_PICK_LIMIT 500u
@@ -675,7 +676,7 @@ static uint8_t *lh_wide_to_utf8(const wchar_t *src, size_t *out_len) {
 
 static int pick_collect_items(IShellItemArray *items, PickBuf *buf, uint32_t *kept,
                               uint8_t *err, size_t err_len) {
-    UINT count = 0;
+    DWORD count = 0;
     HRESULT hr = items->lpVtbl->GetCount(items, &count);
     if (FAILED(hr)) {
         lh_err_hr(err, err_len, "the selected files could not be read", hr);
@@ -685,9 +686,9 @@ static int pick_collect_items(IShellItemArray *items, PickBuf *buf, uint32_t *ke
         fb_err_set(err, err_len, "select at most 500 files");
         return 0;
     }
-    for (UINT i = 0; i < count; i++) {
+    for (DWORD i = 0; i < count; i++) {
         IShellItem *item = NULL;
-        hr = items->lpVtbl->GetItemAt(items, i, &item);
+        hr = items->lpVtbl->GetItemAt(items, (UINT)i, &item);
         if (FAILED(hr) || !item) {
             LH_REL(item);
             lh_err_hr(err, err_len, "the selected files could not be read", hr);
@@ -729,6 +730,7 @@ static PickResult *pick_files_in_apartment(uint64_t owner_hwnd, const uint8_t *f
     PickBuf buf;
     memset(&buf, 0, sizeof(buf));
     int have_list = 0;
+    uint32_t count = 0;
     PickResult *result = NULL;
 
     w_name = lh_utf8_to_wide(filter_name, name_len);
@@ -783,7 +785,6 @@ static PickResult *pick_files_in_apartment(uint64_t owner_hwnd, const uint8_t *f
         lh_err_hr(err, err_len, "the selected files could not be read", hr);
         goto done;
     }
-    uint32_t count = 0;
     if (!pick_collect_items(items, &buf, &count, err, err_len)) {
         goto done;
     }
@@ -813,6 +814,31 @@ done:
     return result;
 }
 
+static HWND g_picker_owner;
+
+static BOOL CALLBACK picker_owner_proc(HWND hwnd, LPARAM lp) {
+    (void)lp;
+    if (!IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, 64) == 0 || wcscmp(cls, L"BloodUiWindowClass") != 0) {
+        return TRUE;
+    }
+    DWORD pid = 0u;
+    if (GetWindowThreadProcessId(hwnd, &pid) == 0u || pid != GetCurrentProcessId()) {
+        return TRUE;
+    }
+    g_picker_owner = hwnd;
+    return FALSE;
+}
+
+// Owner for the file dialog: this process's visible top-level library window, or NULL.
+uint64_t fb_library_picker_owner(void) {
+    g_picker_owner = NULL;
+    (void)EnumWindows(picker_owner_proc, 0);
+    return (uint64_t)(uintptr_t)g_picker_owner;
+}
 typedef struct PickSession {
     HANDLE thread;
     HANDLE done;
@@ -857,7 +883,7 @@ static BOOL CALLBACK pick_close_proc(HWND hwnd, LPARAM lp) {
 }
 
 // Starts the picker on its own STA thread and returns at once. One picker at a time.
-int32_t fb_pick_start(uint64_t owner_hwnd, const uint8_t *filter_name, size_t name_len,
+int32_t fb_pick_start(const uint8_t *filter_name, size_t name_len,
                       const uint8_t *filter_pattern, size_t pattern_len, uint8_t *err,
                       size_t err_len) {
     fb_err_clear(err, err_len);
@@ -899,7 +925,7 @@ int32_t fb_pick_start(uint64_t owner_hwnd, const uint8_t *filter_name, size_t na
     }
     memset(&g_pick, 0, sizeof(g_pick));
     g_pick.done = done;
-    g_pick.owner_hwnd = owner_hwnd;
+    g_pick.owner_hwnd = fb_library_picker_owner();
     g_pick.filter_name = name_copy;
     g_pick.name_len = name_len;
     g_pick.filter_pattern = pattern_copy;
@@ -964,9 +990,19 @@ uint64_t fb_pick_finish(uint32_t *out_count, uint64_t *out_bytes, uint8_t *err, 
     return (uint64_t)(uintptr_t)result;
 }
 
+static void pick_pump_messages(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
 // Closes an open dialog (posts WM_CLOSE to the picker thread's windows) and reaps the thread
-// with a bounded wait. If it does not finish in time, the memory it still uses is left in
-// place for process exit to reclaim.
+// with a bounded wait. The wait pumps this thread's messages: when Show returns, the picker
+// thread re-enables the owner window with a cross-thread call that would otherwise block.
+// If the thread does not finish in time, the memory it still uses is left in place for
+// process exit to reclaim.
 void fb_pick_cancel(void) {
     if (!g_pick.active) {
         return;
@@ -974,7 +1010,21 @@ void fb_pick_cancel(void) {
     if (g_pick.thread_id != 0u) {
         (void)EnumThreadWindows(g_pick.thread_id, pick_close_proc, 0);
     }
-    DWORD waited = g_pick.thread ? WaitForSingleObject(g_pick.thread, 2000u) : WAIT_OBJECT_0;
+    DWORD waited = WAIT_OBJECT_0;
+    if (g_pick.thread) {
+        ULONGLONG start = GetTickCount64();
+        for (;;) {
+            waited = WaitForSingleObject(g_pick.thread, 10u);
+            if (waited == WAIT_OBJECT_0) {
+                break;
+            }
+            pick_pump_messages();
+            if (GetTickCount64() - start >= 2000u) {
+                waited = WAIT_TIMEOUT;
+                break;
+            }
+        }
+    }
     if (waited != WAIT_OBJECT_0) {
         g_pick.abandoned = 1;
         g_pick.active = 0;
@@ -1036,38 +1086,69 @@ int32_t fb_library_process_stats(uint32_t *handles, uint64_t *private_kb) {
     return 0;
 }
 
-// Brings an already open library window to the front. Returns 1 when one existed and
-// belongs to this executable. A minimized window is restored; a hidden window stays hidden.
-// The ui Windows host registers its windows as class `BloodUiWindowClass` (pkg/ui/win/shell_win.c).
-int32_t fb_library_focus_existing(void) {
-    HWND hwnd = FindWindowW(L"BloodUiWindowClass", L"frame-blood");
-    if (!hwnd || !IsWindow(hwnd)) {
+// Process image path compared case-insensitively with our executable. Same process always matches.
+static int lh_pid_is_self(DWORD pid) {
+    if (pid == 0u) {
         return 0;
+    }
+    if (pid == GetCurrentProcessId()) {
+        return 1;
+    }
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) {
+        return 0;
+    }
+    wchar_t other[1024];
+    DWORD other_len = (DWORD)(sizeof(other) / sizeof(other[0]));
+    BOOL ok = QueryFullProcessImageNameW(proc, 0u, other, &other_len);
+    CloseHandle(proc);
+    if (!ok) {
+        return 0;
+    }
+    wchar_t self[1024];
+    DWORD self_len = GetModuleFileNameW(NULL, self, (DWORD)(sizeof(self) / sizeof(self[0])));
+    if (self_len == 0u || self_len >= (DWORD)(sizeof(self) / sizeof(self[0]))) {
+        return 0;
+    }
+    return CompareStringOrdinal(other, (int)other_len, self, (int)self_len, TRUE) == CSTR_EQUAL;
+}
+
+static HWND g_focus_found;
+
+static BOOL CALLBACK focus_library_proc(HWND hwnd, LPARAM lp) {
+    (void)lp;
+    if (!IsWindow(hwnd)) {
+        return TRUE;
+    }
+    wchar_t title[64];
+    if (GetWindowTextW(hwnd, title, 64) == 0 || wcscmp(title, L"frame-blood") != 0) {
+        return TRUE;
+    }
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, 64) == 0 || wcscmp(cls, L"BloodUiWindowClass") != 0) {
+        return TRUE;
     }
     DWORD pid = 0u;
-    if (GetWindowThreadProcessId(hwnd, &pid) == 0u || pid == 0u) {
-        return 0;
+    if (GetWindowThreadProcessId(hwnd, &pid) == 0u || !lh_pid_is_self(pid)) {
+        return TRUE;
     }
-    if (pid != GetCurrentProcessId()) {
-        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!proc) {
-            return 0;
-        }
-        wchar_t other[1024];
-        DWORD other_len = (DWORD)(sizeof(other) / sizeof(other[0]));
-        BOOL ok = QueryFullProcessImageNameW(proc, 0u, other, &other_len);
-        CloseHandle(proc);
-        if (!ok) {
-            return 0;
-        }
-        wchar_t self[1024];
-        DWORD self_len = GetModuleFileNameW(NULL, self, (DWORD)(sizeof(self) / sizeof(self[0])));
-        if (self_len == 0u || self_len >= (DWORD)(sizeof(self) / sizeof(self[0]))) {
-            return 0;
-        }
-        if (CompareStringOrdinal(other, (int)other_len, self, (int)self_len, TRUE) != CSTR_EQUAL) {
-            return 0;
-        }
+    // Another process's window must be visible to be the open library; our own test window
+    // may be hidden. Windows from other executables never reach here.
+    if (pid != GetCurrentProcessId() && !IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    g_focus_found = hwnd;
+    return FALSE;
+}
+
+// Brings an already open library window belonging to this executable to the front.
+// Never touches a window of another process with a different executable.
+int32_t fb_library_focus_existing(void) {
+    g_focus_found = NULL;
+    (void)EnumWindows(focus_library_proc, 0);
+    HWND hwnd = g_focus_found;
+    if (!hwnd || !IsWindow(hwnd)) {
+        return 0;
     }
     if (IsIconic(hwnd)) {
         (void)ShowWindow(hwnd, SW_RESTORE);
@@ -1076,8 +1157,23 @@ int32_t fb_library_focus_existing(void) {
     (void)SetForegroundWindow(hwnd);
     return 1;
 }
-
 static HANDLE g_library_mutex;
+static wchar_t g_library_mutex_name[128] = L"Local\\frame-blood-library";
+
+// Tests point the single-instance mutex at a private name so a real library window
+// running on the desktop does not decide the test result.
+int32_t fb_test_library_mutex_name(const uint8_t *name, size_t len) {
+    if (g_library_mutex || len == 0u || len >= (sizeof(g_library_mutex_name) / sizeof(wchar_t)) - 8u) {
+        return 0;
+    }
+    wchar_t *w = lh_utf8_to_wide(name, len);
+    if (!w) {
+        return 0;
+    }
+    wcscpy(g_library_mutex_name, w);
+    free(w);
+    return 1;
+}
 
 // Single library window instance: mutex held for the life of the library process, matching
 // the manager's own named mutex. Returns 1 acquired, 0 already running, -1 on error.
@@ -1085,7 +1181,7 @@ int32_t fb_library_acquire_single(void) {
     if (g_library_mutex) {
         return 0;
     }
-    HANDLE m = CreateMutexW(NULL, FALSE, L"Local\\frame-blood-library");
+    HANDLE m = CreateMutexW(NULL, FALSE, g_library_mutex_name);
     if (!m) {
         return -1;
     }
