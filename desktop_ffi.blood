@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Flat C ABI between Blood and the desktop hosting shim (desktop.c, picture.c, mpv.c, mf.c).
+
+namespace frame_blood
+
+extern service Desktop {
+    fn run_image(pixels: [u8], w: u32, h: u32, monitor_kind: u32, monitor_index: u32, mut err: [u8]) -> i32 = "fb_run_image"
+    fn run_video(path: [u8], volume: u32, sound: u32, gif: u32, pause: u32, monitor_kind: u32, monitor_index: u32, mut err: [u8]) -> i32 = "fb_run_video"
+    fn set_manager(hwnd: u64) -> i32 = "fb_set_manager"
+    fn test_composition(pixels: [u8], w: u32, h: u32, mut err: [u8]) -> i32 = "fb_test_composition"
+    fn test_video(path: [u8], run_ms: u32, mut report: [u8], mut err: [u8]) -> i32 = "fb_test_video"
+    fn test_missing_dll(mut err: [u8]) -> i32 = "fb_test_missing_dll"
+    fn test_pause(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_pause"
+    fn test_mf(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_mf"
+    fn test_mf_file(path: [u8], gif: u32, mut report: [u8], mut err: [u8]) -> i32 = "fb_test_mf_file"
+    fn test_mf_resume_past_end(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_mf_resume_past_end"
+    fn test_mf_no_frames(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_mf_no_frames"
+    fn test_mf_stale(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_mf_stale"
+    fn test_mf_multi(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_mf_multi"
+    fn test_callbacks(mut report: [u8], mut err: [u8]) -> i32 = "fb_test_callbacks"
+}
+
+@c_fn("frame_blood_select_target")
+fn select_target_cb(
+    progman: u64,
+    has_no_redirection_bitmap: u64,
+    progman_child_defview: u64,
+    progman_child_workerw: u64,
+    classic_sibling_workerw: u64,
+    out: u64,
+) -> i32 {
+    if out == 0 {
+        return 0
+    }
+    let target = select_target(Facts {
+        progman
+        has_no_redirection_bitmap: has_no_redirection_bitmap != 0
+        progman_child_defview
+        progman_child_workerw
+        classic_sibling_workerw
+    })
+    provide { std.Unsafe } {
+        let parent_ptr = std.ffi.MutPtr<u64>.from_raw(out)
+        parent_ptr.write(target.parent)
+        let insert_ptr = std.ffi.MutPtr<u64>.from_raw(out + 8)
+        insert_ptr.write(target.insert_after)
+    }
+    match target.mode {
+        .NoTarget => 0,
+        .RaisedDesktopProgmanChild => 1,
+        .ClassicWorkerWSibling => 2,
+        .ProgmanChildWorkerWFallback => 3,
+    }
+}
+
+@c_fn("frame_blood_trigger_needed")
+fn trigger_needed_cb(
+    progman: u64,
+    has_no_redirection_bitmap: u64,
+    progman_child_defview: u64,
+    progman_child_workerw: u64,
+    classic_sibling_workerw: u64,
+) -> i32 {
+    let f = Facts {
+        progman
+        has_no_redirection_bitmap: has_no_redirection_bitmap != 0
+        progman_child_defview
+        progman_child_workerw
+        classic_sibling_workerw
+    }
+    if trigger_needed(f) {
+        1
+    } else {
+        0
+    }
+}
+
+@c_fn("frame_blood_order_out_of_place")
+fn order_out_of_place_cb(count: u64, roles: u64) -> i32 {
+    if count == 0 {
+        return 0
+    }
+    if count > 256 || roles == 0 {
+        return 1
+    }
+    let children: Vec<DesktopChild> = Vec.with_capacity(count)
+    provide { std.Unsafe } {
+        let p = std.ffi.Ptr<i32>.from_raw(roles)
+        for i in 0..count {
+            let role = match p.read_at(i) {
+                1 => DesktopChild.DefView,
+                2 => DesktopChild.WorkerW,
+                3 => DesktopChild.Own,
+                _ => DesktopChild.Other,
+            }
+            children.push(role)
+        }
+    }
+    if order_out_of_place(children.view_of()) {
+        1
+    } else {
+        0
+    }
+}
+
+@c_fn("frame_blood_window_cover")
+fn window_cover_cb(data: u64) -> i32 {
+    if data == 0 {
+        return 0
+    }
+    let result: i32 = 0
+    provide { std.Unsafe } {
+        let p = std.ffi.Ptr<i32>.from_raw(data)
+        let monitor = Rect {
+            left: p.read_at(0)
+            top: p.read_at(1)
+            right: p.read_at(2)
+            bottom: p.read_at(3)
+        }
+        let work = Rect {
+            left: p.read_at(4)
+            top: p.read_at(5)
+            right: p.read_at(6)
+            bottom: p.read_at(7)
+        }
+        let window = Rect {
+            left: p.read_at(8)
+            top: p.read_at(9)
+            right: p.read_at(10)
+            bottom: p.read_at(11)
+        }
+        let cover = window_cover(window, monitor, work, p.read_at(12) != 0, p.read_at(13) != 0)
+        result = match cover {
+            .None => 0,
+            .WorkArea => 1,
+            .Fullscreen => 2,
+        }
+    }
+    result
+}
+
+/// One monitor's coverage: records are 6 i32 each (left, top, right, bottom,
+/// zoomed, titled); data is 8 i32 (monitor rect then work rect).
+@c_fn("frame_blood_union_cover")
+fn union_cover_cb(count: u64, records: u64, data: u64) -> i32 {
+    if count == 0 || records == 0 || data == 0 {
+        return 0
+    }
+    let check_count = if count < MAX_COVER_WINDOWS { count } else { MAX_COVER_WINDOWS }
+    let overflow = count > MAX_COVER_WINDOWS
+    let monitor: Rect = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    let work: Rect = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    provide { std.Unsafe } {
+        let dp = std.ffi.Ptr<i32>.from_raw(data)
+        monitor = Rect {
+            left: dp.read_at(0)
+            top: dp.read_at(1)
+            right: dp.read_at(2)
+            bottom: dp.read_at(3)
+        }
+        work = Rect {
+            left: dp.read_at(4)
+            top: dp.read_at(5)
+            right: dp.read_at(6)
+            bottom: dp.read_at(7)
+        }
+    }
+    let windows: Vec<Rect> = Vec.with_capacity(check_count)
+    let early: i32 = 0
+    provide { std.Unsafe } {
+        let p = std.ffi.Ptr<i32>.from_raw(records)
+        for i in 0..check_count {
+            let base = i * 6
+            let rect = Rect {
+                left: p.read_at(base)
+                top: p.read_at(base + 1)
+                right: p.read_at(base + 2)
+                bottom: p.read_at(base + 3)
+            }
+            let cover = window_cover(
+                rect,
+                monitor,
+                work,
+                p.read_at(base + 4) != 0,
+                p.read_at(base + 5) != 0,
+            )
+            if cover != .None {
+                early = 1
+                break
+            }
+            windows.push(rect)
+        }
+    }
+    if early != 0 {
+        return 1
+    }
+    if overflow {
+        return 0
+    }
+    if union_cover(windows.view_of(), monitor, work) {
+        1
+    } else {
+        0
+    }
+}
+
+@c_fn("frame_blood_pause_step")
+fn pause_step_cb(
+    all_covered: u64,
+    maximized: u64,
+    session_locked: u64,
+    battery_saver: u64,
+    user_paused: u64,
+    dt_ms: u64,
+    state: u64,
+) -> i32 {
+    if state == 0 {
+        return 0
+    }
+    let action_code: i32 = 0
+    provide { std.Unsafe } {
+        let p = std.ffi.MutPtr<u64>.from_raw(state)
+        let mode = match p.read_at(0) {
+            1 => PauseMode.Paused,
+            2 => PauseMode.Released,
+            _ => PauseMode.Playing,
+        }
+        let prev = PauseState { mode, clear_ms: p.read_at(1), paused_ms: p.read_at(2) }
+        let step = decide_pause(
+            PauseFacts {
+                fullscreen: all_covered != 0
+                maximized: maximized != 0
+                session_locked: session_locked != 0
+                battery_saver: battery_saver != 0
+                user_paused: user_paused != 0
+            },
+            prev,
+            dt_ms,
+        )
+        p.write_at(0, match step.state.mode {
+            .Playing => 0,
+            .Paused => 1,
+            .Released => 2,
+        })
+        p.write_at(1, step.state.clear_ms)
+        p.write_at(2, step.state.paused_ms)
+        action_code = match step.action {
+            .Play => 0,
+            .Pause => 1,
+            .Release => 2,
+        }
+    }
+    action_code
+}
+
+@c_fn("frame_blood_video_backend")
+fn video_backend_cb(
+    gif: u64,
+    sound: u64,
+    libmpv_available: u64,
+    mf_failed: u64,
+) -> i32 {
+    let kind = if gif != 0 { MediaKind.Gif } else { MediaKind.Video }
+    match choose_backend(kind, sound != 0, libmpv_available != 0, mf_failed != 0) {
+        .MediaFoundation => 1,
+        .LibMpv => 2,
+        .Unsupported => 0,
+    }
+}
+
+@c_fn("frame_blood_backend_message")
+fn backend_message_cb(sound: u64, out: u64, cap: u64) -> i32 {
+    if out == 0 || cap == 0 {
+        return 0
+    }
+    let msg = missing_backend_message(sound != 0)
+    let max = cap - 1
+    let n = if msg.len() < max { msg.len() } else { max }
+    provide { std.Unsafe } {
+        let p = std.ffi.MutPtr<u8>.from_raw(out)
+        for i in 0..n {
+            p.write_at(i, msg.byte(i))
+        }
+        p.write_at(n, 0)
+    }
+    1
+}
+
+priv fn read_monitor_facts(count: u64, ptr: u64) -> Vec<Monitor> needs { std.Unsafe } {
+    let out: Vec<Monitor> = []
+    if count == 0 || ptr == 0 {
+        return out
+    }
+    provide { std.Unsafe } {
+        let p = std.ffi.Ptr<i32>.from_raw(ptr)
+        for i in 0..count {
+            let base = i * 10
+            let id = p.read_at(base).to_u32().to_u64()
+                | (p.read_at(base + 1).to_u32().to_u64() << 16)
+                | (p.read_at(base + 2).to_u32().to_u64() << 32)
+                | (p.read_at(base + 3).to_u32().to_u64() << 48)
+            let left = p.read_at(base + 4)
+            let top = p.read_at(base + 5)
+            let width = p.read_at(base + 6).to_u32()
+            let height = p.read_at(base + 7).to_u32()
+            let dpi = p.read_at(base + 8).to_u32()
+            let primary = p.read_at(base + 9) != 0
+            out.push(Monitor { id, left, top, width, height, dpi, primary })
+        }
+    }
+    out
+}
+
+priv fn write_c_string(out_ptr: u64, cap: u64, text: str) needs { std.Unsafe } {
+    if out_ptr == 0 || cap == 0 {
+        return
+    }
+    let max = cap - 1
+    let n = if text.len() < max { text.len() } else { max }
+    provide { std.Unsafe } {
+        let p = std.ffi.MutPtr<u8>.from_raw(out_ptr)
+        for i in 0..n {
+            p.write_at(i, text.byte(i))
+        }
+        p.write_at(n, 0)
+    }
+}
+
+@c_fn("frame_blood_monitor_select")
+fn monitor_select_cb(count: u64, facts: u64, kind: u64, index: u64, out: u64, out_cap: u64,
+                     msg: u64, msg_cap: u64) -> i32 {
+    if facts == 0 || out == 0 {
+        return -3
+    }
+    let monitors: Vec<Monitor> = provide { std.Unsafe } { read_monitor_facts(count, facts) }
+    let choice = match kind {
+        1 => MonitorChoice.Primary,
+        2 => MonitorChoice.Number(index.to_u32()),
+        _ => MonitorChoice.All,
+    }
+    let selected = match select_monitor_indices(monitors.view_of(), choice) {
+        .Ok(v) => v,
+        .Err(err) => {
+            let err_text = monitor_select_error_message(err, monitors.view_of())
+            provide { std.Unsafe } { write_c_string(msg, msg_cap, err_text) }
+            return match err {
+                .NoMonitors => -1,
+                .InvalidNumber { .. } => -2,
+            }
+        },
+    }
+    if selected.len() > out_cap {
+        return -4
+    }
+    provide { std.Unsafe } {
+        let p = std.ffi.MutPtr<u64>.from_raw(out)
+        for i in 0..selected.len() {
+            p.write_at(i, selected[i])
+        }
+    }
+    selected.len().to_i32()
+}
+
+@c_fn("frame_blood_monitor_diff")
+fn monitor_diff_cb(old_count: u64, old_facts: u64, new_count: u64, new_facts: u64,
+                   out_removed: u64, out_changed: u64, out_added: u64, out_counts: u64) -> i32 {
+    if out_counts == 0 {
+        return 0
+    }
+    let old: Vec<Monitor> = provide { std.Unsafe } { read_monitor_facts(old_count, old_facts) }
+    let new: Vec<Monitor> = provide { std.Unsafe } { read_monitor_facts(new_count, new_facts) }
+    let diff = layout_diff(old.view_of(), new.view_of())
+    if diff.removed.len() > MAX_MONITORS || diff.changed.len() > MAX_MONITORS || diff.added.len() > MAX_MONITORS {
+        return 0
+    }
+    provide { std.Unsafe } {
+        let cp = std.ffi.MutPtr<u64>.from_raw(out_counts)
+        cp.write_at(0, diff.removed.len())
+        cp.write_at(1, diff.changed.len())
+        cp.write_at(2, diff.added.len())
+        if out_removed != 0 {
+            let p = std.ffi.MutPtr<u64>.from_raw(out_removed)
+            for i in 0..diff.removed.len() {
+                p.write_at(i, diff.removed[i])
+            }
+        }
+        if out_changed != 0 {
+            let p = std.ffi.MutPtr<u64>.from_raw(out_changed)
+            for i in 0..diff.changed.len() {
+                p.write_at(i, diff.changed[i])
+            }
+        }
+        if out_added != 0 {
+            let p = std.ffi.MutPtr<u64>.from_raw(out_added)
+            for i in 0..diff.added.len() {
+                p.write_at(i, diff.added[i])
+            }
+        }
+    }
+    1
+}
+
+@c_fn("frame_blood_monitor_pause")
+fn monitor_pause_cb(covered_now: u64, prev_covered: u64, clear_ms: u64, dt_ms: u64, out: u64) -> i32 {
+    let step = decide_monitor_cover(
+        covered_now != 0,
+        MonitorPauseState { covered: prev_covered != 0, clear_ms },
+        dt_ms,
+    )
+    if out != 0 {
+        provide { std.Unsafe } {
+            let p = std.ffi.MutPtr<u64>.from_raw(out)
+            p.write_at(0, if step.covered { 1 } else { 0 })
+            p.write_at(1, step.clear_ms)
+            p.write_at(2, if step.present { 1 } else { 0 })
+        }
+    }
+    if step.present { 1 } else { 0 }
+}
+
+@c_fn("frame_blood_primary_monitor_index")
+fn primary_monitor_index_cb(count: u64, facts: u64) -> i64 {
+    let monitors: Vec<Monitor> = provide { std.Unsafe } { read_monitor_facts(count, facts) }
+    match primary_monitor_index(monitors.view_of()) {
+        .Some(idx) => idx.to_u32().to_i64(),
+        .None => -1,
+    }
+}
+
+/// Cover crop rectangle in source pixels for video output of dst_w x dst_h.
+@c_fn("frame_blood_cover_crop")
+fn cover_crop_cb(src_w: u64, src_h: u64, dst_w: u64, dst_h: u64, out: u64) -> i32 {
+    if out == 0 {
+        return 0
+    }
+    let crop = cover_crop(src_w.to_u32(), src_h.to_u32(), dst_w.to_u32(), dst_h.to_u32())
+    if crop.w == 0 || crop.h == 0 {
+        return 0
+    }
+    provide { std.Unsafe } {
+        let p = std.ffi.MutPtr<u64>.from_raw(out)
+        p.write_at(0, crop.x.to_u64())
+        p.write_at(1, crop.y.to_u64())
+        p.write_at(2, crop.w.to_u64())
+        p.write_at(3, crop.h.to_u64())
+    }
+    1
+}
+
+@c_fn("frame_blood_image_scale")
+fn image_scale_cb(src_ptr: u64, src_len: u64, src_w: u64, src_h: u64, dst_w: u64, dst_h: u64,
+                  out_ptr: u64, out_cap: u64) -> i64 {
+    if src_ptr == 0 || out_ptr == 0 {
+        return -1
+    }
+    let pixels: Vec<u8> = Vec.with_capacity(src_len)
+    provide { std.Unsafe } {
+        let sp = std.ffi.Ptr<u8>.from_raw(src_ptr)
+        for i in 0..src_len {
+            pixels.push(sp.read_at(i))
+        }
+    }
+    let source = image.Image { w: src_w.to_u32(), h: src_h.to_u32(), pixels }
+    let scaled = scale_cover(source, dst_w.to_u32(), dst_h.to_u32()) catch {
+        err => {
+            let _ = err
+            return -2
+        }
+    }
+    let n = scaled.pixels.len()
+    if n > out_cap {
+        return -3
+    }
+    provide { std.Unsafe } {
+        let op = std.ffi.MutPtr<u8>.from_raw(out_ptr)
+        for i in 0..n {
+            op.write_at(i, scaled.pixels[i])
+        }
+    }
+    n.to_i64()
+}
+
+priv fn c_message(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 {
+        n += 1
+    }
+    std.text.from_utf8_slice(buf[0..n]) ?? "the Windows host failed"
+}

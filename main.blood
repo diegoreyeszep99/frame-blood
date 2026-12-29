@@ -1,0 +1,130 @@
+﻿namespace frame_blood
+
+// Commands: manager (no arguments), set, library, version, help, image and video.
+
+priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path>      Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. Monitors are numbered from 1 left to right, then top to bottom.\n"
+
+priv const USAGE: str = "Usage: frame-blood [--version | --help | set <path> | library | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+
+pub enum Command {
+    Help
+    Version
+    Manager
+    Set(str)
+    Library
+    Image(ImageRequest)
+    Video(VideoRequest)
+    Invalid(str)
+    Usage
+}
+
+pub fn parse(args: [str]) -> Command {
+    if args.len() == 0 {
+        return .Manager
+    }
+    if args[0] == "--help" {
+        if args.len() == 1 {
+            return .Help
+        }
+        return .Usage
+    }
+    if args[0] == "--version" {
+        if args.len() == 1 {
+            return .Version
+        }
+        return .Usage
+    }
+    if args[0] == "set" {
+        if args.len() != 2 {
+            return .Invalid("usage: frame-blood set <path>")
+        }
+        if args[1].is_empty() {
+            return .Invalid("missing path for set")
+        }
+        return .Set(args[1].clone())
+    }
+    if args[0] == "library" {
+        if args.len() == 1 {
+            return .Library
+        }
+        return .Usage
+    }
+    if args[0] == "image" {
+        match parse_image_args(args) {
+            .Ok(req) => {
+                return .Image(req)
+            },
+            .Err(msg) => {
+                return .Invalid(msg)
+            },
+        }
+    }
+    if args[0] == "video" {
+        match parse_video_args(args) {
+            .Ok(req) => {
+                return .Video(req)
+            },
+            .Err(msg) => {
+                return .Invalid(msg)
+            },
+        }
+    }
+    .Usage
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } fails { std.sys.IoError } {
+    match parse(args) {
+        .Version => {
+            std.sys.Stdio.write_out("frame-blood 0.1.0\n")?
+            0
+        },
+        .Help => {
+            std.sys.Stdio.write_out(HELP)?
+            0
+        },
+        .Image(req) => show_image(req),
+        .Video(req) => show_video(req),
+        .Invalid(msg) => {
+            let text = "frame-blood: $msg\n"
+            std.sys.Stdio.write_err_bytes(text)?
+            2
+        },
+        .Usage => {
+            std.sys.Stdio.write_err_bytes(USAGE)?
+            2
+        },
+        .Manager => {
+            std.sys.Stdio.write_err_bytes(USAGE)?
+            2
+        },
+        .Set(_) => {
+            std.sys.Stdio.write_err_bytes(USAGE)?
+            2
+        },
+        .Library => {
+            std.sys.Stdio.write_err_bytes(USAGE)?
+            2
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { AppHost } {
+        let _ = AppHost.attach_console()
+        try {
+            let args = std.os.args()
+            match parse(args) {
+                .Library => provide { ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive } { run_library_startup() },
+                .Manager => provide { Desktop, ManagerHost, ui.WindowHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive } { run_manager()? },
+                .Set(path) => provide { Desktop, ManagerHost, SettingsLock } { run_set(path)? },
+                _ => provide { Desktop, ManagerHost } { run(args)? },
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("frame-blood: failed to write output")
+                1
+            }
+        }
+    }
+}
+

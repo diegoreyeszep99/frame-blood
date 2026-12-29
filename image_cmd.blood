@@ -1,0 +1,114 @@
+﻿// SPDX-License-Identifier: GPL-3.0-only
+// Static image wallpaper command: decode/scale first, then hand the pixels to the Win32 shim.
+
+namespace frame_blood
+
+priv fn report_image_error(path: str, err: ImageError) needs { std.sys.Stdio } {
+    match err {
+        .BadDimensions { w: _, h: _ } => std.sys.Stdio.eprintln("frame-blood: image '$path' has invalid dimensions"),
+        .Empty => std.sys.Stdio.eprintln("frame-blood: cannot decode image '$path'"),
+        .TooLarge => std.sys.Stdio.eprintln("frame-blood: image '$path' is too large"),
+        .Decode => std.sys.Stdio.eprintln("frame-blood: cannot decode image '$path'"),
+    }
+}
+
+pub struct ImageRequest {
+    pub path: str
+    pub monitor: MonitorChoice
+    pub manager_hwnd: u64
+}
+
+pub fn parse_image_args(args: [str]) -> Result<ImageRequest, str> {
+    if args.len() == 0 || args[0] != "image" {
+        return .Err("missing path for image")
+    }
+    let path: Option<str> = .None
+    let monitor: MonitorChoice = .All
+    let manager_hwnd: u64 = 0u64
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--manager-hwnd" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --manager-hwnd")
+            }
+            let raw = args[i + 1].clone()
+            match parse_hwnd_text(raw) {
+                .Some(h) => {
+                    manager_hwnd = h
+                    i += 2
+                }
+                .None => {
+                    return .Err("invalid --manager-hwnd '$raw'")
+                }
+            }
+        } else if arg == "--monitor" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --monitor (use all, primary or a number)")
+            }
+            let raw = args[i + 1].clone()
+            match parse_monitor_choice(raw) {
+                .Some(choice) => monitor = choice,
+                .None => {
+                    return .Err("invalid --monitor '$raw' (use all, primary or a number from 1)")
+                },
+            }
+            i += 2
+        } else if arg.starts_with("--") {
+            return .Err("unknown image option '$arg'")
+        } else if path is .Some(_) {
+            return .Err("unexpected argument '$arg' for image")
+        } else {
+            if arg.is_empty() {
+                return .Err("missing path for image")
+            }
+            path = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(chosen) = path else { return .Err("missing path for image") }
+    .Ok(ImageRequest { path: chosen, monitor, manager_hwnd })
+}
+
+/// Shows a static image behind the desktop icons until Ctrl+C or console close.
+pub fn show_image(req: ImageRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } {
+    let bytes = std.sys.Fs.read(req.path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("frame-blood: cannot read image '${req.path}'")
+            return 1
+        }
+    }
+    let decoded = decode_image(bytes) catch {
+        err => {
+            report_image_error(req.path, err)
+            return 1
+        }
+    }
+    let (monitor_kind, monitor_index) = match req.monitor {
+        .All => (0u32, 0u32),
+        .Primary => (1u32, 0u32),
+        .Number(n) => (2u32, n),
+    }
+    if req.manager_hwnd != 0u64 {
+        if Desktop.set_manager(req.manager_hwnd) == 0 {
+            std.sys.Stdio.eprintln("frame-blood: invalid manager window")
+            return 1
+        }
+    }
+    let message: Vec<u8> = std.Vec.filled(512, 0)
+    let rc = Desktop.run_image(
+        decoded.pixels.view_of(),
+        decoded.w,
+        decoded.h,
+        monitor_kind,
+        monitor_index,
+        mut message.view_of_mut(),
+    )
+    if rc != 0 {
+        let text = c_message(message.view_of())
+        std.sys.Stdio.eprintln("frame-blood: $text")
+        return 1
+    }
+    0
+}
+

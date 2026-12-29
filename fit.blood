@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Cover-fit geometry and size guards for static image wallpapers.
+
+namespace frame_blood
+
+// Keep in sync with FB_MAX_DIMENSION and FB_MAX_PIXELS in desktop.c.
+// 16384 is also the D3D11 2D texture limit (D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION).
+pub const MAX_DIMENSION: u32 = 16_384
+pub const MAX_PIXELS: u64 = 67_108_864
+
+/// Centered source crop rectangle with the destination aspect ratio.
+@derive(Eq, Show, Copy)
+pub struct Crop {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Rejects zero, absurd and overflowing image or display dimensions.
+pub fn dimensions_ok(w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
+        return false
+    }
+    w.to_u64() * h.to_u64() <= MAX_PIXELS
+}
+
+priv fn rounded_div(num: u64, den: u64) -> u64 {
+    (num + den / 2) / den
+}
+
+/// Source rectangle cropped to cover a destination of `dst_w x dst_h`, centered.
+/// Inputs outside the dimension limits yield an empty crop.
+pub fn cover_crop(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Crop {
+    if !dimensions_ok(src_w, src_h) || !dimensions_ok(dst_w, dst_h) {
+        return Crop { x: 0, y: 0, w: 0, h: 0 }
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    if sw * dh > dw * sh {
+        let raw = rounded_div(sh * dw, dh)
+        let crop_w = if raw < 1 { 1u64 } else if raw > sw { sw } else { raw }
+        let x = (src_w - crop_w.to_u32()) / 2
+        Crop { x, y: 0, w: crop_w.to_u32(), h: src_h }
+    } else if sw * dh < dw * sh {
+        let raw = rounded_div(sw * dh, dw)
+        let crop_h = if raw < 1 { 1u64 } else if raw > sh { sh } else { raw }
+        let y = (src_h - crop_h.to_u32()) / 2
+        Crop { x: 0, y, w: src_w, h: crop_h.to_u32() }
+    } else {
+        Crop { x: 0, y: 0, w: src_w, h: src_h }
+    }
+}
+
+priv fn crop_image(source: image.Image, crop: Crop) -> image.Image {
+    let row_bytes = crop.w.to_u64() * 4
+    let stride = source.w.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity_u8(row_bytes * crop.h.to_u64())
+    let src = source.pixels.view_of()
+    for y in 0..crop.h.to_u64() {
+        let start = (crop.y.to_u64() + y) * stride + crop.x.to_u64() * 4
+        pixels.push_bytes(src[start .. start + row_bytes])
+    }
+    image.Image { w: crop.w, h: crop.h, pixels }
+}
+
+/// Crops the source to the destination aspect ratio and resizes it to exactly `dst_w x dst_h`.
+pub fn scale_cover(source: image.Image, dst_w: u32, dst_h: u32) -> image.Image fails { image.Error } {
+    if !dimensions_ok(source.w, source.h) || !dimensions_ok(dst_w, dst_h) {
+        fail image.Error.PixelLimit { w: dst_w, h: dst_h }
+    }
+    let crop = cover_crop(source.w, source.h, dst_w, dst_h)
+    if crop.x == 0 && crop.y == 0 && crop.w == source.w && crop.h == source.h {
+        return image.resize(source, dst_w, dst_h)?
+    }
+    let cropped = crop_image(source, crop)
+    image.resize(cropped, dst_w, dst_h)?
+}

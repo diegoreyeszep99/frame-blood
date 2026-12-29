@@ -1,0 +1,74 @@
+namespace frame_blood
+
+test "decode_image decodes a tiny png" {
+    let source = image.Image {
+        w: 2
+        h: 1
+        pixels: [255, 0, 0, 255, 0, 255, 0, 255]
+    }
+    let png = image.png_encode(source)?
+    let decoded = decode_image(png)?
+    assert decoded.w == 2 && decoded.h == 1
+    assert decoded.pixels == [255, 0, 0, 255, 0, 255, 0, 255]
+}
+
+test "decode_image rejects an empty file" {
+    let empty: Vec<u8> = []
+    let result: Result<image.Image, ImageError> = try { .Ok(decode_image(empty)?) } catch { err => .Err(err) }
+    assert result is .Err(.Empty)
+}
+
+test "decode_image rejects corrupt bytes" {
+    let bad: Vec<u8> = [1, 2, 3, 4]
+    let result: Result<image.Image, ImageError> = try { .Ok(decode_image(bad)?) } catch { err => .Err(err) }
+    assert result is .Err(.Decode)
+}
+
+test "decode_image decodes a baseline jpeg with the right channels" {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(16u64 * 16u64 * 4u64)
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            if y < 8 {
+                if x < 8 {
+                    pixels.push(220)
+                    pixels.push(30)
+                    pixels.push(20)
+                } else {
+                    pixels.push(30)
+                    pixels.push(200)
+                    pixels.push(40)
+                }
+            } else {
+                if x < 8 {
+                    pixels.push(30)
+                    pixels.push(50)
+                    pixels.push(220)
+                } else {
+                    pixels.push(230)
+                    pixels.push(230)
+                    pixels.push(230)
+                }
+            }
+            pixels.push(255)
+        }
+    }
+    let source = image.Image { w: 16, h: 16, pixels }
+    let jpeg = image.jpeg_encode(source, 92)?
+    let decoded = decode_image(jpeg)?
+    assert decoded.w == 16 && decoded.h == 16
+    let red = (4u64 * 16u64 + 4u64) * 4u64
+    assert decoded.pixels[red] > 150u8 && decoded.pixels[red + 1] < 100u8 && decoded.pixels[red + 2] < 100u8
+    let green = (4u64 * 16u64 + 12u64) * 4u64
+    assert decoded.pixels[green + 1] > 150u8 && decoded.pixels[green] < 100u8 && decoded.pixels[green + 2] < 100u8
+    let blue = (12u64 * 16u64 + 4u64) * 4u64
+    assert decoded.pixels[blue + 2] > 150u8 && decoded.pixels[blue] < 100u8 && decoded.pixels[blue + 1] < 100u8
+    let white = (12u64 * 16u64 + 12u64) * 4u64
+    assert decoded.pixels[white] > 180u8 && decoded.pixels[white + 1] > 180u8 && decoded.pixels[white + 2] > 180u8
+}
+
+test "file size limit rejects oversized files" {
+    assert file_size_ok(1)
+    assert file_size_ok(MAX_FILE_BYTES)
+    assert !file_size_ok(MAX_FILE_BYTES + 1)
+    assert !file_size_ok(0)
+}

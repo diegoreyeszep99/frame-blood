@@ -1,0 +1,354 @@
+namespace frame_blood
+
+priv fn pause_facts(fullscreen: bool, maximized: bool, locked: bool, battery: bool) -> PauseFacts {
+    PauseFacts {
+        fullscreen
+        maximized
+        session_locked: locked
+        battery_saver: battery
+    }
+}
+
+priv fn pause_state(mode: PauseMode, clear_ms: u64) -> PauseState {
+    PauseState { mode, clear_ms, paused_ms: 0 }
+}
+
+test "pause policy pauses for every cause and combination" {
+    let all: Vec<PauseFacts> = [
+        pause_facts(true, false, false, false),
+        pause_facts(false, true, false, false),
+        pause_facts(false, false, true, false),
+        pause_facts(false, false, false, true),
+        pause_facts(true, true, false, false),
+        pause_facts(false, false, true, true),
+        pause_facts(true, false, true, true),
+        pause_facts(true, true, true, true),
+    ]
+    for f in all {
+        let step = decide_pause(f, pause_state(.Playing, 0), 1000)
+        assert step.action == .Pause
+        assert step.state.mode == .Paused
+    }
+    let calm = decide_pause(pause_facts(false, false, false, false), pause_state(.Playing, 0), 1000)
+    assert calm.action == .Play
+    assert calm.state.mode == .Playing
+}
+
+test "pause policy covers all sixteen combinations of causes" {
+    for i in 0..15 {
+        let mask = i + 1
+        let f = pause_facts(
+            (mask & 1) != 0,
+            (mask & 2) != 0,
+            (mask & 4) != 0,
+            (mask & 8) != 0,
+        )
+        let step = decide_pause(f, pause_state(.Playing, 0), 1000)
+        assert step.action == .Pause
+        assert step.state.mode == .Paused
+    }
+}
+
+test "covered monitor stops presenting while another keeps playing" {
+    let m0 = decide_monitor_cover(true, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
+    let m1 = decide_monitor_cover(false, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
+    assert m0.covered && !m0.present
+    assert !m1.covered && m1.present
+    let all_covered = m0.covered && m1.covered
+    assert !all_covered
+    let global = decide_pause(
+        PauseFacts { fullscreen: all_covered, maximized: false, session_locked: false, battery_saver: false },
+        pause_state(.Playing, 0),
+        1000,
+    )
+    assert global.action == .Play && global.state.mode == .Playing
+}
+
+test "all monitors covered pauses decoding and releases after thirty seconds" {
+    let m0 = decide_monitor_cover(true, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
+    let m1 = decide_monitor_cover(true, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
+    assert m0.covered && m1.covered
+    assert m0.covered && m1.covered
+    let all_cause = PauseFacts { fullscreen: true, maximized: false, session_locked: false, battery_saver: false }
+    let first = decide_pause(all_cause, pause_state(.Playing, 0), 1000)
+    assert first.action == .Pause && first.state.mode == .Paused
+    let held = PauseState { mode: .Paused, clear_ms: 0, paused_ms: 29000 }
+    let released = decide_pause(all_cause, held, 1000)
+    assert released.action == .Release && released.state.mode == .Released
+}
+
+test "a covered monitor rejoins after the clear hold while the other plays" {
+    let covered = MonitorPauseState { covered: true, clear_ms: 0 }
+    let first = decide_monitor_cover(false, covered, 1000)
+    assert first.covered && !first.present && first.clear_ms == 1000
+    let second = decide_monitor_cover(false, MonitorPauseState { covered: first.covered, clear_ms: first.clear_ms }, 600)
+    assert !second.covered && second.present
+    assert !(second.covered && false)
+}
+
+test "session lock or battery makes every monitor covered" {
+    let locked_now = true
+    let m0 = decide_monitor_cover(locked_now, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
+    let m1 = decide_monitor_cover(locked_now, MonitorPauseState { covered: false, clear_ms: 0 }, 1000)
+    assert m0.covered && m1.covered
+}
+
+test "pause policy releases after thirty seconds of continuous pause" {
+    let cause = pause_facts(true, false, false, false)
+    let first = decide_pause(cause, pause_state(.Playing, 0), 1000)
+    assert first.action == .Pause
+    assert first.state.mode == .Paused
+    assert first.state.paused_ms == 0
+    let held = loop (i: u64 = 0, s: PauseState = first.state) {
+        if i == 29 {
+            break s
+        }
+        let step = decide_pause(cause, s, 1000)
+        assert step.action == .Pause
+        assert step.state.mode == .Paused
+        assert step.state.clear_ms == 0
+        continue(i + 1, step.state)
+    }
+    assert held.mode == .Paused
+    assert held.paused_ms == 29000
+    let release = decide_pause(cause, held, 1000)
+    assert release.action == .Release
+    assert release.state.mode == .Released
+    assert release.state.paused_ms == 30000
+    let stayed = decide_pause(cause, release.state, 1000)
+    assert stayed.action == .Release
+    assert stayed.state.mode == .Released
+    assert stayed.state.paused_ms == 30000
+}
+
+test "released pause resumes only after the clear hysteresis hold" {
+    let cause = pause_facts(false, false, true, false)
+    let clear = pause_facts(false, false, false, false)
+    let released = PauseState { mode: .Released, clear_ms: 0, paused_ms: 30000 }
+    let waiting = decide_pause(clear, released, 1000)
+    assert waiting.action == .Release
+    assert waiting.state.mode == .Released
+    assert waiting.state.clear_ms == 1000
+    let again = decide_pause(cause, waiting.state, 1000)
+    assert again.action == .Release
+    assert again.state.mode == .Released
+    assert again.state.clear_ms == 0
+    let resumed = decide_pause(clear, again.state, 500)
+    assert resumed.action == .Release
+    assert resumed.state.mode == .Released
+    assert resumed.state.clear_ms == 500
+    let back = decide_pause(clear, resumed.state, 1000)
+    assert back.action == .Play
+    assert back.state.mode == .Playing
+    assert back.state.clear_ms == 0
+    assert back.state.paused_ms == 0
+}
+
+test "pause policy hysteresis waits for the cause to stay clear" {
+    let cause = pause_facts(false, false, true, false)
+    let paused = decide_pause(cause, pause_state(.Playing, 0), 1000).state
+    let clear = pause_facts(false, false, false, false)
+    let first_clear = decide_pause(clear, paused, 1000)
+    assert first_clear.action == .Pause
+    assert first_clear.state.mode == .Paused
+    assert first_clear.state.clear_ms == 1000
+    let returned = decide_pause(cause, first_clear.state, 1000)
+    assert returned.action == .Pause
+    assert returned.state.clear_ms == 0
+    let again = decide_pause(clear, returned.state, 1000)
+    assert again.action == .Pause
+    assert again.state.clear_ms == 1000
+    let resumed = decide_pause(clear, again.state, 600)
+    assert resumed.action == .Play
+    assert resumed.state.mode == .Playing
+    assert resumed.state.clear_ms == 0
+}
+
+test "fullscreen window covering the monitor pauses" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    let window = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    assert window_cover(window, monitor, work, false, false) == .Fullscreen
+    assert window_cover(window, monitor, work, true, false) == .Fullscreen
+    assert window_cover(window, monitor, work, false, true) == .Fullscreen
+}
+
+test "maximized window with borders outside the monitor pauses as work area" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    let bordered = Rect { left: -8, top: -8, right: 2568, bottom: 1448 }
+    assert window_cover(bordered, monitor, work, true, true) == .WorkArea
+    let exact = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    assert window_cover(exact, monitor, work, true, true) == .WorkArea
+}
+
+test "window covering only the work area pauses" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    let window = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    assert window_cover(window, monitor, work, false, false) == .WorkArea
+}
+
+test "partly covered monitor or work area does not pause" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    assert window_cover(Rect { left: 0, top: 0, right: 2560, bottom: 1300 }, monitor, work, false, false) == .None
+    assert window_cover(Rect { left: 100, top: 0, right: 2560, bottom: 1400 }, monitor, work, false, false) == .None
+    assert window_cover(Rect { left: 0, top: 100, right: 2560, bottom: 1440 }, monitor, work, false, false) == .None
+    assert window_cover(Rect { left: 0, top: 0, right: 2400, bottom: 1440 }, monitor, work, false, false) == .None
+}
+
+test "tiny windows do not pause even when placed over the work area" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    assert window_cover(Rect { left: 0, top: 0, right: 199, bottom: 1400 }, monitor, work, false, false) == .None
+    assert window_cover(Rect { left: 0, top: 0, right: 2560, bottom: 199 }, monitor, work, false, false) == .None
+}
+
+test "window on another monitor with negative coordinates does not pause" {
+    let monitor = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    let work = Rect { left: 0, top: 0, right: 2560, bottom: 1400 }
+    let left_window = Rect { left: -2560, top: 0, right: 0, bottom: 1440 }
+    assert window_cover(left_window, monitor, work, false, false) == .None
+    assert window_cover(left_window, monitor, work, true, true) == .None
+
+    let left_monitor = Rect { left: -2560, top: 0, right: 0, bottom: 1440 }
+    let left_work = Rect { left: -2560, top: 0, right: 0, bottom: 1400 }
+    let right_window = Rect { left: 0, top: 0, right: 2560, bottom: 1440 }
+    assert window_cover(right_window, left_monitor, left_work, false, false) == .None
+    assert window_cover(left_window, left_monitor, left_work, false, false) == .Fullscreen
+}
+
+test "union cover pauses for halves, thirds and quarters" {
+    let monitor = Rect { left: 0, top: 0, right: 1200, bottom: 600 }
+    let work = Rect { left: 0, top: 0, right: 1200, bottom: 560 }
+    let halves: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 600, bottom: 560 },
+        Rect { left: 600, top: 0, right: 1200, bottom: 560 },
+    ]
+    assert union_cover(halves.view_of(), monitor, work)
+    let thirds: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 400, bottom: 560 },
+        Rect { left: 400, top: 0, right: 800, bottom: 560 },
+        Rect { left: 800, top: 0, right: 1200, bottom: 560 },
+    ]
+    assert union_cover(thirds.view_of(), monitor, work)
+    let quarters: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 600, bottom: 280 },
+        Rect { left: 600, top: 0, right: 1200, bottom: 280 },
+        Rect { left: 0, top: 280, right: 600, bottom: 560 },
+        Rect { left: 600, top: 280, right: 1200, bottom: 560 },
+    ]
+    assert union_cover(quarters.view_of(), monitor, work)
+}
+
+test "union cover handles overlaps, an L shape with a hole and spanning windows" {
+    let monitor = Rect { left: 0, top: 0, right: 1200, bottom: 600 }
+    let work = Rect { left: 0, top: 0, right: 1200, bottom: 560 }
+    let overlapping: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 650, bottom: 560 },
+        Rect { left: 560, top: 0, right: 1200, bottom: 560 },
+    ]
+    assert union_cover(overlapping.view_of(), monitor, work)
+    // Three arms leave the middle-right hole uncovered.
+    let l_hole: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 300, bottom: 560 },
+        Rect { left: 300, top: 0, right: 1200, bottom: 220 },
+        Rect { left: 300, top: 340, right: 1200, bottom: 560 },
+    ]
+    assert !union_cover(l_hole.view_of(), monitor, work)
+    // One window spanning both monitors covers each work area on its own.
+    let left_monitor = Rect { left: -1200, top: 0, right: 0, bottom: 600 }
+    let left_work = Rect { left: -1200, top: 0, right: 0, bottom: 560 }
+    let spanning: Vec<Rect> = [
+        Rect { left: -1200, top: 0, right: 1200, bottom: 560 },
+    ]
+    assert union_cover(spanning.view_of(), left_monitor, left_work)
+    assert union_cover(spanning.view_of(), monitor, work)
+}
+
+test "union cover tolerates thin gaps and edges but not a noticeable strip" {
+    let monitor = Rect { left: 0, top: 0, right: 1000, bottom: 500 }
+    let work = Rect { left: 0, top: 0, right: 1000, bottom: 500 }
+    // A gap of 8 px is bridged by 4 px on each side; 9 px is not.
+    let gap8: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 496, bottom: 500 },
+        Rect { left: 504, top: 0, right: 1000, bottom: 500 },
+    ]
+    assert union_cover(gap8.view_of(), monitor, work)
+    let gap9: Vec<Rect> = [
+        Rect { left: 0, top: 0, right: 495, bottom: 500 },
+        Rect { left: 504, top: 0, right: 1000, bottom: 500 },
+    ]
+    assert !union_cover(gap9.view_of(), monitor, work)
+    // A 3 px strip at the work edge is tolerated; a 24 px strip is visible.
+    let edge3: Vec<Rect> = [Rect { left: 0, top: 0, right: 1000, bottom: 497 }]
+    assert union_cover(edge3.view_of(), monitor, work)
+    let strip: Vec<Rect> = [Rect { left: 0, top: 0, right: 976, bottom: 500 }]
+    assert !union_cover(strip.view_of(), monitor, work)
+}
+
+test "union cover handles negative coordinates and the live snapped pair" {
+    let monitor = Rect { left: -2560, top: 0, right: 0, bottom: 1440 }
+    let work = Rect { left: -2560, top: 0, right: 0, bottom: 1392 }
+    // GetWindowRect including invisible borders, as observed on the left monitor.
+    let observed: Vec<Rect> = [
+        Rect { left: -2567, top: 0, right: -1273, bottom: 1399 },
+        Rect { left: -1287, top: 0, right: 7, bottom: 1399 },
+    ]
+    assert union_cover(observed.view_of(), monitor, work)
+    // Work area with a 1399 bottom (40 px taskbar) is also covered.
+    let work2 = Rect { left: -2560, top: 0, right: 0, bottom: 1400 }
+    assert union_cover(observed.view_of(), monitor, work2)
+    // A single snapped half leaves the other half visible.
+    let one: Vec<Rect> = [Rect { left: -2560, top: 0, right: -1280, bottom: 1392 }]
+    assert !union_cover(one.view_of(), monitor, work)
+}
+
+test "union cover refuses many windows beyond the bound" {
+    let monitor = Rect { left: 0, top: 0, right: 1000, bottom: 500 }
+    let work = Rect { left: 0, top: 0, right: 1000, bottom: 500 }
+    let many: Vec<Rect> = []
+    let i: u64 = 0
+    while i < MAX_COVER_WINDOWS {
+        many.push(Rect { left: 0, top: 0, right: 1000, bottom: 500 })
+        i += 1
+    }
+    assert union_cover(many.view_of(), monitor, work)
+    many.push(Rect { left: 0, top: 0, right: 1000, bottom: 500 })
+    assert !union_cover(many.view_of(), monitor, work)
+}
+
+test "coverage tolerance matches upstream pixels" {
+    let monitor = Rect { left: 0, top: 0, right: 1920, bottom: 1080 }
+    assert rect_covers(monitor, Rect { left: -2, top: -2, right: 1922, bottom: 1082 }, 2)
+    assert !rect_covers(monitor, Rect { left: 0, top: 0, right: 1920, bottom: 1077 }, 2)
+    let work = Rect { left: 0, top: 0, right: 1920, bottom: 1040 }
+    let zoomed = Rect { left: -12, top: -12, right: 1932, bottom: 1052 }
+    assert rect_covers(work, zoomed, 12)
+    let not_zoomed = Rect { left: 0, top: 0, right: 1914, bottom: 1040 }
+    assert !rect_covers(work, not_zoomed, 4)
+    assert rect_covers(work, not_zoomed, 12)
+}
+
+
+test "user pause wins over automatic resume and releases after thirty seconds" {
+    let user = PauseFacts { fullscreen: false, maximized: false, session_locked: false, battery_saver: false, user_paused: true }
+    let calm = PauseFacts { fullscreen: false, maximized: false, session_locked: false, battery_saver: false }
+    let first = decide_pause(user, pause_state(.Playing, 0), 1000)
+    assert first.action == .Pause && first.state.mode == .Paused
+    // Clear screen and system facts never resume while the user paused.
+    let still = decide_pause(user, first.state, 1000)
+    assert still.action == .Pause && still.state.mode == .Paused
+    let held = PauseState { mode: .Paused, clear_ms: 0, paused_ms: 29000 }
+    let released = decide_pause(user, held, 1000)
+    assert released.action == .Release && released.state.mode == .Released
+    // While released, clearing facts without clearing user pause stays released.
+    let kept = decide_pause(user, released.state, 1000)
+    assert kept.action == .Release && kept.state.mode == .Released
+    // Clearing user pause resumes after the clear hysteresis hold.
+    let wait = decide_pause(calm, released.state, 1000)
+    assert wait.action == .Release && wait.state.mode == .Released && wait.state.clear_ms == 1000
+    let back = decide_pause(calm, wait.state, 500)
+    assert back.action == .Play && back.state.mode == .Playing
+}

@@ -1,0 +1,151 @@
+namespace frame_blood
+
+priv fn mon(id: u64, left: i32, top: i32, w: u32, h: u32, dpi: u32, primary: bool) -> Monitor {
+    Monitor { id, left, top, width: w, height: h, dpi, primary }
+}
+
+priv fn two_monitors() -> Vec<Monitor> {
+    let list: Vec<Monitor> = []
+    list.push(mon(2, 0, 0, 2560, 1440, 96, true))
+    list.push(mon(1, -2560, 0, 2560, 1440, 96, false))
+    list
+}
+
+test "monitor option parses all, primary and decimal numbers" {
+    assert parse_monitor_choice("all") == .Some(.All)
+    assert parse_monitor_choice("primary") == .Some(.Primary)
+    assert parse_monitor_choice("1") == .Some(.Number(1))
+    assert parse_monitor_choice("12") == .Some(.Number(12))
+    assert parse_monitor_choice("0") == .Some(.Number(0))
+    assert parse_monitor_choice("") == .None
+    assert parse_monitor_choice("-1") == .None
+    assert parse_monitor_choice("left") == .None
+    assert parse_monitor_choice("1x") == .None
+    assert parse_monitor_choice("999999999999") == .None
+}
+
+test "monitors sort left to right with primary on the right" {
+    let sorted = sort_monitors(two_monitors().view_of())
+    assert sorted.len() == 2
+    assert sorted[0].id == 1
+    assert sorted[0].left == -2560
+    assert sorted[1].id == 2
+    assert sorted[1].primary
+}
+
+test "monitor selection all primary and number use the stable order" {
+    let list = two_monitors()
+    let all = select_monitor_indices(list.view_of(), .All)?
+    assert all.len() == 2
+    assert all[0] == 1 && list[all[0]].id == 1
+    assert all[1] == 0 && list[all[1]].id == 2
+    let primary = select_monitor_indices(list.view_of(), .Primary)?
+    assert primary.len() == 1
+    assert primary[0] == 0 && list[primary[0]].id == 2
+    let first = select_monitor_indices(list.view_of(), .Number(1))?
+    assert first.len() == 1 && first[0] == 1 && list[first[0]].id == 1
+    let second = select_monitor_indices(list.view_of(), .Number(2))?
+    assert second.len() == 1 && second[0] == 0 && list[second[0]].id == 2
+}
+
+test "invalid monitor number lists the monitors that exist" {
+    let list = two_monitors()
+    let bad = select_monitor_indices(list.view_of(), .Number(3))
+    assert bad is .Err(.InvalidNumber { requested: 3 })
+    let zero = select_monitor_indices(list.view_of(), .Number(0))
+    assert zero is .Err(.InvalidNumber { requested: 0 })
+    let msg = monitor_select_error_message(.InvalidNumber { requested: 3 }, list.view_of())
+    assert msg == "invalid --monitor 3; monitors: 1: 2560x1440 at -2560,0; 2: 2560x1440 at 0,0 (primary)"
+    let primary = mon(2, 0, 0, 2560, 1440, 96, true)
+    let list_p: Vec<Monitor> = [primary]
+    let only = select_monitor_indices(list_p.view_of(), .Number(2))
+    assert only is .Err(.InvalidNumber { requested: 2 })
+    let msg2 = monitor_select_error_message(.InvalidNumber { requested: 2 }, list_p.view_of())
+    assert msg2 == "invalid --monitor 2; monitors: 1: 2560x1440 at 0,0 (primary)"
+}
+
+test "empty monitor list cannot be selected" {
+    let empty: Vec<Monitor> = []
+    assert select_monitor_indices(empty.view_of(), .All) is .Err(.NoMonitors)
+    assert select_monitor_indices(empty.view_of(), .Primary) is .Err(.NoMonitors)
+    assert select_monitor_indices(empty.view_of(), .Number(1)) is .Err(.NoMonitors)
+}
+
+test "primary monitor choice falls back to the stable first monitor" {
+    let list = two_monitors()
+    assert primary_monitor_index(list.view_of()) == .Some(0)
+    let no_primary: Vec<Monitor> = [
+        mon(2, 0, 0, 2560, 1440, 96, false),
+        mon(1, -2560, 0, 2560, 1440, 96, false),
+    ]
+    assert primary_monitor_index(no_primary.view_of()) == .Some(1)
+    let empty: Vec<Monitor> = []
+    assert primary_monitor_index(empty.view_of()) is .None
+}
+
+test "layout diff reports unchanged, changed, removed and added targets" {
+    let old: Vec<Monitor> = [
+        mon(1, -2560, 0, 2560, 1440, 96, false),
+        mon(2, 0, 0, 2560, 1440, 96, true),
+    ]
+    let same = layout_diff(old.view_of(), old.view_of())
+    assert same.removed.len() == 0 && same.changed.len() == 0 && same.added.len() == 0
+
+    let resized: Vec<Monitor> = [
+        mon(1, -2560, 0, 2560, 1440, 96, false),
+        mon(2, 0, 0, 3840, 2160, 144, true),
+    ]
+    let d1 = layout_diff(old.view_of(), resized.view_of())
+    assert d1.removed.len() == 0 && d1.added.len() == 0
+    assert d1.changed.len() == 1 && d1.changed[0] == 2
+
+    let moved: Vec<Monitor> = [
+        mon(1, -2560, 0, 2560, 1440, 96, false),
+        mon(2, 2560, 0, 2560, 1440, 96, true),
+    ]
+    let d2 = layout_diff(old.view_of(), moved.view_of())
+    assert d2.changed.len() == 1 && d2.changed[0] == 2
+
+    let dpi_changed: Vec<Monitor> = [
+        mon(1, -2560, 0, 2560, 1440, 120, false),
+        mon(2, 0, 0, 2560, 1440, 96, true),
+    ]
+    let d3 = layout_diff(old.view_of(), dpi_changed.view_of())
+    assert d3.changed.len() == 1 && d3.changed[0] == 1
+
+    let primary_changed: Vec<Monitor> = [
+        mon(1, -2560, 0, 2560, 1440, 96, true),
+        mon(2, 0, 0, 2560, 1440, 96, false),
+    ]
+    let d4 = layout_diff(old.view_of(), primary_changed.view_of())
+    assert d4.changed.len() == 2
+    assert d4.changed[0] == 1 && d4.changed[1] == 2
+
+    let swapped: Vec<Monitor> = [
+        mon(1, -2560, 0, 2560, 1440, 96, false),
+        mon(3, 2560, 0, 1920, 1080, 96, false),
+    ]
+    let d5 = layout_diff(old.view_of(), swapped.view_of())
+    assert d5.removed.len() == 1 && d5.removed[0] == 2
+    assert d5.added.len() == 1 && d5.added[0] == 3
+    assert d5.changed.len() == 0
+}
+
+test "compiled monitor selection, diff, pause and image scale callbacks agree with Blood" {
+    provide { Desktop } {
+        let report: Vec<u8> = std.Vec.filled(128, 0)
+        let message: Vec<u8> = std.Vec.filled(256, 0)
+        let rc = Desktop.test_callbacks(mut report.view_of_mut(), mut message.view_of_mut())
+        assert rc == 0
+        assert c_message(report.view_of()) == "callbacks=ok"
+    }
+}
+
+test "cover crop is computed per target size for one shared source" {
+    // 2560x1440 source on a 1440p target is unchanged; on a 4:3 target it trims the sides.
+    assert cover_crop(2560, 1440, 2560, 1440) == Crop { x: 0, y: 0, w: 2560, h: 1440 }
+    assert cover_crop(2560, 1440, 1600, 1200) == Crop { x: 320, y: 0, w: 1920, h: 1440 }
+    // A tall target trims the sides; an ultrawide target trims the top and bottom.
+    assert cover_crop(2560, 1440, 1080, 1920) == Crop { x: 875, y: 0, w: 810, h: 1440 }
+    assert cover_crop(2560, 1440, 3840, 1080) == Crop { x: 0, y: 360, w: 2560, h: 720 }
+}

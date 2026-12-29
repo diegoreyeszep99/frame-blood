@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Pure multi-monitor parsing, stable ordering, selection and layout diff.
+
+namespace frame_blood
+
+/// Fixed small target maximum shared with the C host.
+pub const MAX_MONITORS: u64 = 8
+
+/// One display in virtual-screen physical pixels.
+@derive(Copy, Eq)
+pub struct Monitor {
+    pub id: u64
+    pub left: i32
+    pub top: i32
+    pub width: u32
+    pub height: u32
+    pub dpi: u32
+    pub primary: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum MonitorChoice {
+    All
+    Primary
+    Number(u32)
+}
+
+/// Parses `all`, `primary` or a decimal monitor number (including 0, which
+/// selection rejects while listing the monitors that exist).
+pub fn parse_monitor_choice(raw: str) -> Option<MonitorChoice> {
+    if raw == "all" {
+        return .Some(.All)
+    }
+    if raw == "primary" {
+        return .Some(.Primary)
+    }
+    if raw.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        value = value * 10 + (b - 48).to_u64()
+        if value > 1_000_000 {
+            return .None
+        }
+    }
+    .Some(.Number(value.to_u32()))
+}
+
+pub fn monitor_before(a: Monitor, b: Monitor) -> bool {
+    if a.left != b.left {
+        return a.left < b.left
+    }
+    if a.top != b.top {
+        return a.top < b.top
+    }
+    if a.width != b.width {
+        return a.width < b.width
+    }
+    if a.height != b.height {
+        return a.height < b.height
+    }
+    a.id < b.id
+}
+
+/// Stable documented order: left to right, then top to bottom, then size and id.
+pub fn sort_monitors(monitors: [Monitor]) -> Vec<Monitor> {
+    let out: Vec<Monitor> = []
+    for i in 0..monitors.len() {
+        let m = monitors[i]
+        let pos: u64 = out.len()
+        let j: u64 = 0
+        while j < out.len() {
+            if monitor_before(m, out[j]) {
+                pos = j
+                break
+            }
+            j += 1
+        }
+        out.push(m)
+        let k: u64 = out.len() - 1
+        while k > pos {
+            let prev = out[k - 1]
+            let cur = out[k]
+            out[k - 1] = cur
+            out[k] = prev
+            k -= 1
+        }
+    }
+    out
+}
+
+pub fn sort_monitor_indices(monitors: [Monitor]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..monitors.len() {
+        let idx = i
+        let m = monitors[idx]
+        let pos: u64 = out.len()
+        let j: u64 = 0
+        while j < out.len() {
+            if monitor_before(m, monitors[out[j]]) {
+                pos = j
+                break
+            }
+            j += 1
+        }
+        out.push(idx)
+        let k: u64 = out.len() - 1
+        while k > pos {
+            let prev = out[k - 1]
+            let cur = out[k]
+            out[k - 1] = cur
+            out[k] = prev
+            k -= 1
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum MonitorSelectError {
+    NoMonitors
+    InvalidNumber { requested: u32 }
+}
+
+/// Returns indices into the input array in the stable order.
+pub fn select_monitor_indices(monitors: [Monitor], choice: MonitorChoice) -> Result<Vec<u64>, MonitorSelectError> {
+    let order = sort_monitor_indices(monitors)
+    if order.len() == 0 {
+        return .Err(.NoMonitors)
+    }
+    match choice {
+        .All => .Ok(order),
+        .Primary => {
+            let out: Vec<u64> = []
+            for i in 0..order.len() {
+                let idx = order[i]
+                if monitors[idx].primary {
+                    out.push(idx)
+                }
+            }
+            if out.len() == 0 {
+                return .Err(.NoMonitors)
+            }
+            .Ok(out)
+        },
+        .Number(n) => {
+            if n < 1 || n.to_u64() > order.len() {
+                return .Err(.InvalidNumber { requested: n })
+            }
+            let out: Vec<u64> = []
+            out.push(order[n.to_u64() - 1])
+            .Ok(out)
+        },
+    }
+}
+
+/// Primary monitor index for the libmpv fallback; without a primary flag it
+/// falls back to the first monitor in the stable order.
+pub fn primary_monitor_index(monitors: [Monitor]) -> Option<u64> {
+    match select_monitor_indices(monitors, .Primary) {
+        .Ok(indices) => {
+            if indices.len() > 0 {
+                return .Some(indices[0])
+            }
+            .None
+        },
+        .Err(_) => {
+            let order = sort_monitor_indices(monitors)
+            if order.len() > 0 {
+                return .Some(order[0])
+            }
+            .None
+        },
+    }
+}
+
+pub fn format_monitor_list(monitors: [Monitor]) -> str {
+    let sorted = sort_monitors(monitors)
+    let out: str = ""
+    for i in 0..sorted.len() {
+        let m = sorted[i]
+        if i > 0 {
+            out.push("; ")
+        }
+        std.text.push_u64(mut out, i + 1)
+        out.push(": ")
+        std.text.push_u64(mut out, m.width.to_u64())
+        out.push("x")
+        std.text.push_u64(mut out, m.height.to_u64())
+        out.push(" at ")
+        std.text.push_i64(mut out, m.left.to_i64())
+        out.push(",")
+        std.text.push_i64(mut out, m.top.to_i64())
+        if m.primary {
+            out.push(" (primary)")
+        }
+    }
+    out
+}
+
+pub fn monitor_select_error_message(err: MonitorSelectError, monitors: [Monitor]) -> str {
+    match err {
+        .NoMonitors => "no monitors found",
+        .InvalidNumber { requested } => {
+            let out: str = "invalid --monitor "
+            std.text.push_u64(mut out, requested.to_u64())
+            out.push("; monitors: ")
+            let list = format_monitor_list(monitors)
+            out.push(list)
+            out
+        },
+    }
+}
+
+@derive(Eq)
+pub struct LayoutDiff {
+    pub removed: Vec<u64>
+    pub changed: Vec<u64>
+    pub added: Vec<u64>
+}
+
+priv fn monitor_fields_equal(a: Monitor, b: Monitor) -> bool {
+    a.left == b.left && a.top == b.top && a.width == b.width && a.height == b.height &&
+        a.dpi == b.dpi && a.primary == b.primary
+}
+
+priv fn find_monitor(monitors: [Monitor], id: u64) -> Option<u64> {
+    for i in 0..monitors.len() {
+        if monitors[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Compares selected target layouts by monitor id: removed, changed, added.
+pub fn layout_diff(old: [Monitor], new: [Monitor]) -> LayoutDiff {
+    let removed: Vec<u64> = []
+    let changed: Vec<u64> = []
+    let added: Vec<u64> = []
+    for i in 0..old.len() {
+        let o = old[i]
+        let found = find_monitor(new, o.id)
+        if found is .Some(j) {
+            if !monitor_fields_equal(o, new[j]) {
+                changed.push(o.id)
+            }
+        } else {
+            removed.push(o.id)
+        }
+    }
+    for i in 0..new.len() {
+        let n = new[i]
+        if find_monitor(old, n.id) is .None {
+            added.push(n.id)
+        }
+    }
+    LayoutDiff { removed, changed, added }
+}

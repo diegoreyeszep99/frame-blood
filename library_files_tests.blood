@@ -1,0 +1,630 @@
+namespace frame_blood
+
+priv fn added_reason(result: Result<AddedFileKind, str>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(reason) => reason.clone(),
+    }
+}
+
+test "added file accepts valid video, gif and picture contents" {
+    provide { std.sys.MemFs } {
+        let mp4: Vec<u8> = [
+            0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0,
+            105, 115, 111, 109, 105, 115, 111, 50, 97, 118, 99, 49,
+        ]
+        std.sys.Fs.write("clip.mp4", mp4)?
+        let ebml: Vec<u8> = [26, 69, 223, 163]
+        std.sys.Fs.write("clip.webm", ebml)?
+        let gif: Vec<u8> = [71, 73, 70, 56, 57, 97]
+        std.sys.Fs.write("anim.gif", gif)?
+        assert validate_added_file("clip.mp4") == .Ok(.Video)
+        assert validate_added_file("clip.webm") == .Ok(.Video)
+        assert validate_added_file("anim.gif") == .Ok(.Gif)
+
+        let source = image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255] }
+        let png = image.png_encode(source)?
+        std.sys.Fs.write("picture.png", png)?
+        let jpeg = image.jpeg_encode(source, 90)?
+        std.sys.Fs.write("picture.jpg", jpeg)?
+        assert validate_added_file("picture.png") == .Ok(.Picture)
+        assert validate_added_file("picture.jpg") == .Ok(.Picture)
+    }
+}
+
+test "added file reports path problems with short reasons" {
+    provide { std.sys.MemFs } {
+        assert added_reason(validate_added_file("")) == "missing file path"
+        assert added_reason(validate_added_file("https://example.com/a.mp4")) == "only local files can be added"
+        assert added_reason(validate_added_file("\\\\server\\share\\a.mp4")) == "only local files can be added"
+        assert added_reason(validate_added_file("missing.mp4")) == "file not found"
+        assert added_reason(validate_added_file("missing.png")) == "file not found"
+        std.sys.Fs.create_dir("folder.mp4")?
+        assert added_reason(validate_added_file("folder.mp4")) == "not a regular file"
+        let empty: Vec<u8> = []
+        std.sys.Fs.write("empty.png", empty)?
+        assert added_reason(validate_added_file("empty.png")) == "file is empty"
+    }
+}
+
+test "added file rejects corrupt or unsupported contents without duplicating checks" {
+    provide { std.sys.MemFs } {
+        let bad: Vec<u8> = [1, 2, 3, 4]
+        std.sys.Fs.write("bad.png", bad)?
+        assert added_reason(validate_added_file("bad.png")) == "not a supported video or picture"
+        let text = std.bytes.of_str("plain text file")
+        std.sys.Fs.write("fake.mp4", text)?
+        assert added_reason(validate_added_file("fake.mp4")) == "not a supported video or picture"
+        let m3u = std.bytes.of_str("#EXTM3U\nclip.mp4\n")
+        std.sys.Fs.write("list.m3u", m3u)?
+        assert added_reason(validate_added_file("list.m3u")) == "not a supported video or picture"
+    }
+}
+
+test "added file rejects directories with media and picture extensions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("folder.mp4")?
+        std.sys.Fs.create_dir("folder.png")?
+        assert added_reason(validate_added_file("folder.mp4")) == "not a regular file"
+        assert added_reason(validate_added_file("folder.png")) == "not a regular file"
+    }
+}
+
+test "pick filter names only formats the project accepts" {
+    assert PICK_FILTER_NAME == "Videos, GIFs and pictures"
+    for ext in ["mp4", "webm", "mkv", "gif"] {
+        assert media_extension_ok("clip.${ext}")
+        assert PICK_FILTER_PATTERN.split(";").contains("*.${ext}")
+    }
+    for ext in ["png", "jpg", "jpeg", "webp", "bmp", "qoi", "ppm"] {
+        assert PICK_FILTER_PATTERN.split(";").contains("*.${ext}")
+    }
+    for rejected in ["m3u", "m3u8", "avi", "mov", "exe", "txt", "mp3", "json"] {
+        assert !PICK_FILTER_PATTERN.contains("*.${rejected}")
+    }
+}
+
+test "pick results decode NUL separated paths and keep long paths" {
+    let long: str = "C:\\"
+    for i in 0..40u64 {
+        long.push("segment-${i}\\")
+    }
+    long.push("final-picture.png")
+    assert long.len() > 260u64
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("C:\\Pictures\\foto ñ.png")
+    buf.push_byte(0)
+    buf.push_str(long)
+    buf.push_byte(0)
+    buf.push_str("D:\\videos\\clip.mp4")
+    buf.push_byte(0)
+    match parse_pick_list(buf.view_of(), 3) {
+        .Ok(paths) => {
+            assert paths.len() == 3
+            assert paths[0] == "C:\\Pictures\\foto ñ.png"
+            assert paths[1] == long
+            assert paths[2] == "D:\\videos\\clip.mp4"
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "pick result mapping treats cancel as empty and errors as text" {
+    let empty: Vec<u8> = []
+    let none: Vec<u8> = []
+    match map_pick_result(0, 0, empty.view_of(), none.view_of()) {
+        .Ok(paths) => assert paths.is_empty(),
+        .Err(_) => assert false,
+    }
+    let failed = std.bytes.of_str("the file dialog failed (HRESULT 0x80070005)")
+    match map_pick_result(1, 0, empty.view_of(), failed.view_of()) {
+        .Err(text) => assert text == "Could not open the file dialog. (HRESULT 0x80070005)",
+        .Ok(_) => assert false,
+    }
+    match map_pick_result(1, 0, empty.view_of(), none.view_of()) {
+        .Err(text) => assert text == "Could not open the file dialog.",
+        .Ok(_) => assert false,
+    }
+    let one = std.bytes.Bytes.new()
+    one.push_str("C:\\a.png")
+    one.push_byte(0)
+    match map_pick_result(0, 1, one.view_of(), none.view_of()) {
+        .Ok(paths) => assert paths.len() == 1 && paths[0] == "C:\\a.png",
+        .Err(_) => assert false,
+    }
+}
+
+test "picker host rejects an invalid filter without starting a picker" {
+    provide { LibraryHost } {
+        let empty: Vec<u8> = []
+        let err: Vec<u8> = std.Vec.filled(256, 0)
+        let rc = LibraryHost.pick_start(
+            empty.view_of(),
+            empty.view_of(),
+            mut err.view_of_mut(),
+        )
+        assert rc == 0
+        assert c_error_text(err.view_of()) == "invalid file filter"
+        assert pick_status() is .Idle
+        match pick_finish() {
+            .Err(msg) => assert msg == "no file picker is open",
+            .Ok(_) => assert false,
+        }
+        pick_cancel()
+    }
+}
+
+test "picker errors show a short sentence with the HRESULT code" {
+    assert picker_error_text("the file dialog failed (HRESULT 0x80070005)") == "Could not open the file dialog. (HRESULT 0x80070005)"
+    assert picker_error_text("the file dialog could not be created (HRESULT 0x80004005)") == "Could not open the file dialog. (HRESULT 0x80004005)"
+    assert picker_error_text("the file dialog failed") == "Could not open the file dialog."
+    assert picker_error_text("") == "Could not open the file dialog."
+    assert picker_error_text("invalid file filter") == "invalid file filter"
+    assert picker_error_text("a file picker is already open") == "a file picker is already open"
+}
+
+test "picker owner is this process's visible library window only" {
+    provide { LibraryHost } {
+        LibraryHost.test_library_window_close()
+        LibraryHost.test_library_window_visible_close()
+        assert LibraryHost.picker_owner() == 0u64
+        // A hidden window of our own process is not a dialog owner.
+        let hidden = LibraryHost.test_library_window()
+        assert hidden != 0u64
+        assert LibraryHost.picker_owner() == 0u64
+        LibraryHost.test_library_window_close()
+        // A visible BloodUiWindowClass window of our own process is found.
+        let own = LibraryHost.test_library_window_visible()
+        defer LibraryHost.test_library_window_visible_close()
+        assert own != 0u64
+        assert LibraryHost.picker_owner() == own
+        LibraryHost.test_library_window_visible_close()
+        // Another process's visible window of the same class is ignored.
+        assert LibraryHost.test_foreign_library_window_start() == 1
+        defer LibraryHost.test_foreign_library_window_stop()
+        assert LibraryHost.picker_owner() == 0u64
+    }
+}
+
+test "monitor count uses the same enumeration as --monitor selection" {
+    provide { LibraryHost } {
+        let n = LibraryHost.monitor_count()
+        assert n >= 1u32
+        assert n.to_u64() <= MAX_MONITORS
+        // Header ordering and N-based selection treat indices 1..N as valid.
+        let mons: Vec<Monitor> = []
+        for i in 0..n.to_u64() {
+            mons.push(Monitor { id: i + 1u64, left: i.to_i32() * 100, top: 0, width: 100u32, height: 100u32, dpi: 96u32, primary: i == 0u64 })
+        }
+        match select_monitor_indices(mons, .Number(n)) {
+            .Ok(indices) => assert indices.len() == 1u64,
+            .Err(_) => assert false,
+        }
+        match select_monitor_indices(mons, .Number(n + 1u32)) {
+            .Err(.InvalidNumber { requested }) => assert requested == n + 1u32,
+            _ => assert false,
+        }
+    }
+}
+
+test "pick list rejects malformed bytes and more than 500 paths" {
+    let empty: Vec<u8> = []
+    match parse_pick_list(empty.view_of(), 501) {
+        .Err(text) => assert text == "select at most 500 files",
+        .Ok(_) => assert false,
+    }
+    match parse_pick_list(empty.view_of(), 1) {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    let one = std.bytes.Bytes.new()
+    one.push_str("C:\\a.png")
+    one.push_byte(0)
+    match parse_pick_list(one.view_of(), 2) {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    let extra = std.bytes.Bytes.new()
+    extra.push_str("C:\\a.png")
+    extra.push_byte(0)
+    extra.push_str("junk")
+    match parse_pick_list(extra.view_of(), 1) {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    let bad_utf8: Vec<u8> = [0xFF, 0xFE, 0]
+    match parse_pick_list(bad_utf8.view_of(), 1) {
+        .Err(_) => {},
+        .Ok(_) => assert false,
+    }
+    let ok = std.bytes.Bytes.new()
+    ok.push_str("C:\\a.png")
+    ok.push_byte(0)
+    match parse_pick_list(ok.view_of(), 1) {
+        .Ok(paths) => assert paths.len() == 1,
+        .Err(_) => assert false,
+    }
+}
+
+priv fn ffmpeg_ok(args: [str]) -> bool needs { std.sys.Process } {
+    let argv: Vec<str> = ["ffmpeg", "-y", "-v", "error"]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            return false
+        }
+    }
+    match out.status {
+        .Code { code: code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+priv fn ffmpeg_present() -> bool needs { std.sys.Process } {
+    if ffmpeg_ok(["-version"]) {
+        return true
+    }
+    false
+}
+
+priv fn make_orientation_clip(out_path: str) -> bool needs { std.sys.Process } {
+    let graph = "[0:v]format=rgb24[a];[1:v]format=rgb24[b];[2:v]format=rgb24[c];[3:v]format=rgb24[d];[a][b]hstack[t];[c][d]hstack[u];[t][u]vstack,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[v]"
+    ffmpeg_ok([
+        "-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=2",
+        "-f", "lavfi", "-i", "color=c=lime:s=160x90:r=30:d=2",
+        "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=30:d=2",
+        "-f", "lavfi", "-i", "color=c=white:s=160x90:r=30:d=2",
+        "-filter_complex", graph,
+        "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "10",
+        "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "bt709", "-an", "-frames:v", "60", out_path.clone(),
+    ])
+}
+
+priv fn make_seek_clip(out_path: str) -> bool needs { std.sys.Process } {
+    let graph = "[0:v]format=rgb24[a];[1:v]format=rgb24[b];[a][b]concat=n=2:v=1:a=0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[v]"
+    ffmpeg_ok([
+        "-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=0.6",
+        "-f", "lavfi", "-i", "color=c=lime:s=160x90:r=30:d=1.4",
+        "-filter_complex", graph,
+        "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "10",
+        "-g", "120", "-keyint_min", "120", "-sc_threshold", "0",
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "bt709", "-an", "-frames:v", "60", out_path.clone(),
+    ])
+}
+
+priv fn make_short_clip(out_path: str) -> bool needs { std.sys.Process } {
+    ffmpeg_ok([
+        "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=30:d=0.5",
+        "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "10",
+        "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "bt709", "-an", "-frames:v", "15", out_path.clone(),
+    ])
+}
+
+priv fn make_wide_clip(out_path: str) -> bool needs { std.sys.Process } {
+    let graph = "[0:v]format=rgb24[a];[1:v]format=rgb24[b];[2:v]format=rgb24[c];[a][b][c]hstack=inputs=3,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[v]"
+    ffmpeg_ok([
+        "-f", "lavfi", "-i", "color=c=red:s=100x100:r=30:d=1",
+        "-f", "lavfi", "-i", "color=c=lime:s=100x100:r=30:d=1",
+        "-f", "lavfi", "-i", "color=c=blue:s=100x100:r=30:d=1",
+        "-filter_complex", graph,
+        "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "10",
+        "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "bt709", "-an", "-frames:v", "30", out_path.clone(),
+    ])
+}
+
+priv fn make_tall_clip(out_path: str) -> bool needs { std.sys.Process } {
+    let graph = "[0:v]format=rgb24[a];[1:v]format=rgb24[b];[2:v]format=rgb24[c];[a][b][c]vstack=inputs=3,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[v]"
+    ffmpeg_ok([
+        "-f", "lavfi", "-i", "color=c=red:s=100x100:r=30:d=1",
+        "-f", "lavfi", "-i", "color=c=lime:s=100x100:r=30:d=1",
+        "-f", "lavfi", "-i", "color=c=blue:s=100x100:r=30:d=1",
+        "-filter_complex", graph,
+        "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "10",
+        "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "bt709", "-an", "-frames:v", "30", out_path.clone(),
+    ])
+}
+
+priv fn pixel(img: image.Image, x: u32, y: u32) -> (u8, u8, u8) {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    (img.pixels[at], img.pixels[at + 1], img.pixels[at + 2])
+}
+
+priv fn is_red(p: (u8, u8, u8)) -> bool {
+    let (r, g, b) = p
+    r > 180 && g < 80 && b < 80
+}
+
+priv fn is_green(p: (u8, u8, u8)) -> bool {
+    let (r, g, b) = p
+    g > 180 && r < 80 && b < 80
+}
+
+priv fn is_blue(p: (u8, u8, u8)) -> bool {
+    let (r, g, b) = p
+    b > 180 && r < 80 && g < 80
+}
+
+test "thumbnail reports invalid target sizes without touching the file" {
+    provide { LibraryHost } {
+        match video_thumbnail("missing.mp4", 0, 10) {
+            .Err(msg) => assert msg == "invalid thumbnail size",
+            .Ok(_) => assert false,
+        }
+        match video_thumbnail("missing.mp4", 20000, 10) {
+            .Err(msg) => assert msg == "invalid thumbnail size",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "thumbnail reports a missing file clearly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        let td = std.r#test.TempDir.with_prefix("fbthumb-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let missing = td.join("absent.mp4")?
+        match video_thumbnail(missing, 64, 36) {
+            .Err(msg) => {
+                assert msg.contains("not found")
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "thumbnail reports a corrupt file clearly and leaves no partial result" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        let td = std.r#test.TempDir.with_prefix("fbthumb-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("corrupt.mp4")?
+        let corrupt: Vec<u8> = [
+            0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0,
+            105, 115, 111, 109, 105, 115, 111, 50, 97, 118, 99, 49, 0, 0, 0, 8,
+            102, 114, 101, 101, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        ]
+        std.sys.Fs.write(path, corrupt)?
+        match video_thumbnail(path, 64, 36) {
+            .Err(msg) => {
+                assert !msg.is_empty()
+                assert msg.contains("video")
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "thumbnail gives correct colors and orientation from a synthetic clip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        if !ffmpeg_present() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("fbthumb-orient")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let clip = td.join("orientation.mp4")?
+        assert make_orientation_clip(clip)
+        let img = match video_thumbnail(clip, 160, 90) {
+            .Ok(img) => img,
+            .Err(msg) => {
+                let _ = msg
+                assert false
+                image.Image { w: 0, h: 0, pixels: Vec.new() }
+            },
+        }
+        assert img.w == 160 && img.h == 90 && img.pixels.len() == 160u64 * 90u64 * 4u64
+        assert is_red(pixel(img, 40, 22))
+        assert is_green(pixel(img, 120, 22))
+        assert is_blue(pixel(img, 40, 68))
+        let (r, g, b) = pixel(img, 120, 68)
+        assert r > 180 && g > 180 && b > 180
+        assert img.pixels[3] == 255
+        assert img.pixels[img.pixels.len() - 1] == 255
+    }
+}
+
+test "thumbnail picks a frame around one second in when the clip is long enough" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        if !ffmpeg_present() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("fbthumb-seek")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let clip = td.join("seek.mp4")?
+        assert make_seek_clip(clip)
+        let img = match video_thumbnail(clip, 80, 45) {
+            .Ok(img) => img,
+            .Err(msg) => {
+                let _ = msg
+                assert false
+                image.Image { w: 0, h: 0, pixels: Vec.new() }
+            },
+        }
+        assert is_green(pixel(img, 40, 22))
+    }
+}
+
+test "thumbnail handles a clip shorter than one second" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        if !ffmpeg_present() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("fbthumb-short")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let clip = td.join("short.mp4")?
+        assert make_short_clip(clip)
+        let img = match video_thumbnail(clip, 80, 45) {
+            .Ok(img) => img,
+            .Err(msg) => {
+                let _ = msg
+                assert false
+                image.Image { w: 0, h: 0, pixels: Vec.new() }
+            },
+        }
+        assert is_blue(pixel(img, 40, 22))
+        assert img.pixels.len() == 80u64 * 45u64 * 4u64
+    }
+}
+
+test "thumbnail centers the cover crop for wide and tall non-16:9 clips" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        if !ffmpeg_present() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("fbthumb-crop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let wide = td.join("wide.mp4")?
+        assert make_wide_clip(wide)
+        let wide_img = match video_thumbnail(wide, 100, 100) {
+            .Ok(img) => img,
+            .Err(msg) => {
+                let _ = msg
+                assert false
+                image.Image { w: 0, h: 0, pixels: Vec.new() }
+            },
+        }
+        assert wide_img.w == 100 && wide_img.h == 100
+        assert is_green(pixel(wide_img, 10, 50))
+        assert is_green(pixel(wide_img, 50, 50))
+        assert is_green(pixel(wide_img, 90, 50))
+        assert is_green(pixel(wide_img, 50, 5))
+        assert is_green(pixel(wide_img, 50, 95))
+
+        let tall = td.join("tall.mp4")?
+        assert make_tall_clip(tall)
+        let tall_img = match video_thumbnail(tall, 100, 100) {
+            .Ok(img) => img,
+            .Err(msg) => {
+                let _ = msg
+                assert false
+                image.Image { w: 0, h: 0, pixels: Vec.new() }
+            },
+        }
+        assert is_green(pixel(tall_img, 50, 10))
+        assert is_green(pixel(tall_img, 50, 50))
+        assert is_green(pixel(tall_img, 50, 90))
+    }
+}
+
+test "thumbnail handles repeated calls without handle or private memory growth" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        if !ffmpeg_present() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("fbthumb-repeat")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let clip = td.join("orientation.mp4")?
+        assert make_orientation_clip(clip)
+        for _ in 0..3u64 {
+            assert video_thumbnail(clip, 203, 104) is .Ok(_)
+        }
+        let handles_before: u32 = 0
+        let private_before: u64 = 0
+        assert LibraryHost.process_stats(mut handles_before, mut private_before) == 0
+        for _ in 0..30u64 {
+            let img = match video_thumbnail(clip, 203, 104) {
+                .Ok(img) => img,
+                .Err(_) => {
+                    assert false
+                    image.Image { w: 0, h: 0, pixels: Vec.new() }
+                },
+            }
+            assert img.w == 203 && img.h == 104
+        }
+        let handles_after: u32 = 0
+        let private_after: u64 = 0
+        assert LibraryHost.process_stats(mut handles_after, mut private_after) == 0
+        assert handles_after <= handles_before + 2u32
+        assert private_after <= private_before + 8192u64
+    }
+}
+
+test "thumbnail worker runs one job at a time, reports failure and shuts down cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        assert LibraryHost.thumb_worker_start() == 1
+        defer LibraryHost.thumb_worker_stop()
+        let missing = std.bytes.of_str("C:\\missing-thumb-test.mp4")
+        assert LibraryHost.thumb_worker_submit(7u64, missing.view_of(), 40u32, 22u32) == 1
+        assert LibraryHost.thumb_worker_submit(8u64, missing.view_of(), 40u32, 22u32) == 0
+        let id: u64 = 0u64
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let ok: i32 = 0i32
+        let end = now_ms() + 3000u64
+        let got = false
+        while now_ms() < end {
+            if LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 1 {
+                got = true
+                break
+            }
+        }
+        assert got
+        assert id == 7u64 && ok == 0i32 && w == 40u32 && h == 22u32
+        LibraryHost.thumb_worker_clear()
+        assert LibraryHost.thumb_worker_busy() == 0
+
+        if ffmpeg_present() {
+            let td = std.r#test.TempDir.with_prefix("fbthumb-worker")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let clip = td.join("short.mp4")?
+            assert make_short_clip(clip)
+            let cpath = std.bytes.of_str(clip)
+            assert LibraryHost.thumb_worker_submit(10u64, cpath.view_of(), 80u32, 45u32) == 1
+            let end2 = now_ms() + 4000u64
+            let got2 = false
+            while now_ms() < end2 {
+                if LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 1 {
+                    got2 = true
+                    break
+                }
+            }
+            assert got2 && id == 10u64 && ok == 1i32 && w == 80u32 && h == 45u32
+            let pixels: Vec<u8> = std.Vec.filled(80u64 * 45u64 * 4u64, 0u8)
+            assert LibraryHost.thumb_worker_copy(mut pixels.view_of_mut()) == 0
+            assert pixels[3] == 255u8
+            LibraryHost.thumb_worker_clear()
+            // Stop during a decode discards the result and joins without leaking.
+            assert LibraryHost.thumb_worker_submit(11u64, cpath.view_of(), 80u32, 45u32) == 1
+            let t0 = now_ms()
+            LibraryHost.thumb_worker_stop()
+            assert now_ms() - t0 < 2500u64
+            assert LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 0
+            // Restart works after a stop.
+            assert LibraryHost.thumb_worker_start() == 1
+            assert LibraryHost.thumb_worker_submit(12u64, cpath.view_of(), 40u32, 22u32) == 1
+            let end3 = now_ms() + 4000u64
+            let got3 = false
+            while now_ms() < end3 {
+                if LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 1 {
+                    got3 = true
+                    break
+                }
+            }
+            assert got3 && id == 12u64 && ok == 1i32
+            LibraryHost.thumb_worker_clear()
+        }
+        let handles_before: u32 = 0
+        let private_before: u64 = 0
+        assert LibraryHost.process_stats(mut handles_before, mut private_before) == 0
+        for _ in 0..4u64 {
+            LibraryHost.thumb_worker_stop()
+            assert LibraryHost.thumb_worker_start() == 1
+        }
+        let handles_after: u32 = 0
+        let private_after: u64 = 0
+        assert LibraryHost.process_stats(mut handles_after, mut private_after) == 0
+        assert handles_after <= handles_before + 4u32
+    }
+}

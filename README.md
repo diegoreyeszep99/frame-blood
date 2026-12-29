@@ -1,0 +1,248 @@
+﻿# frame-blood
+
+A live wallpaper engine for Windows, written in the [Blood](https://github.com/anomalyco/blood)
+programming language. It is a modified port of
+[aliumutidiz/frame-rust](https://github.com/aliumutidiz/frame-rust), pinned to
+v3.5.0 (commit `01f5067`). This project is not affiliated with upstream.
+
+## Status
+
+Early work in progress. Static images and muted video play across one, several
+or all monitors (`--monitor all|primary|N`, default all). Muted video uses one
+Windows Media Foundation reader and decoder shared by one Direct3D 11 video
+processor and two-buffer DirectComposition swapchain per monitor; libmpv is an
+optional fallback for GIF, formats Media Foundation cannot open and sound.
+Multi-monitor behavior is verified with hidden-window probes, not yet on a live
+multi-monitor desktop. The tray manager (T5.1) and the library window (T5.2)
+with its own `library.json`, file picker, video thumbnails and manager link are
+in place. The app icon, the GUI-subsystem build without a console window and
+optional start with Windows (T5.3) are also in place; a different wallpaper per
+monitor (T5.4) comes later.
+
+## Usage
+
+```powershell
+.\frame_blood.exe                       # manager: tray icon, starts the stored wallpaper
+.\frame_blood.exe set <path>            # store the wallpaper and tell a running manager
+.\frame_blood.exe library               # open the library window
+.\frame_blood.exe --version
+.\frame_blood.exe --help
+.\frame_blood.exe image <path> [--monitor all|primary|N]
+.\frame_blood.exe video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]
+```
+
+`frame_blood.exe` is a GUI-subsystem program: started from a console it prints
+to that console, and started without one it creates no console window.
+PowerShell does not wait for it on plain redirection; use
+`.\frame_blood.exe --version | Out-Host` to wait and read `$LASTEXITCODE`.
+
+### Manager (T5.1)
+
+With no arguments, `frame_blood.exe` runs a manager with one hidden window and
+a tray icon: no other window is created. It is single instance through the
+`Local\frame-blood-manager` named mutex; a second start with a console prints
+that the manager is already running and exits 0, and a second start without a
+console opens (or focuses) the library window instead. The manager retries
+adding the tray icon every 2 seconds until Explorer accepts it. The tray
+tooltip names the current wallpaper.
+Right-clicking the tray icon shows "Open library" first, then Pause/Resume and
+Quit (English); double-clicking the tray icon also opens the library. Pausing sets
+a user-pause cause in the same pause policy as automatic pause: it wins over
+automatic resume and still releases the player after 30 seconds. For static
+images pause has no visible effect. The library runs as its own process outside
+the wallpaper Job Object, single instance through the
+`Local\frame-blood-library` named mutex; a second `library` brings the existing
+window to the front and exits. Closing the manager leaves the window open, and
+it then shows "Not running". The window changes one settings field at a time
+under a settings mutex and asks the manager to reload; the manager skips the
+restart when nothing changed.
+
+Settings live in `%APPDATA%\frame-blood\settings.json` (JSON, schema `version: 1`):
+
+```json
+{"version":1,"wallpaper":"C:\\pics\\a.png","monitor":"all","volume":50,"muted":true,"auto_pause":true}
+```
+
+Unknown fields are skipped; missing fields use defaults. A corrupt or invalid
+file is copied to settings.json.bak and replaced with defaults with a tray
+notification naming the .bak file; a reload with an invalid file keeps the
+current wallpaper. Writes go
+through a temporary file renamed over the target. `set <path>` accepts an
+existing local regular file, stores its full path and notifies a running
+manager to switch; without a manager it only stores the wallpaper and says so.
+A stored wallpaper that no longer exists is reported in a tray notification and
+not started.
+
+The manager runs the wallpaper as a child of the same executable, using the
+`image` or `video` command plus an internal `--manager-hwnd <handle>` argument.
+The child runs without a console window, in a Job Object with
+KILL_ON_JOB_CLOSE, with stdout/stderr written directly to
+%LOCALAPPDATA%\\frame-blood\\worker.log (truncated on each launch). Switching
+starts the new child and
+waits until it reports ready (15 s timeout), then asks the old child to quit, so
+the desktop never flashes; if the new child fails, the old one keeps running
+and a tray notification shows the reason. A retired child that ignores quit is
+terminated through its Job Object after 3 s. Crashes restart with backoff
+(1 s, 2 s, 4 s); a failure counts whether it came quickly, at the 15 s ready
+timeout or after 31 s, and a run of 5 healthy minutes removes one earlier
+failure. Four failures stop the wallpaper with a tray notification; a normal
+quit is not a crash. Quit and shutdown ask children to quit and close the Job
+Objects, so no child is left behind.
+
+The manager and child exchange registered window messages (`FrameBloodManagerReady`,
+`FrameBloodManagerFailed`, `FrameBloodManagerPause`, `FrameBloodManagerResume`,
+`FrameBloodManagerQuit`, `FrameBloodManagerReload`), validated by the sender's
+window handle and process id. `app.ico` holds the red drop icon (`#DC1F3A` on a
+transparent ground, filling the frame with a small margin) at 16, 20, 24, 32,
+40, 48, 64 and 256 px; regenerate it and a preview PNG at
+`%TEMP%\opencode\fb-icon-preview.png` with `powershell -File tools/make_icon.ps1`.
+The same icon is embedded in the exe, loaded at the DPI-correct small size for
+the tray (and reloaded when Explorer re-adds the tray icon) and set on the
+library window.
+
+The exe uses the Windows GUI subsystem, so a process started without a console
+creates no console window. At startup `main` attaches to the parent console
+when there is one; redirected standard streams keep their handles, and only
+missing ones are bound to the console. The manager calls `FreeConsole` before
+its event loop and before spawning children, so Ctrl+C in a shell that has
+already returned to its prompt cannot stop it; `image` and `video` stay
+attached and still stop on Ctrl+C. A manager or library startup failure when no
+console is attached shows a message box. In PowerShell, a GUI-subsystem program
+is not waited on by plain redirection; pipe its output through a cmdlet such as
+`.\frame_blood.exe --version | Out-Host` to wait for it and set `$LASTEXITCODE`
+(`0` for success, `2` for argument errors). Redirecting to a file works in both
+PowerShell and `cmd.exe`; `cmd.exe` does not wait for a GUI-subsystem program
+interactively, so use `start /wait` or a pipe when its exit status matters.
+
+### Start with Windows
+
+The library window's Options card has a "Start with Windows" switch, off by
+default; its state is read from the registry when the window opens. Turning it
+on writes the `frame-blood` value under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with the quoted full path
+of `frame_blood.exe` and no arguments; turning it off removes that value. The
+registry is the only record: nothing is stored in `settings.json` and the
+manager is not notified or restarted. The switch shows on only when the value
+is a string equal (ignoring case) to the quoted path of the current executable;
+a stale path from another folder, another value type or a malformed value
+shows off. Registry errors are returned to the window; on a failed change the
+switch goes back and a notice shows the error code. An entry disabled in Task
+Manager is still shown as on. To remove the entry by hand, turn the switch off,
+or delete the `frame-blood` value from
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, for example:
+`reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v frame-blood /f`.
+
+`--monitor` applies to both commands and defaults to `all`. Monitors are
+numbered from 1 in a stable order: left to right, then top to bottom, then size
+and device id (on the two-monitor layout here, 1 is the left monitor at
+-2560,0 and 2 is the primary at 0,0). An invalid number prints an error listing
+the monitors that exist with their size and position.
+
+`image` decodes the picture once and scales it once per distinct selected
+monitor size, then uploads one DirectComposition surface per monitor with that
+monitor's centered cover crop. It is intended to show the picture behind the
+desktop icons until Ctrl+C or the console is closed, and exiting is intended
+to restore the desktop. PNG and JPEG are the primary formats (other formats
+from `pkg/image` also decode). Presentation uses one-time WARP D3D11 uploads:
+no GDI painting, swapchain, or per-frame render loop. Failures print a message
+to stderr and exit non-zero; argument errors exit 2.
+
+`video` loops a local regular `.mp4`, `.webm`, `.mkv` or animated `.gif` behind
+the desktop icons until Ctrl+C or the console is closed, muted by default.
+Muted `.mp4`, `.webm` and `.mkv` files use Media Foundation: one playback
+thread owns one source reader and decoder, one D3D11 device, and per monitor a
+video processor with its own cover crop and a two-buffer DirectComposition
+swapchain. Present uses sync interval 0 so one monitor's refresh never delays
+the others, and the shared QPC clock is independent of monitor refresh rates.
+The UI thread only pumps messages and posts startup/error events. libmpv is not
+loaded when Media Foundation plays the file. Animated GIFs go straight to
+libmpv. If Media Foundation cannot open or decode a file, returns no
+hardware-decoded frame, or when `--volume 0..100` enables sound, libmpv is
+used when `libmpv-2.dll` is next to `frame_blood.exe` (currently sound is
+routed to libmpv for volume and sync; Media Foundation never selects an audio
+stream while muted); the libmpv fallback runs on the primary monitor only and
+prints one line when more than one monitor was requested. Otherwise
+frame-blood exits with a message that this format or sound needs libmpv and
+points to this README. URLs, network paths, playlists and other extensions are
+rejected before any window is created. Media Foundation reads the file as a
+byte stream, so it cannot resolve external references or paths. Exiting stops
+the playback thread before destroying the windows, including a bounded join
+while it is reading a sample, and restores the desktop. Explorer restart
+recovery reattaches every window while playing, paused and after the
+long-pause release; destroyed windows are recreated and the player resumed at
+the saved position.
+
+Automatic pause is on by default and works per monitor (the manager's Pause is
+one more pause cause): a covered monitor
+stops presenting and keeps its last frame while the others continue, and a
+monitor which becomes visible again rejoins at the current frame. Decoding
+stops only when every selected monitor is covered, or while the session is
+locked or Windows Battery Saver is active. With Media Foundation, pausing
+stops decoding immediately and keeps the last frame visible. After 30 seconds
+with every monitor covered, the reader and D3D11 device are released and all
+windows are hidden, so the normal Windows wallpaper shows instead of black
+(measured private memory falls to about 40-70 MB after release and near 10 MB
+once the display driver settles; VRAM falls from 107 MB to 0 per target).
+Resume rebuilds at the saved position with paced discard. libmpv keeps its
+loaded player while paused (re-creating it leaked about 120 MB per cycle on
+Windows) and does not release after the 30 second pause. Resume happens after
+about two seconds of clear signals. `--no-pause` disables all detection and
+pause. `image` does not pause.
+
+Display changes while running are debounced, compared with the selected layout
+by monitor id (added, removed, changed), and only added, removed or changed
+targets are updated. A temporary loss of every monitor (sleep) keeps the
+existing layout and player; the program exits only on a real error.
+
+Running `image` or `video` changes the live desktop of the current session.
+
+## License
+
+[GPL-3.0-only](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+for the frame-rust attribution, libmpv notices and prior MIT/Apache-2.0
+notices. Ported desktop and player code carries attribution in `desktop.c`,
+`picture.c`, `mpv.c`, `mf.c` and `target.blood`. Media Foundation is a
+component of Windows; no additional codec binaries are distributed here.
+
+## Requirements
+
+- Windows 10 or 11, x86-64
+- Blood 0.0.25 (pinned in `package.blood`)
+- Clang 16+; native builds also need `lld-link`, MSVC C++ Build Tools and the Windows SDK
+- Muted `.mp4`, `.webm` and `.mkv` video uses Windows Media Foundation and
+  needs no extra DLL. Optional: an LGPL build of `libmpv-2.dll` placed next to
+  `frame_blood.exe` in the repository root (`*.dll` is git-ignored; the DLL is
+  not distributed in this repository) for animated GIF, formats Media
+  Foundation cannot open on this machine, and `--volume` (routed to libmpv):
+  use the copy installed with frame-rust in its `bin` folder, or download a
+  build from [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild),
+  tag `2026-12-19-af46702b05`. Expected SHA-256:
+  `cf0c240d16cb0c0761c700e9f1ba0a93f0722b77e2241b6521c1cd625665d069`.
+  It is LGPL-2.1-or-later and is loaded dynamically at runtime from the
+  executable's own directory with safe DLL search flags only when Media
+  Foundation did not play the file, and is never loaded for muted supported
+  video. `image`, `--version`, `--help` and muted supported video work without
+  it; when a file needs libmpv and the DLL is missing, frame-blood prints a
+  clear error naming libmpv-2.dll and this README.
+- The C shim includes `windows.h`, so Clang needs the Windows SDK and MSVC
+  headers and import libraries in the process environment; a plain shell does
+  not set them, so `blood build` fails to compile the C sources. Start an x64
+  Native Tools or Developer PowerShell for Visual Studio, or call the Visual
+  Studio (or Build Tools) installation's `VC\Auxiliary\Build\vcvars64.bat`, then
+  run `blood check`, `blood lint`, `blood test` and `blood build`.
+
+## Build and test
+
+```powershell
+blood check
+blood lint
+blood test
+blood build
+```
+
+`blood build` writes `frame_blood.exe` to the repository root. Hidden-window
+libmpv pause and Media Foundation probes (play, loop, pause, release, resume,
+stop, fallback, bad-file and multi-monitor one-decoder cases) run when
+`FRAME_BLOOD_TEST_CLIP` names a local short video file; without it the probe
+tests are skipped.
+

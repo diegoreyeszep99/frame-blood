@@ -1,0 +1,328 @@
+﻿// SPDX-License-Identifier: GPL-3.0-only
+// Video/GIF wallpaper command: parse options and validate local files before the C host.
+
+namespace frame_blood
+
+pub const DEFAULT_VOLUME: u32 = 50
+
+@derive(Copy, Eq)
+pub enum MediaPathError {
+    Empty
+    Url
+    NetworkPath
+    UnsupportedFormat
+    Missing
+    NotRegular
+    NotVideo
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind {
+    Gif
+    Video
+    Picture
+}
+
+@derive(Copy, Eq)
+pub enum VideoBackend {
+    MediaFoundation
+    LibMpv
+    Unsupported
+}
+
+/// Initial backend choice and Media Foundation fallback in one pure rule:
+/// muted non-GIF video tries Media Foundation first; GIF, sound (routed to
+/// libmpv for now) and any MF failure need libmpv-2.dll.
+priv fn choose_backend(kind: MediaKind, sound: bool, libmpv_available: bool, mf_failed: bool) -> VideoBackend {
+    if sound {
+        if libmpv_available { .LibMpv } else { .Unsupported }
+    } else if mf_failed || kind == .Gif {
+        if libmpv_available { .LibMpv } else { .Unsupported }
+    } else {
+        .MediaFoundation
+    }
+}
+
+pub fn missing_backend_message(sound: bool) -> str {
+    if sound {
+        "sound playback (--volume) needs libmpv: put libmpv-2.dll next to frame_blood.exe; see README.md"
+    } else {
+        "this video format needs libmpv: put libmpv-2.dll next to frame_blood.exe; see README.md"
+    }
+}
+
+pub struct VideoRequest {
+    pub path: str
+    pub volume: u32
+    pub sound: bool
+    pub pause: bool
+    pub monitor: MonitorChoice
+    pub manager_hwnd: u64
+}
+
+pub fn parse_volume(raw: str) -> Option<u32> {
+    if raw.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        value = value * 10 + (b - 48).to_u64()
+        if value > 100 {
+            return .None
+        }
+    }
+    .Some(value.to_u32())
+}
+
+pub fn parse_video_args(args: [str]) -> Result<VideoRequest, str> {
+    if args.len() == 0 || args[0] != "video" {
+        return .Err("missing path for video")
+    }
+    let path: Option<str> = .None
+    let volume: u32 = DEFAULT_VOLUME
+    let sound = false
+    let pause = true
+    let monitor: MonitorChoice = .All
+    let manager_hwnd: u64 = 0u64
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--no-pause" {
+            pause = false
+            i += 1
+        } else if arg == "--manager-hwnd" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --manager-hwnd")
+            }
+            let raw = args[i + 1].clone()
+            match parse_hwnd_text(raw) {
+                .Some(h) => {
+                    manager_hwnd = h
+                    i += 2
+                }
+                .None => {
+                    return .Err("invalid --manager-hwnd '$raw'")
+                }
+            }
+        } else if arg == "--monitor" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --monitor (use all, primary or a number)")
+            }
+            let raw = args[i + 1].clone()
+            match parse_monitor_choice(raw) {
+                .Some(choice) => monitor = choice,
+                .None => {
+                    return .Err("invalid --monitor '$raw' (use all, primary or a number from 1)")
+                },
+            }
+            i += 2
+        } else if arg == "--volume" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --volume (use an integer from 0 to 100)")
+            }
+            let raw = args[i + 1].clone()
+            match parse_volume(raw) {
+                .Some(v) => {
+                    volume = v
+                    sound = true
+                },
+                .None => {
+                    return .Err("invalid --volume '$raw' (use an integer from 0 to 100)")
+                },
+            }
+            i += 2
+        } else if arg.starts_with("--") {
+            return .Err("unknown video option '$arg'")
+        } else if path is .Some(_) {
+            return .Err("unexpected argument '$arg' for video")
+        } else {
+            if arg.is_empty() {
+                return .Err("missing path for video")
+            }
+            path = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(chosen) = path else { return .Err("missing path for video") }
+    .Ok(VideoRequest { path: chosen, volume, sound, pause, monitor, manager_hwnd })
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+pub fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let start = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if ascii_lower(s.byte(start + i)) != ascii_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn media_extension_ok(path: str) -> bool {
+    ends_with_ci(path, ".mp4") || ends_with_ci(path, ".webm") || ends_with_ci(path, ".mkv") || ends_with_ci(path, ".gif")
+}
+
+priv fn header_matches_str(h: [u8], at: u64, lit: str) -> bool {
+    if at + lit.len() > h.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if h[at + i] != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Known container signatures only: GIF87a/GIF89a, EBML, or an MP4 first box type.
+pub fn media_header_kind(header: [u8]) -> Option<MediaKind> {
+    if header.len() >= 6 && (header_matches_str(header, 0, "GIF87a") || header_matches_str(header, 0, "GIF89a")) {
+        return .Some(.Gif)
+    }
+    if header.len() >= 4 && header[0] == 0x1A && header[1] == 0x45 && header[2] == 0xDF && header[3] == 0xA3 {
+        return .Some(.Video)
+    }
+    if header.len() >= 8 {
+        if header_matches_str(header, 4, "ftyp") || header_matches_str(header, 4, "moov") ||
+            header_matches_str(header, 4, "mdat") || header_matches_str(header, 4, "free") ||
+            header_matches_str(header, 4, "skip") || header_matches_str(header, 4, "wide")
+        {
+            return .Some(.Video)
+        }
+    }
+    .None
+}
+
+pub const MEDIA_HEADER_BYTES: u64 = 16
+
+pub fn validate_media_content(path: str) -> Result<MediaKind, MediaPathError> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => {
+            return .Err(.Missing)
+        }
+    }
+    if stat.kind != .File {
+        return .Err(.NotRegular)
+    }
+    let n = if stat.len < MEDIA_HEADER_BYTES { stat.len } else { MEDIA_HEADER_BYTES }
+    if n == 0 {
+        return .Err(.NotVideo)
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { .. } => {
+            return .Err(.NotRegular)
+        }
+    }
+    let header = std.sys.Fs.read_exact_at(fd, 0, n) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.NotVideo)
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match media_header_kind(header.view_of()) {
+        .Some(kind) => .Ok(kind),
+        .None => .Err(.NotVideo),
+    }
+}
+
+pub fn validate_media_path(path: str) -> Result<(), MediaPathError> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err(.Empty)
+    }
+    if path.contains("://") {
+        return .Err(.Url)
+    }
+    if path.starts_with("\\\\") || path.starts_with("//") {
+        return .Err(.NetworkPath)
+    }
+    if !media_extension_ok(path) {
+        return .Err(.UnsupportedFormat)
+    }
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => {
+            return .Err(.Missing)
+        }
+    }
+    if stat.kind != .File {
+        return .Err(.NotRegular)
+    }
+    .Ok(())
+}
+
+pub fn path_error_message(path: str, err: MediaPathError) -> str {
+    match err {
+        .Empty => "missing video path",
+        .Url => "video path must be a local file, not a URL: '$path'",
+        .NetworkPath => "video path must be a local file, not a network path: '$path'",
+        .UnsupportedFormat => "unsupported video format (use .mp4, .webm, .mkv or .gif): '$path'",
+        .Missing => "video file not found: '$path'",
+        .NotRegular => "video path is not a regular file: '$path'",
+        .NotVideo => "not a supported video file: '$path'",
+    }
+}
+
+/// Loops a video or animated GIF behind the desktop icons until Ctrl+C or console close.
+pub fn show_video(req: VideoRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } {
+    if validate_media_path(req.path) is .Err(err) {
+        let msg = path_error_message(req.path, err)
+        std.sys.Stdio.eprintln("frame-blood: $msg")
+        return 1
+    }
+    let kind = match validate_media_content(req.path) {
+        .Ok(kind) => kind,
+        .Err(err) => {
+            let msg = path_error_message(req.path, err)
+            std.sys.Stdio.eprintln("frame-blood: $msg")
+            return 1
+        },
+    }
+
+    let path_bytes = std.bytes.of_str(req.path)
+    let sound: u32 = if req.sound { 1 } else { 0 }
+    let gif: u32 = if kind == .Gif { 1 } else { 0 }
+    let pause: u32 = if req.pause { 1 } else { 0 }
+    let (monitor_kind, monitor_index) = match req.monitor {
+        .All => (0u32, 0u32),
+        .Primary => (1u32, 0u32),
+        .Number(n) => (2u32, n),
+    }
+    if req.manager_hwnd != 0u64 {
+        if Desktop.set_manager(req.manager_hwnd) == 0 {
+            std.sys.Stdio.eprintln("frame-blood: invalid manager window")
+            return 1
+        }
+    }
+    let message: Vec<u8> = std.Vec.filled(512, 0)
+    let rc = Desktop.run_video(
+        path_bytes.view_of(),
+        req.volume,
+        sound,
+        gif,
+        pause,
+        monitor_kind,
+        monitor_index,
+        mut message.view_of_mut(),
+    )
+    if rc != 0 {
+        let text = c_message(message.view_of())
+        std.sys.Stdio.eprintln("frame-blood: $text")
+        return 1
+    }
+    0
+}
+

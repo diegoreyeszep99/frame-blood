@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Start with Windows: the Win32 service interface and the state logic
+// (on only when the stored value equals our quoted path).
+
+namespace frame_blood
+
+// C side accepts FB_AUTOSTART_MAX_WCHARS (4096) UTF-16 units, whose worst-case
+// UTF-8 is 3 bytes per unit plus the terminating NUL.
+pub const AUTOSTART_BUF_BYTES: u64 = (4096u64 * 3u64) + 1u64
+
+pub service Autostart {
+    fn read(mut out: [u8], mut err: u32) -> i32
+    fn enable() -> i32
+    fn disable() -> i32
+    fn self_path(mut out: [u8]) -> i64
+}
+
+extern service AutostartSys {
+    fn read(mut out: [u8], mut err: u32) -> i32 = "fb_autostart_read"
+    fn enable() -> i32 = "fb_autostart_enable"
+    fn disable() -> i32 = "fb_autostart_disable"
+    fn self_path(mut out: [u8]) -> i64 = "fb_autostart_self_path"
+}
+
+extern service AutostartTestHost {
+    fn begin() -> i32 = "fb_autostart_test_begin"
+    fn end() = "fb_autostart_test_end"
+    fn mode() -> i32 = "fb_autostart_test_mode"
+    fn write_sz(value: [u8], kind: u32, terminated: u32) -> i32 = "fb_autostart_test_write_sz"
+}
+
+// Layers cannot implement an extern service (`layer_service_mismatch`), so the
+// open Autostart service delegates to AutostartSys to allow a test fake.
+pub layer AutostartLive: Autostart needs { AutostartSys } {
+    fn read(mut out: [u8], mut err: u32) -> i32 {
+        AutostartSys.read(mut out, mut err)
+    }
+    fn enable() -> i32 {
+        AutostartSys.enable()
+    }
+    fn disable() -> i32 {
+        AutostartSys.disable()
+    }
+    fn self_path(mut out: [u8]) -> i64 {
+        AutostartSys.self_path(mut out)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutostartState {
+    On
+    Off
+    Failed(u32)
+    NoPath
+}
+
+pub fn autostart_expected(exe_path: str) -> str {
+    let out: str = ""
+    out.push("\"")
+    out.push(exe_path)
+    out.push("\"")
+    out
+}
+
+pub fn autostart_value_matches(stored: str, exe_path: str) -> bool {
+    let expected = autostart_expected(exe_path)
+    if stored.len() != expected.len() {
+        return false
+    }
+    let same = true
+    for i in 0..stored.len() {
+        let a = stored.byte(i)
+        let b = expected.byte(i)
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb {
+            same = false
+        }
+    }
+    same
+}
+
+fn autostart_c_len(buf: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while n < buf.len() && buf[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+/// State from the registry. `read` results below 0 other than -2 and -1 are
+/// treated as off, never as on.
+pub fn autostart_query() -> AutostartState needs { Autostart } {
+    let path_buf: Vec<u8> = std.Vec.filled(AUTOSTART_BUF_BYTES, 0u8)
+    let n = Autostart.self_path(mut path_buf.view_of_mut())
+    if n <= 0i64 {
+        return .NoPath
+    }
+    let exe = std.text.from_utf8_slice(path_buf[0..n.to_u64()]) ?? ""
+    if exe.is_empty() {
+        return .NoPath
+    }
+    let value_buf: Vec<u8> = std.Vec.filled(AUTOSTART_BUF_BYTES, 0u8)
+    let err: u32 = 0u32
+    let got = Autostart.read(mut value_buf.view_of_mut(), mut err)
+    if got == -2i32 {
+        return .Failed(err)
+    }
+    if got != 1i32 {
+        return .Off
+    }
+    let len = autostart_c_len(value_buf.view_of())
+    let stored = std.text.from_utf8_slice(value_buf[0..len]) ?? ""
+    if autostart_value_matches(stored, exe) {
+        .On
+    } else {
+        .Off
+    }
+}
+
+pub fn autostart_set(on: bool) -> Result<(), u32> needs { Autostart } {
+    let code = if on { Autostart.enable() } else { Autostart.disable() }
+    if code == 0i32 {
+        .Ok(())
+    } else {
+        .Err(code.to_u32())
+    }
+}

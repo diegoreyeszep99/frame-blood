@@ -1,0 +1,62 @@
+namespace frame_blood
+
+test "image command reports a missing file and exits non-zero" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        assert run(["image", "missing.png"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: cannot read image 'missing.png'\n"
+    }
+}
+
+test "image command reports a corrupt file and exits non-zero" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        let bad: Vec<u8> = [1, 2, 3, 4]
+        std.sys.Fs.write("bad.png", bad)?
+        assert run(["image", "bad.png"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: cannot decode image 'bad.png'\n"
+    }
+}
+
+test "image command rejects an empty path" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        assert run(["image", ""])? == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "oversized image has its own error message" {
+    provide { std.sys.Stdio.Capture } {
+        report_image_error("big.png", .TooLarge)
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: image 'big.png' is too large\n"
+    }
+}
+
+test "image option parsing accepts monitor choices and rejects bad values" {
+    match parse_image_args(["image", "picture.png", "--monitor", "all"]) {
+        .Ok(req) => assert req.monitor == .All,
+        .Err(_) => assert false,
+    }
+    match parse_image_args(["image", "--monitor", "1", "picture.png"]) {
+        .Ok(req) => assert req.monitor == .Number(1),
+        .Err(_) => assert false,
+    }
+    match parse_image_args(["image", "picture.png", "--monitor", "0"]) {
+        .Ok(req) => assert req.monitor == .Number(0),
+        .Err(_) => assert false,
+    }
+    match parse_image_args(["image", "picture.png", "--monitor", "left"]) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg == "invalid --monitor 'left' (use all, primary or a number from 1)",
+    }
+}
+
+test "composition uploads a small image on a hidden unparented window" {
+    provide { Desktop } {
+        let pixels: Vec<u8> = std.Vec.filled(64, 128)
+        let message: Vec<u8> = std.Vec.filled(256, 0)
+        let rc = Desktop.test_composition(pixels.view_of(), 4, 4, mut message.view_of_mut())
+        assert rc == 0
+        assert c_message(message.view_of()) == ""
+    }
+}

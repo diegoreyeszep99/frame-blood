@@ -1,0 +1,202 @@
+namespace frame_blood
+
+// Hidden-window Media Foundation probes with the reference clip.
+// Set FRAME_BLOOD_TEST_CLIP to a local video file; the test is skipped otherwise.
+test "hidden window Media Foundation probe plays, loops, pauses, releases and resumes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Desktop } {
+        let clip = std.sys.Env.var("FRAME_BLOOD_TEST_CLIP")
+        if clip is .Some(candidate) {
+            let present = std.sys.Fs.exists(candidate) catch {
+                std.sys.IoError { .. } => false
+            }
+            if present {
+                let bytes = std.bytes.of_str(candidate)
+                let report: Vec<u8> = std.Vec.filled(512, 0)
+                let message: Vec<u8> = std.Vec.filled(512, 0)
+                let rc = Desktop.test_mf(bytes.view_of(), mut report.view_of_mut(), mut message.view_of_mut())
+                assert rc == 0
+                let text = c_message(report.view_of())
+                assert text.contains("mf=ok")
+                assert text.contains("wraps=")
+                assert text.contains("release_ms=")
+                assert text.contains("resume_ms=")
+                assert text.contains("stop_ms=")
+                assert text.contains("recovery=yes")
+            } else {
+                assert !present
+            }
+        } else {
+            assert clip is .None
+        }
+    }
+}
+
+test "hidden window Media Foundation multi-monitor probe shares one decoder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Desktop } {
+        let clip = std.sys.Env.var("FRAME_BLOOD_TEST_CLIP")
+        if clip is .Some(candidate) {
+            let present = std.sys.Fs.exists(candidate) catch {
+                std.sys.IoError { .. } => false
+            }
+            if present {
+                let bytes = std.bytes.of_str(candidate)
+                let report: Vec<u8> = std.Vec.filled(1024, 0)
+                let message: Vec<u8> = std.Vec.filled(512, 0)
+                let rc = Desktop.test_mf_multi(
+                    bytes.view_of(), mut report.view_of_mut(), mut message.view_of_mut())
+                assert rc == 0
+                let text = c_message(report.view_of())
+                assert text.contains("multi=ok")
+                assert text.contains("crop1=yes")
+                assert text.contains("crop2=yes")
+                assert text.contains("failure=local")
+                assert text.contains("pending=yes")
+                assert text.contains("covered=yes")
+                assert text.contains("rejoin=yes")
+                assert text.contains("released=yes")
+                assert text.contains("resumed=yes")
+                assert text.contains("added=yes")
+                assert text.contains("removed=yes")
+                assert text.contains("stops=ok")
+            } else {
+                assert !present
+            }
+        } else {
+            assert clip is .None
+        }
+    }
+}
+
+test "hidden window Media Foundation edge probes bound resume past end, empty frames and stale events" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Desktop } {
+        let clip = std.sys.Env.var("FRAME_BLOOD_TEST_CLIP")
+        if clip is .Some(candidate) {
+            let present = std.sys.Fs.exists(candidate) catch {
+                std.sys.IoError { .. } => false
+            }
+            if present {
+                let bytes = std.bytes.of_str(candidate)
+
+                let past_report: Vec<u8> = std.Vec.filled(512, 0)
+                let past_err: Vec<u8> = std.Vec.filled(512, 0)
+                let past_rc = Desktop.test_mf_resume_past_end(
+                    bytes.view_of(), mut past_report.view_of_mut(), mut past_err.view_of_mut())
+                assert past_rc == 0
+                let past_text = c_message(past_report.view_of())
+                assert past_text.contains("past_end_ok=yes")
+
+                let empty_report: Vec<u8> = std.Vec.filled(512, 0)
+                let empty_err: Vec<u8> = std.Vec.filled(512, 0)
+                let empty_rc = Desktop.test_mf_no_frames(
+                    bytes.view_of(), mut empty_report.view_of_mut(), mut empty_err.view_of_mut())
+                assert empty_rc == 0
+                let empty_text = c_message(empty_report.view_of())
+                assert empty_text.contains("noframes=failed")
+                assert empty_text.contains("err_present=yes")
+
+                let stale_report: Vec<u8> = std.Vec.filled(512, 0)
+                let stale_err: Vec<u8> = std.Vec.filled(512, 0)
+                let stale_rc = Desktop.test_mf_stale(
+                    bytes.view_of(), mut stale_report.view_of_mut(), mut stale_err.view_of_mut())
+                assert stale_rc == 0
+                let stale_text = c_message(stale_report.view_of())
+                assert stale_text.contains("stale=ok")
+                assert stale_text.contains("stale_ignored=")
+                assert stale_text.contains("resumed_frames=")
+            } else {
+                assert !present
+            }
+        } else {
+            assert clip is .None
+        }
+    }
+}
+
+test "hidden window Media Foundation and fallback handle bad files cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Desktop } {
+        let clip = std.sys.Env.var("FRAME_BLOOD_TEST_CLIP")
+        if clip is .Some(candidate) {
+            let present = std.sys.Fs.exists(candidate) catch {
+                std.sys.IoError { .. } => false
+            }
+            if present {
+                let dir = std.r#test.TempDir.with_prefix("fbprobe")?
+                // The test runner removes its per-test temp root; keep consumes the linear handle early.
+                let base = std.r#test.TempDir.keep(move dir)
+
+                let corrupt_path = std.path.join(base, "corrupt.mp4")
+                let corrupt: Vec<u8> = [
+                    0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0,
+                    105, 115, 111, 109, 105, 115, 111, 50, 97, 118, 99, 49, 0, 0, 0, 8,
+                    102, 114, 101, 101, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                ]
+                std.sys.Fs.write(corrupt_path, corrupt)?
+                let corrupt_report: Vec<u8> = std.Vec.filled(512, 0)
+                let corrupt_msg: Vec<u8> = std.Vec.filled(512, 0)
+                let rc = Desktop.test_mf_file(
+                    std.bytes.of_str(corrupt_path).view_of(),
+                    0,
+                    mut corrupt_report.view_of_mut(),
+                    mut corrupt_msg.view_of_mut(),
+                )
+                assert rc == 0
+                let corrupt_text = c_message(corrupt_report.view_of())
+                assert corrupt_text.contains("file=clean")
+                assert corrupt_text.contains("mf=failed")
+                assert corrupt_text.contains("mf_err=yes")
+                assert corrupt_text.contains("backend_no_dll=0")
+                assert corrupt_text.contains("message=ok")
+
+                let truncated_path = std.path.join(base, "truncated.mp4")
+                let whole = std.sys.Fs.read(candidate)?
+                let total = whole.len()
+                let cut = if total > 4096 { 4096u64 } else { total / 2 }
+                std.sys.Fs.write(truncated_path, whole.slice(0, cut))?
+                let truncated_report: Vec<u8> = std.Vec.filled(512, 0)
+                let truncated_msg: Vec<u8> = std.Vec.filled(512, 0)
+                let rc2 = Desktop.test_mf_file(
+                    std.bytes.of_str(truncated_path).view_of(),
+                    0,
+                    mut truncated_report.view_of_mut(),
+                    mut truncated_msg.view_of_mut(),
+                )
+                assert rc2 == 0
+                let truncated_text = c_message(truncated_report.view_of())
+                assert truncated_text.contains("file=clean")
+                assert truncated_text.contains("mf_failed_clean=yes")
+                assert truncated_text.contains("backend_no_dll=0")
+
+                let gif_path = std.path.join(base, "anim.gif")
+                let gif: Vec<u8> = [
+                    71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0, 0, 0, 0,
+                    255, 255, 255, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68,
+                    1, 0, 59,
+                ]
+                std.sys.Fs.write(gif_path, gif)?
+                let gif_report: Vec<u8> = std.Vec.filled(512, 0)
+                let gif_msg: Vec<u8> = std.Vec.filled(512, 0)
+                let rc3 = Desktop.test_mf_file(
+                    std.bytes.of_str(gif_path).view_of(),
+                    1,
+                    mut gif_report.view_of_mut(),
+                    mut gif_msg.view_of_mut(),
+                )
+                assert rc3 == 0
+                let gif_text = c_message(gif_report.view_of())
+                assert gif_text.contains("file=clean")
+                assert gif_text.contains("mf=failed")
+                assert gif_text.contains("backend_no_dll=0")
+                if gif_text.contains("mpv_present=yes") {
+                    assert gif_text.contains("backend_start=2")
+                    assert gif_text.contains("mpv_played=yes")
+                } else {
+                    assert gif_text.contains("backend_start=0")
+                }
+            } else {
+                assert !present
+            }
+        } else {
+            assert clip is .None
+        }
+    }
+}

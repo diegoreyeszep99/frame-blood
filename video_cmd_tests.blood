@@ -1,0 +1,319 @@
+namespace frame_blood
+
+priv fn video_error(args: [str]) -> str {
+    match parse_video_args(args) {
+        .Ok(req) => {
+            let _ = req
+            ""
+        },
+        .Err(msg) => msg,
+    }
+}
+
+test "video defaults to muted with volume 50 and automatic pause on" {
+    match parse_video_args(["video", "clip.mp4"]) {
+        .Ok(req) => {
+            assert req.path == "clip.mp4"
+            assert req.volume == 50
+            assert !req.sound
+            assert req.pause
+            assert req.monitor == .All
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "video --monitor accepts all, primary and numbers in any position" {
+    match parse_video_args(["video", "clip.mp4", "--monitor", "primary"]) {
+        .Ok(req) => assert req.monitor == .Primary,
+        .Err(_) => assert false,
+    }
+    match parse_video_args(["video", "--monitor", "all", "clip.mp4", "--monitor", "2"]) {
+        .Ok(req) => {
+            assert req.path == "clip.mp4"
+            assert req.monitor == .Number(2)
+        },
+        .Err(_) => assert false,
+    }
+    assert video_error(["video", "clip.mp4", "--monitor", "left"]) == "invalid --monitor 'left' (use all, primary or a number from 1)"
+    assert video_error(["video", "clip.mp4", "--monitor"]) == "missing value for --monitor (use all, primary or a number)"
+}
+
+test "video --no-pause disables automatic pause in any position" {
+    match parse_video_args(["video", "clip.mp4", "--no-pause"]) {
+        .Ok(req) => {
+            assert req.path == "clip.mp4"
+            assert !req.pause
+            assert !req.sound
+            assert req.volume == 50
+        },
+        .Err(_) => assert false,
+    }
+    match parse_video_args(["video", "--no-pause", "clip.mp4", "--volume", "20"]) {
+        .Ok(req) => {
+            assert req.path == "clip.mp4"
+            assert !req.pause
+            assert req.sound
+            assert req.volume == 20
+        },
+        .Err(_) => assert false,
+    }
+    assert video_error(["video", "clip.mp4", "--no-pause=1"]) == "unknown video option '--no-pause=1'"
+}
+
+test "video --volume accepts the inclusive 0 to 100 range" {
+    match parse_video_args(["video", "clip.mp4", "--volume", "0"]) {
+        .Ok(req) => {
+            assert req.volume == 0
+            assert req.sound
+        },
+        .Err(_) => assert false,
+    }
+    match parse_video_args(["video", "clip.mp4", "--volume", "100"]) {
+        .Ok(req) => {
+            assert req.volume == 100
+            assert req.sound
+        },
+        .Err(_) => assert false,
+    }
+    match parse_video_args(["video", "--volume", "55", "clip.webm"]) {
+        .Ok(req) => {
+            assert req.path == "clip.webm"
+            assert req.volume == 55
+            assert req.sound
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "video rejects bad --volume values with a clear message" {
+    assert video_error(["video", "clip.mp4", "--volume", "101"]) == "invalid --volume '101' (use an integer from 0 to 100)"
+    assert video_error(["video", "clip.mp4", "--volume", "-1"]) == "invalid --volume '-1' (use an integer from 0 to 100)"
+    assert video_error(["video", "clip.mp4", "--volume", "abc"]) == "invalid --volume 'abc' (use an integer from 0 to 100)"
+    assert video_error(["video", "clip.mp4", "--volume", "50.5"]) == "invalid --volume '50.5' (use an integer from 0 to 100)"
+    assert video_error(["video", "clip.mp4", "--volume"]) == "missing value for --volume (use an integer from 0 to 100)"
+}
+
+test "video rejects missing paths, extra paths and unknown options" {
+    assert video_error(["video"]) == "missing path for video"
+    assert video_error(["video", "--volume", "60"]) == "missing path for video"
+    assert video_error(["video", ""]) == "missing path for video"
+    assert video_error(["video", "a.mp4", "b.mp4"]) == "unexpected argument 'b.mp4' for video"
+    assert video_error(["video", "--bogus", "a.mp4"]) == "unknown video option '--bogus'"
+}
+
+test "media path accepts local regular video files with allowed extensions" {
+    provide { std.sys.MemFs } {
+        let data: Vec<u8> = [0, 1, 2]
+        std.sys.Fs.write("clip.mp4", data)?
+        let upper: Vec<u8> = [0, 1, 2]
+        std.sys.Fs.write("CLIP.MKV", upper)?
+        let gif: Vec<u8> = [0, 1, 2]
+        std.sys.Fs.write("anim.gif", gif)?
+        let webm: Vec<u8> = [0, 1, 2]
+        std.sys.Fs.write("clip.webm", webm)?
+        assert validate_media_path("clip.mp4").is_ok()
+        assert validate_media_path("CLIP.MKV").is_ok()
+        assert validate_media_path("anim.gif").is_ok()
+        assert validate_media_path("clip.webm").is_ok()
+    }
+}
+
+test "media path rejects URLs, network paths, wrong extensions and missing files" {
+    provide { std.sys.MemFs } {
+        assert validate_media_path("") is .Err(.Empty)
+        assert validate_media_path("https://example.com/a.mp4") is .Err(.Url)
+        assert validate_media_path("\\\\server\\share\\a.mp4") is .Err(.NetworkPath)
+        assert validate_media_path("playlist.m3u") is .Err(.UnsupportedFormat)
+        assert validate_media_path("missing.mp4") is .Err(.Missing)
+    }
+}
+
+test "media path rejects directories even with a video extension" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("folder.mp4")?
+        assert validate_media_path("folder.mp4") is .Err(.NotRegular)
+    }
+}
+
+priv fn mp4_kind(kind: str) -> Option<MediaKind> {
+    let out: Vec<u8> = [0, 0, 0, 24]
+    for i in 0..kind.len() {
+        out.push(kind.byte(i))
+    }
+    media_header_kind(out.view_of())
+}
+
+test "video header accepts gif, ebml and mp4 box signatures" {
+    let gif87: Vec<u8> = [71, 73, 70, 56, 55, 97]
+    let gif89: Vec<u8> = [71, 73, 70, 56, 57, 97]
+    let ebml: Vec<u8> = [26, 69, 223, 163]
+    assert media_header_kind(gif87.view_of()) == .Some(.Gif)
+    assert media_header_kind(gif89.view_of()) == .Some(.Gif)
+    assert media_header_kind(ebml.view_of()) == .Some(.Video)
+    assert mp4_kind("ftyp") == .Some(.Video)
+    assert mp4_kind("moov") == .Some(.Video)
+    assert mp4_kind("mdat") == .Some(.Video)
+    assert mp4_kind("free") == .Some(.Video)
+    assert mp4_kind("skip") == .Some(.Video)
+    assert mp4_kind("wide") == .Some(.Video)
+}
+
+test "video header rejects playlists, text, empty and short headers" {
+    let m3u = std.bytes.of_str("#EXTM3U\nclip.mp4\n")
+    let text = std.bytes.of_str("hello world")
+    let empty: Vec<u8> = []
+    let short_gif: Vec<u8> = [71, 73, 70, 56]
+    let short_mp4 = std.bytes.of_str("xxxxfty")
+    assert media_header_kind(m3u.view_of()) == .None
+    assert media_header_kind(text.view_of()) == .None
+    assert media_header_kind(empty.view_of()) == .None
+    assert media_header_kind(short_gif.view_of()) == .None
+    assert media_header_kind(short_mp4.view_of()) == .None
+}
+
+test "media content accepts any known signature under any allowed extension" {
+    provide { std.sys.MemFs } {
+        let gif: Vec<u8> = [71, 73, 70, 56, 57, 97]
+        let ebml: Vec<u8> = [26, 69, 223, 163]
+        let mp4: Vec<u8> = [0, 0, 0, 24, 102, 116, 121, 112]
+        std.sys.Fs.write("anim.mp4", gif)?
+        std.sys.Fs.write("clip.gif", ebml)?
+        std.sys.Fs.write("movie.mkv", mp4)?
+        assert validate_media_content("anim.mp4").is_ok()
+        assert validate_media_content("clip.gif").is_ok()
+        assert validate_media_content("movie.mkv").is_ok()
+    }
+}
+
+test "media header kind separates gif from video containers" {
+    let gif: Vec<u8> = [71, 73, 70, 56, 57, 97]
+    let ebml: Vec<u8> = [26, 69, 223, 163]
+    let mp4: Vec<u8> = [0, 0, 0, 24, 102, 116, 121, 112]
+    let m3u = std.bytes.of_str("#EXTM3U\nclip.mp4\n")
+    assert media_header_kind(gif.view_of()) == .Some(.Gif)
+    assert media_header_kind(ebml.view_of()) == .Some(.Video)
+    assert media_header_kind(mp4.view_of()) == .Some(.Video)
+    assert media_header_kind(m3u.view_of()) == .None
+}
+
+test "media content reports gif and video kinds" {
+    provide { std.sys.MemFs } {
+        let gif: Vec<u8> = [71, 73, 70, 56, 57, 97]
+        let ebml: Vec<u8> = [26, 69, 223, 163]
+        std.sys.Fs.write("anim.gif", gif)?
+        std.sys.Fs.write("clip.webm", ebml)?
+        assert validate_media_content("anim.gif") == .Ok(.Gif)
+        assert validate_media_content("clip.webm") == .Ok(.Video)
+    }
+}
+
+test "player selection uses Media Foundation only for muted video" {
+    assert choose_backend(.Video, false, false, false) == .MediaFoundation
+    assert choose_backend(.Video, false, true, false) == .MediaFoundation
+    assert choose_backend(.Gif, false, true, false) == .LibMpv
+    assert choose_backend(.Gif, false, false, false) == .Unsupported
+    assert choose_backend(.Gif, false, true, true) == .LibMpv
+    assert choose_backend(.Gif, false, false, true) == .Unsupported
+    assert choose_backend(.Video, true, true, false) == .LibMpv
+    assert choose_backend(.Video, true, false, false) == .Unsupported
+    assert choose_backend(.Video, false, true, true) == .LibMpv
+    assert choose_backend(.Video, false, false, true) == .Unsupported
+    assert choose_backend(.Video, true, false, true) == .Unsupported
+}
+
+test "missing libmpv messages name libmpv and the README" {
+    assert missing_backend_message(false).contains("needs libmpv")
+    assert missing_backend_message(false).contains("README.md")
+    assert missing_backend_message(true).contains("needs libmpv")
+    assert missing_backend_message(true).contains("README.md")
+}
+
+test "media content rejects m3u, text, empty and short files" {
+    provide { std.sys.MemFs } {
+        let m3u = std.bytes.of_str("#EXTM3U\nclip.mp4\n")
+        std.sys.Fs.write("playlist.mp4", m3u)?
+        let text = std.bytes.of_str("plain text file")
+        std.sys.Fs.write("text.mp4", text)?
+        let empty: Vec<u8> = []
+        std.sys.Fs.write("empty.mp4", empty)?
+        let short: Vec<u8> = [71, 73, 70, 56]
+        std.sys.Fs.write("short.gif", short)?
+        assert validate_media_content("playlist.mp4") is .Err(.NotVideo)
+        assert validate_media_content("text.mp4") is .Err(.NotVideo)
+        assert validate_media_content("empty.mp4") is .Err(.NotVideo)
+        assert validate_media_content("short.gif") is .Err(.NotVideo)
+    }
+}
+
+test "media path error messages name the path and the problem" {
+    assert path_error_message("clip.mp4", .Missing) == "video file not found: 'clip.mp4'"
+    assert path_error_message("https://x/a.mp4", .Url) == "video path must be a local file, not a URL: 'https://x/a.mp4'"
+    assert path_error_message("a.m3u", .UnsupportedFormat) == "unsupported video format (use .mp4, .webm, .mkv or .gif): 'a.m3u'"
+    assert path_error_message("folder.mp4", .NotRegular) == "video path is not a regular file: 'folder.mp4'"
+    assert path_error_message("fake.mp4", .NotVideo) == "not a supported video file: 'fake.mp4'"
+}
+
+test "video command rejects a disguised m3u before opening a window" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        let m3u = std.bytes.of_str("#EXTM3U\n#EXTINF:1,clip\nclip.mp4\n")
+        std.sys.Fs.write("fake.mp4", m3u)?
+        assert run(["video", "fake.mp4"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: not a supported video file: 'fake.mp4'\n"
+    }
+}
+
+test "video command rejects plain text before opening a window" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        let text = std.bytes.of_str("hello world")
+        std.sys.Fs.write("text.mp4", text)?
+        assert run(["video", "text.mp4"])? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: not a supported video file: 'text.mp4'\n"
+    }
+}
+
+test "video command rejects an empty file before opening a window" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        let empty: Vec<u8> = []
+        std.sys.Fs.write("empty.mp4", empty)?
+        assert run(["video", "empty.mp4"])? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: not a supported video file: 'empty.mp4'\n"
+    }
+}
+
+test "video command rejects a file shorter than its signature before opening a window" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        let short: Vec<u8> = [71, 73, 70, 56]
+        std.sys.Fs.write("short.gif", short)?
+        assert run(["video", "short.gif"])? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: not a supported video file: 'short.gif'\n"
+    }
+}
+
+test "video command reports a missing file before opening a window" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        assert run(["video", "missing.mp4"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: video file not found: 'missing.mp4'\n"
+    }
+}
+
+test "video command rejects a playlist extension before opening a window" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+        assert run(["video", "list.m3u"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: unsupported video format (use .mp4, .webm, .mkv or .gif): 'list.m3u'\n"
+    }
+}
+
+test "missing libmpv DLL reports the file name and README pointer" {
+    provide { Desktop } {
+        let message: Vec<u8> = std.Vec.filled(256, 0)
+        let rc = Desktop.test_missing_dll(mut message.view_of_mut())
+        assert rc != 0
+        let text = c_message(message.view_of())
+        assert text.contains("libmpv-2.dll")
+        assert text.contains("README.md")
+    }
+}
