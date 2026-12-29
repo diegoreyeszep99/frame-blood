@@ -1,0 +1,159 @@
+﻿namespace frame_blood
+
+priv fn parse_ok(text: str) -> Settings {
+    match parse_settings(text) {
+        .Ok(s) => s,
+        .Err(_) => default_settings(),
+    }
+}
+
+priv fn args_eq(a: Vec<str>, b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn temp_text(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(path, 65536) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    raw.to_str() catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+test "default settings and JSON round trip" {
+    let d = default_settings()
+    assert d.version == 1u64
+    assert d.wallpaper == ""
+    assert d.monitor == .All
+    assert d.volume == 50u32
+    assert d.muted
+    assert d.auto_pause
+    let json = serialize_settings(d)
+    match parse_settings(json) {
+        .Ok(s) => {
+            assert s.version == 1u64
+            assert s.wallpaper == ""
+            assert s.monitor == .All
+            assert s.volume == 50u32
+            assert s.muted && s.auto_pause
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "unknown fields are skipped and defaults fill missing optional fields" {
+    let s = parse_ok("{\"version\":1,\"wallpaper\":\"C:\\\\pics\\\\a.png\",\"future\":{\"x\":[1,2,3]},\"monitor\":\"primary\"}")
+    assert s.wallpaper == "C:\\pics\\a.png"
+    assert s.monitor == .Primary
+    assert s.volume == 50u32
+    assert s.muted
+    assert s.auto_pause
+}
+
+test "corrupt JSON, wrong version, bad monitor and bad volume are rejected" {
+    assert parse_settings("{nope") is .Err(.BadJson)
+    assert parse_settings("{\"version\":2}") is .Err(.UnsupportedVersion)
+    assert parse_settings("{\"version\":1,\"monitor\":\"left\"}") is .Err(.InvalidMonitor)
+    assert parse_settings("{\"version\":1,\"volume\":101}") is .Err(.InvalidVolume)
+    assert parse_settings("{\"version\":1,\"wallpaper\":\"https://x/a.png\"}") is .Err(.InvalidWallpaper)
+}
+
+test "serialize writes monitor choice and volume" {
+    let s = Settings {
+        version: 1u64
+        wallpaper: "C:\\videos\\clip.mp4"
+        monitor: .Number(2)
+        volume: 75u32
+        muted: false
+        auto_pause: false
+    }
+    let json = serialize_settings(s)
+    assert json.contains("\"monitor\":\"2\"")
+    assert json.contains("\"volume\":75")
+    assert json.contains("\"muted\":false")
+    assert json.contains("\"auto_pause\":false")
+    let back = parse_ok(json)
+    assert back.monitor == .Number(2)
+    assert back.volume == 75u32
+    assert !back.muted && !back.auto_pause
+}
+
+test "restart decision backs off, resets after a long run and gives up after repeated quick failures" {
+    assert decide_restart(true, 0u64, 0u32) is .Ignore
+    assert decide_restart(false, 0u64, 0u32) is .Restart { quick_failures: 1u32, delay_ms: 1000u64 }
+    assert decide_restart(false, 10u64, 1u32) is .Restart { quick_failures: 2u32, delay_ms: 2000u64 }
+    assert decide_restart(false, 10u64, 2u32) is .Restart { quick_failures: 3u32, delay_ms: 4000u64 }
+    assert decide_restart(false, 10u64, 3u32) is .GiveUp
+    assert decide_restart(false, QUICK_FAILURE_MS, 3u32) is .Restart { quick_failures: 0u32, delay_ms: 1000u64 }
+}
+
+test "Windows argument quoting handles spaces, quotes and trailing backslashes" {
+    assert quote_arg("plain") == "plain"
+    assert quote_arg("") == "\"\""
+    assert quote_arg("a b") == "\"a b\""
+    assert quote_arg("C:\\My Videos\\a.mp4") == "\"C:\\My Videos\\a.mp4\""
+    assert quote_arg("C:\\a b\\") == "\"C:\\a b\\\\\""
+    assert quote_arg("say \"hi\"") == "\"say \\\"hi\\\"\""
+}
+
+test "child arguments select image or video and forward settings" {
+    let img = child_args("C:\\pics\\a.png", .All, 50u32, true, true, 123u64)
+    assert args_eq(img, ["image", "C:\\pics\\a.png", "--manager-hwnd", "123"])
+    let vid = child_args("C:\\vids\\b.mp4", .Number(2), 80u32, false, false, 9u64)
+    assert args_eq(vid, ["video", "C:\\vids\\b.mp4", "--monitor", "2", "--volume", "80", "--no-pause", "--manager-hwnd", "9"])
+    let muted = child_args("C:\\vids\\b.webm", .Primary, 80u32, true, true, 9u64)
+    assert args_eq(muted, ["video", "C:\\vids\\b.webm", "--monitor", "primary", "--manager-hwnd", "9"])
+    let line = command_line("C:\\Program Files\\fb.exe", img)
+    assert line == "\"C:\\Program Files\\fb.exe\" image C:\\pics\\a.png --manager-hwnd 123"
+    assert is_internal_child_args(["--manager-hwnd", "5"])
+    assert !is_internal_child_args(["image", "a.png"])
+}
+
+test "wallpaper name and failure reason come from paths and logs" {
+    assert wallpaper_name("C:\\pics\\a.png") == "a.png"
+    assert wallpaper_name("C:/pics/a b.png") == "a b.png"
+    assert wallpaper_name("") == ""
+    assert failure_reason("line one\nframe-blood: video file not found: 'x'\n") == "video file not found: 'x'"
+    assert failure_reason("  plain error  \n\n") == "plain error"
+    assert failure_reason("") == ""
+}
+
+test "settings file missing uses defaults, corrupt is backed up, unknown fields and missing wallpaper validate" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-manager-settings")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("settings.json")?
+        let missing = load_settings_at(path)
+        assert missing.status == .MissingFile
+        assert missing.settings.wallpaper == ""
+        assert save_settings_at(path, default_settings()).is_ok()
+        assert load_settings_at(path).status == .Loaded
+        let bad_text = "{not json"
+        std.sys.write_text(path, bad_text)?
+        let corrupt = load_settings_at(path)
+        assert corrupt.status == .CorruptBackedUp
+        assert corrupt.settings.wallpaper == ""
+        let bak_text = temp_text("$path.bak")
+        assert bak_text == bad_text
+        assert parse_settings(temp_text(path)).is_ok()
+        let picture = td.join("gone.png")?
+        let stored = Settings { version: 1u64, wallpaper: picture.clone(), monitor: .All, volume: 50u32, muted: true, auto_pause: true }
+        assert save_settings_at(path, stored).is_ok()
+        let loaded = load_settings_at(path)
+        assert loaded.status == .Loaded
+        assert loaded.settings.wallpaper == picture
+        assert wallpaper_state(loaded.settings) == .Missing
+        std.sys.write_text(picture, "data")?
+        assert wallpaper_state(loaded.settings) == .Present
+        assert wallpaper_state(default_settings()) == .None
+    }
+}
+

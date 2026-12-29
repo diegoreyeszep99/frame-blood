@@ -1,0 +1,1107 @@
+﻿// SPDX-License-Identifier: GPL-3.0-only
+// Manager settings, launch arguments, restart policy and supervision state.
+// Pure decisions live here; Win32 tray/process work is in manager_host.c.
+
+namespace frame_blood
+
+pub const SCHEMA_VERSION: u64 = 1u64
+pub const SETTINGS_MAX_BYTES: u64 = 65536u64
+pub const QUICK_FAILURE_MS: u64 = 30000u64
+pub const MAX_QUICK_FAILURES: u32 = 4u32
+pub const RESTART_BASE_MS: u64 = 1000u64
+pub const READY_TIMEOUT_MS: u64 = 15000u64
+pub const QUIT_TIMEOUT_MS: u64 = 4000u64
+pub const SINGLE_INSTANCE_NAME: str = "Local\\frame-blood-manager"
+
+@derive(Copy, Eq, Show)
+pub enum SettingsError {
+    BadJson
+    UnsupportedVersion
+    InvalidMonitor
+    InvalidVolume
+    InvalidWallpaper
+}
+
+/// One JSON object in settings.json. Unknown fields are skipped by std.Json.
+@derive(std.Json)
+pub struct SettingsFile {
+    pub version: u64 = 1u64
+    pub wallpaper: str = ""
+    pub monitor: str = "all"
+    pub volume: u64 = 50u64
+    pub muted: bool = true
+    pub auto_pause: bool = true
+}
+
+@derive(Eq)
+pub struct Settings {
+    pub version: u64
+    pub wallpaper: str
+    pub monitor: MonitorChoice
+    pub volume: u32
+    pub muted: bool
+    pub auto_pause: bool
+}
+
+pub fn default_settings() -> Settings {
+    Settings {
+        version: SCHEMA_VERSION
+        wallpaper: ""
+        monitor: .All
+        volume: DEFAULT_VOLUME
+        muted: true
+        auto_pause: true
+    }
+}
+
+pub fn monitor_text(choice: MonitorChoice) -> str {
+    match choice {
+        .All => "all",
+        .Primary => "primary",
+        .Number(n) => "${n}",
+    }
+}
+
+pub fn wallpaper_path_syntax_ok(path: str) -> bool {
+    if path.is_empty() {
+        return true
+    }
+    if path.contains("://") || path.starts_with("\\\\") || path.starts_with("//") {
+        return false
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_settings(text: str) -> Result<Settings, SettingsError> {
+    let file = std.json.decode<SettingsFile>(text) catch {
+        std.json.Bad { .. } => return .Err(.BadJson)
+    }
+    if file.version != SCHEMA_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    let .Some(monitor) = parse_monitor_choice(file.monitor) else {
+        return .Err(.InvalidMonitor)
+    }
+    if file.volume > 100u64 {
+        return .Err(.InvalidVolume)
+    }
+    if !wallpaper_path_syntax_ok(file.wallpaper) {
+        return .Err(.InvalidWallpaper)
+    }
+    .Ok(Settings {
+        version: file.version
+        wallpaper: file.wallpaper
+        monitor
+        volume: file.volume.to_u32()
+        muted: file.muted
+        auto_pause: file.auto_pause
+    })
+}
+
+pub fn serialize_settings(s: Settings) -> str {
+    let file = SettingsFile {
+        version: s.version
+        wallpaper: s.wallpaper.clone()
+        monitor: monitor_text(s.monitor)
+        volume: s.volume.to_u64()
+        muted: s.muted
+        auto_pause: s.auto_pause
+    }
+    std.json.encode(file)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsLoadStatus {
+    Loaded
+    MissingFile
+    CorruptBackedUp
+}
+
+pub struct LoadedSettings {
+    pub settings: Settings
+    pub status: SettingsLoadStatus
+}
+
+
+pub fn save_settings_at(path: str, s: Settings) -> Result<(), str> needs { std.sys.Fs } {
+    ensure_parent_dir(path)
+    let text = serialize_settings(s)
+    let bytes: [u8] = text
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { .. } => return .Err("could not write settings")
+    }
+    .Ok(())
+}
+
+fn corrupt_defaults(path: str) -> LoadedSettings needs { std.sys.Fs } {
+    let backup = "$path.bak"
+    let _ = std.sys.Fs.copy_file(path, backup) catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let defaults = default_settings()
+    let _ = save_settings_at(path, defaults)
+    LoadedSettings { settings: defaults, status: .CorruptBackedUp }
+}
+
+pub fn load_settings_at(path: str) -> LoadedSettings needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => {
+            return LoadedSettings { settings: default_settings(), status: .MissingFile }
+        }
+    }
+    if stat.kind != .File {
+        return LoadedSettings { settings: default_settings(), status: .MissingFile }
+    }
+    let raw = std.sys.Fs.read_regular_bounded(path, SETTINGS_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return corrupt_defaults(path)
+    }
+    let text = raw.to_str() catch {
+        std.Malformed { .. } => return corrupt_defaults(path)
+    }
+    match parse_settings(text) {
+        .Ok(settings) => LoadedSettings { settings, status: .Loaded }
+        .Err(_) => corrupt_defaults(path)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WallpaperState {
+    None
+    Missing
+    Present
+}
+
+pub fn wallpaper_state(s: Settings) -> WallpaperState needs { std.sys.Fs } {
+    if s.wallpaper.is_empty() {
+        return .None
+    }
+    let stat = std.sys.Fs.lstat(s.wallpaper) catch {
+        std.sys.IoError { .. } => return .Missing
+    }
+    if stat.kind == .File { .Present } else { .Missing }
+}
+
+pub fn wallpaper_name(path: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == '/' {
+            start = i + 1u64
+        }
+    }
+    let tail: view str = path[start..path.len()]
+    tail.clone()
+}
+
+pub fn is_video_wallpaper(path: str) -> bool {
+    media_extension_ok(path)
+}
+
+pub fn quote_arg(arg: str) -> str {
+    if arg.is_empty() {
+        return "\"\""
+    }
+    let needs_quotes = false
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == ' ' || b == '\t' || b == '"' {
+            needs_quotes = true
+            break
+        }
+    }
+    if !needs_quotes {
+        return arg.clone()
+    }
+    let out: Vec<u8> = []
+    out.push('"')
+    let backslashes: u64 = 0
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == '\\' {
+            backslashes += 1u64
+        } else if b == '"' {
+            for _ in 0..backslashes * 2u64 + 1u64 {
+                out.push('\\')
+            }
+            out.push('"')
+            backslashes = 0u64
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\')
+            }
+            backslashes = 0u64
+            out.push(b)
+        }
+    }
+    for _ in 0..backslashes * 2u64 {
+        out.push('\\')
+    }
+    out.push('"')
+    std.text.from_utf8(out) ?? "\"\""
+}
+
+pub fn command_line(exe_path: str, args: [str]) -> str {
+    let out: str = std.text.with_capacity(exe_path.len() * 2u64 + args.len() * 16u64)
+    out.push(quote_arg(exe_path))
+    for a in args {
+        out.push(" ")
+        out.push(quote_arg(a))
+    }
+    out
+}
+
+pub fn child_args(wallpaper: str, monitor: MonitorChoice, volume: u32, muted: bool, auto_pause: bool, manager_hwnd: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_video_wallpaper(wallpaper) {
+        out.push("video")
+        out.push(wallpaper.clone())
+        if monitor != .All {
+            out.push("--monitor")
+            out.push(monitor_text(monitor))
+        }
+        if !muted {
+            out.push("--volume")
+            out.push("${volume}")
+        }
+        if !auto_pause {
+            out.push("--no-pause")
+        }
+    } else {
+        out.push("image")
+        out.push(wallpaper.clone())
+        if monitor != .All {
+            out.push("--monitor")
+            out.push(monitor_text(monitor))
+        }
+    }
+    out.push("--manager-hwnd")
+    out.push("${manager_hwnd}")
+    out
+}
+
+pub fn parse_hwnd_text(raw: str) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let value: u64 = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if value == 0u64 {
+        return .None
+    }
+    .Some(value)
+}
+
+pub fn is_internal_child_args(args: [str]) -> bool {
+    for a in args {
+        if a == "--manager-hwnd" {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum RestartDecision {
+    Ignore
+    Restart { quick_failures: u32, delay_ms: u64 }
+    GiveUp
+}
+
+pub fn decide_restart(quit_requested: bool, ran_ms: u64, prev_quick_failures: u32) -> RestartDecision {
+    if quit_requested {
+        return .Ignore
+    }
+    if ran_ms >= QUICK_FAILURE_MS {
+        return .Restart { quick_failures: 0u32, delay_ms: RESTART_BASE_MS }
+    }
+    let next = prev_quick_failures + 1u32
+    if next >= MAX_QUICK_FAILURES {
+        return .GiveUp
+    }
+    let delay = RESTART_BASE_MS << (next - 1u32).to_u64()
+    .Restart { quick_failures: next, delay_ms: delay }
+}
+
+pub fn failure_reason(log_text: str) -> str {
+    let last: str = ""
+    for line in log_text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            last = trimmed.clone()
+        }
+    }
+    let prefix = "frame-blood: "
+    if last.starts_with(prefix) {
+        let n = prefix.len()
+        return last[n..last.len()].clone()
+    }
+    last
+}
+
+pub fn is_wallpaper_path_problem(path: str) -> bool {
+    path.is_empty() || path.contains("://") || path.starts_with("\\\\") || path.starts_with("//")
+}
+
+pub const EV_MENU_PAUSE: u32 = 1u32
+pub const EV_MENU_QUIT: u32 = 2u32
+pub const EV_CHILD_READY: u32 = 3u32
+pub const EV_CHILD_FAILED: u32 = 4u32
+pub const EV_CHILD_EXITED: u32 = 5u32
+pub const EV_RELOAD: u32 = 6u32
+pub const CMD_PAUSE: u32 = 0u32
+pub const CMD_RESUME: u32 = 1u32
+pub const CMD_QUIT: u32 = 2u32
+
+extern service ManagerHost {
+    fn init() -> i32 = "fb_mgr_init"
+    fn cleanup() = "fb_mgr_cleanup"
+    fn hwnd() -> u64 = "fb_mgr_hwnd"
+    fn self_path(mut out: [u8]) -> i64 = "fb_mgr_self_path"
+    fn full_path(path: [u8], mut out: [u8]) -> i64 = "fb_mgr_full_path"
+    fn acquire_single(name: [u8]) -> i32 = "fb_mgr_acquire_single"
+    fn release_single() = "fb_mgr_release_single"
+    fn tray_add(tooltip: [u8]) -> i32 = "fb_mgr_tray_add"
+    fn tray_remove() -> i32 = "fb_mgr_tray_remove"
+    fn tray_tooltip(tooltip: [u8]) -> i32 = "fb_mgr_tray_tooltip"
+    fn tray_notify(title: [u8], text: [u8]) -> i32 = "fb_mgr_tray_notify"
+    fn set_paused(paused: u32) = "fb_mgr_set_paused"
+    fn wait(timeout_ms: u32) -> i32 = "fb_mgr_wait"
+    fn pop_event(mut code: u32, mut a: u64, mut b: u64) -> i32 = "fb_mgr_pop_event"
+    fn spawn(command_line: [u8], log_path: [u8]) -> i64 = "fb_mgr_spawn"
+    fn child_pid(token: u64) -> u32 = "fb_mgr_child_pid"
+    fn control(token: u64, command: u32) -> i32 = "fb_mgr_control"
+    fn forget_child(token: u64) = "fb_mgr_forget_child"
+    fn process_alive(pid: u32) -> i32 = "fb_mgr_process_alive"
+    fn notify_running() -> i32 = "fb_mgr_notify_running"
+    fn console_attach() -> i32 = "fb_mgr_console_attach"
+    fn console_ctrl_install() -> i32 = "fb_mgr_console_ctrl_install"
+    fn test_killed(pidfile: [u8]) -> i32 = "fb_test_manager_killed"
+}
+
+pub struct ManagerConfig {
+    pub exe_path: str
+    pub settings_path: str
+    pub log_path: str
+    pub stub_mode: str = ""
+    pub tray: bool = true
+}
+
+@derive(Copy, Eq)
+pub struct Child {
+    pub token: u64
+    pub pid: u32
+    pub started_ms: u64
+    pub ready: bool
+    pub failed: bool
+    pub ready_deadline_ms: u64
+}
+
+pub struct Manager {
+    pub settings: Settings
+    pub current: Option<Child>
+    pub pending: Option<Child>
+    pub retiring: Vec<Child>
+    pub paused: bool
+    pub quick_failures: u32
+    pub retry_at_ms: Option<u64>
+    pub quitting: bool
+    pub quit_deadline_ms: u64
+    pub reload_wanted: bool
+    pub last_notice_title: str
+    pub last_notice_text: str
+    pub done: bool
+}
+
+pub fn now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000u64
+}
+
+pub fn manager_new(settings: Settings) -> Manager {
+    Manager {
+        settings: settings.clone()
+        current: .None
+        pending: .None
+        retiring: []
+        paused: false
+        quick_failures: 0u32
+        retry_at_ms: .None
+        quitting: false
+        quit_deadline_ms: 0u64
+        reload_wanted: false
+        last_notice_title: ""
+        last_notice_text: ""
+        done: false
+    }
+}
+
+pub fn tooltip_for(settings: Settings) -> str {
+    let name = wallpaper_name(settings.wallpaper)
+    if name.is_empty() {
+        "frame-blood"
+    } else {
+        "frame-blood - $name"
+    }
+}
+
+priv fn read_worker_log(cfg: ManagerConfig) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(cfg.log_path, SETTINGS_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    raw.to_str() catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn emit_notice(mut m: Manager, cfg: ManagerConfig, title: str, text: str) needs { ManagerHost } {
+    m.last_notice_title = title.clone()
+    m.last_notice_text = text.clone()
+    if cfg.tray {
+        let _ = ManagerHost.tray_notify(title, text)
+    }
+}
+
+priv fn update_tooltip(mut m: Manager, cfg: ManagerConfig) needs { ManagerHost } {
+    let tip = tooltip_for(m.settings)
+    if cfg.tray {
+        let _ = ManagerHost.tray_tooltip(tip)
+    }
+}
+
+fn spawn_child(cfg: ManagerConfig, settings: Settings, now: u64) -> Option<Child> needs { ManagerHost } {
+    let hwnd = ManagerHost.hwnd()
+    let args: Vec<str> = if !cfg.stub_mode.is_empty() {
+        ["--fb-stub", cfg.stub_mode.clone(), "--manager-hwnd", "${hwnd}"]
+    } else {
+        child_args(settings.wallpaper.clone(), settings.monitor, settings.volume, settings.muted, settings.auto_pause, hwnd)
+    }
+    let line = command_line(cfg.exe_path, args.view_of())
+    let token = ManagerHost.spawn(line, cfg.log_path)
+    if token <= 0i64 {
+        return .None
+    }
+    let pid = ManagerHost.child_pid(token.to_u64())
+    .Some(Child {
+        token: token.to_u64()
+        pid
+        started_ms: now
+        ready: false
+        failed: false
+        ready_deadline_ms: now + READY_TIMEOUT_MS
+    })
+}
+
+priv fn failure_for_reason(cfg: ManagerConfig, fallback: str) -> str needs { std.sys.Fs } {
+    let reason = failure_reason(read_worker_log(cfg))
+    if reason.is_empty() { fallback.clone() } else { reason }
+}
+
+priv fn schedule_retry_or_give_up(mut m: Manager, cfg: ManagerConfig, now: u64, reason: str) needs { ManagerHost, std.sys.Fs } {
+    let why = failure_for_reason(cfg, reason)
+    match decide_restart(false, 0u64, m.quick_failures) {
+        .Ignore => {}
+        .GiveUp => {
+            m.quick_failures = MAX_QUICK_FAILURES
+            m.retry_at_ms = .None
+            emit_notice(mut m, cfg, "frame-blood", "Wallpaper stopped after repeated failures: $why")
+        }
+        .Restart { quick_failures, delay_ms } => {
+            m.quick_failures = quick_failures
+            m.retry_at_ms = .Some(now + delay_ms)
+        }
+    }
+}
+
+priv fn on_child_exit(mut m: Manager, cfg: ManagerConfig, child: Child, now: u64) needs { ManagerHost, std.sys.Fs } {
+    let ran_ms = if now > child.started_ms { now - child.started_ms } else { 0u64 }
+    let reason = failure_for_reason(cfg, "wallpaper failed")
+    match decide_restart(false, ran_ms, m.quick_failures) {
+        .Ignore => {}
+        .GiveUp => {
+            m.quick_failures = MAX_QUICK_FAILURES
+            m.retry_at_ms = .None
+            emit_notice(mut m, cfg, "frame-blood", "Wallpaper stopped after repeated failures: $reason")
+        }
+        .Restart { quick_failures, delay_ms } => {
+            m.quick_failures = quick_failures
+            m.retry_at_ms = .Some(now + delay_ms)
+        }
+    }
+}
+
+pub fn manager_start(mut m: Manager, cfg: ManagerConfig, now: u64) needs { ManagerHost, std.sys.Fs } {
+    if cfg.tray {
+        let _ = ManagerHost.tray_add(tooltip_for(m.settings))
+    }
+    update_tooltip(mut m, cfg)
+    let _ = ManagerHost.set_paused(0u32)
+    match wallpaper_state(m.settings) {
+        .None => {}
+        .Missing => {
+            emit_notice(mut m, cfg, "frame-blood", "Wallpaper file not found: ${m.settings.wallpaper}")
+        }
+        .Present => {
+            match spawn_child(cfg, m.settings, now) {
+                .Some(child) => m.current = .Some(child),
+                .None => schedule_retry_or_give_up(mut m, cfg, now, "could not start the wallpaper process"),
+            }
+        }
+    }
+}
+
+priv fn stop_current(mut m: Manager) needs { ManagerHost } {
+    match m.current {
+        .Some(old) => {
+            if old.ready {
+                let _ = ManagerHost.control(old.token, CMD_QUIT)
+                m.retiring.push(old)
+            } else {
+                ManagerHost.forget_child(old.token)
+            }
+            m.current = .None
+        }
+        .None => {}
+    }
+}
+
+pub fn manager_request_switch(mut m: Manager, cfg: ManagerConfig, now: u64) needs { ManagerHost, std.sys.Fs } {
+    if m.quitting {
+        return
+    }
+    match wallpaper_state(m.settings) {
+        .None => {
+            stop_current(mut m)
+            update_tooltip(mut m, cfg)
+            m.quick_failures = 0u32
+            m.retry_at_ms = .None
+        }
+        .Missing => {
+            emit_notice(mut m, cfg, "frame-blood", "Wallpaper file not found: ${m.settings.wallpaper}")
+        }
+        .Present => {
+            match spawn_child(cfg, m.settings, now) {
+                .Some(child) => {
+                    if m.current is .Some(_) {
+                        m.pending = .Some(child)
+                    } else {
+                        m.current = .Some(child)
+                        m.quick_failures = 0u32
+                        m.retry_at_ms = .None
+                        update_tooltip(mut m, cfg)
+                    }
+                }
+                .None => {
+                    let reason = failure_for_reason(cfg, "could not start the wallpaper process")
+                    if m.current is .Some(_) {
+                        emit_notice(mut m, cfg, "frame-blood", "Could not switch wallpaper: $reason")
+                    } else {
+                        schedule_retry_or_give_up(mut m, cfg, now, "could not start the wallpaper process")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn manager_on_event(mut m: Manager, cfg: ManagerConfig, code: u32, a: u64, b: u64, now: u64) needs { ManagerHost, std.sys.Fs } {
+    if code == EV_MENU_PAUSE {
+        if m.quitting {
+            return
+        }
+        m.paused = !m.paused
+        let _ = ManagerHost.set_paused(if m.paused { 1u32 } else { 0u32 })
+        match m.current {
+            .Some(c) => {
+                if c.ready {
+                    let _ = ManagerHost.control(c.token, if m.paused { CMD_PAUSE } else { CMD_RESUME })
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    if code == EV_MENU_QUIT {
+        if m.quitting {
+            return
+        }
+        m.quitting = true
+        m.retry_at_ms = .None
+        m.quit_deadline_ms = now + QUIT_TIMEOUT_MS
+        match m.current {
+            .Some(c) => {
+                if c.ready {
+                    let _ = ManagerHost.control(c.token, CMD_QUIT)
+                } else {
+                    ManagerHost.forget_child(c.token)
+                    m.current = .None
+                }
+            }
+            .None => {}
+        }
+        match m.pending {
+            .Some(p) => {
+                if p.ready {
+                    let _ = ManagerHost.control(p.token, CMD_QUIT)
+                    m.retiring.push(p)
+                } else {
+                    ManagerHost.forget_child(p.token)
+                }
+                m.pending = .None
+            }
+            .None => {}
+        }
+        if m.current is .None && m.pending is .None && m.retiring.len() == 0u64 {
+            m.done = true
+        }
+        return
+    }
+    if code == EV_RELOAD {
+        if m.quitting {
+            return
+        }
+        let loaded = load_settings_at(cfg.settings_path)
+        m.settings = loaded.settings
+        if m.pending is .Some(_) {
+            m.reload_wanted = true
+            return
+        }
+        manager_request_switch(mut m, cfg, now)
+        return
+    }
+    if code == EV_CHILD_READY {
+        match m.pending {
+            .Some(p) => {
+                if p.token == a {
+                    let ready = p
+                    ready.ready = true
+                    m.pending = .None
+                    match m.current {
+                        .Some(old) => {
+                            if old.ready {
+                                let _ = ManagerHost.control(old.token, CMD_QUIT)
+                                m.retiring.push(old)
+                            } else {
+                                ManagerHost.forget_child(old.token)
+                            }
+                        }
+                        .None => {}
+                    }
+                    m.current = .Some(ready)
+                    m.quick_failures = 0u32
+                    m.retry_at_ms = .None
+                    update_tooltip(mut m, cfg)
+                    if m.paused {
+                        let _ = ManagerHost.control(ready.token, CMD_PAUSE)
+                    }
+                    if m.reload_wanted {
+                        m.reload_wanted = false
+                        manager_request_switch(mut m, cfg, now)
+                    }
+                }
+            }
+            .None => {}
+        }
+        match m.current {
+            .Some(c) => {
+                if c.token == a && !c.ready {
+                    let ready = c
+                    ready.ready = true
+                    m.current = .Some(ready)
+                    let _ = b
+                    if m.paused {
+                        let _ = ManagerHost.control(ready.token, CMD_PAUSE)
+                    }
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    if code == EV_CHILD_FAILED {
+        match m.current {
+            .Some(c) => {
+                if c.token == a {
+                    let failed = c
+                    failed.failed = true
+                    m.current = .Some(failed)
+                }
+            }
+            .None => {}
+        }
+        match m.pending {
+            .Some(p) => {
+                if p.token == a {
+                    let failed = p
+                    failed.failed = true
+                    m.pending = .Some(failed)
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    if code == EV_CHILD_EXITED {
+        let was_retiring = false
+        let keep: Vec<Child> = []
+        for r in m.retiring {
+            if r.token == a {
+                was_retiring = true
+            } else {
+                keep.push(r)
+            }
+        }
+        if was_retiring {
+            m.retiring = keep
+            ManagerHost.forget_child(a)
+            if m.quitting && !has_children(m) {
+                m.done = true
+            }
+            return
+        }
+        match m.pending {
+            .Some(p) => {
+                if p.token == a {
+                    m.pending = .None
+                    ManagerHost.forget_child(a)
+                    let reason = failure_for_reason(cfg, "wallpaper failed")
+                    emit_notice(mut m, cfg, "frame-blood", "Could not switch wallpaper: $reason")
+                    if m.reload_wanted {
+                        m.reload_wanted = false
+                        manager_request_switch(mut m, cfg, now)
+                    }
+                    return
+                }
+            }
+            .None => {}
+        }
+        match m.current {
+            .Some(c) => {
+                if c.token == a {
+                    m.current = .None
+                    ManagerHost.forget_child(a)
+                    let _ = b
+                    if m.quitting {
+                        if !has_children(m) {
+                            m.done = true
+                        }
+                        return
+                    }
+                    on_child_exit(mut m, cfg, c, now)
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+}
+
+pub fn has_children(m: Manager) -> bool {
+    if m.current is .Some(_) {
+        return true
+    }
+    if m.pending is .Some(_) {
+        return true
+    }
+    m.retiring.len() > 0u64
+}
+
+pub fn manager_tick(mut m: Manager, cfg: ManagerConfig, now: u64) needs { ManagerHost, std.sys.Fs } {
+    if m.done {
+        return
+    }
+    if m.quitting {
+        if !has_children(m) {
+            m.done = true
+            return
+        }
+        if now >= m.quit_deadline_ms {
+            manager_force_cleanup(mut m)
+            m.done = true
+        }
+        return
+    }
+    let reload_now = false
+    match m.pending {
+        .Some(p) => {
+            if !p.ready && now >= p.ready_deadline_ms {
+                m.pending = .None
+                ManagerHost.forget_child(p.token)
+                emit_notice(mut m, cfg, "frame-blood", "Could not switch wallpaper: wallpaper did not start in time")
+                reload_now = m.reload_wanted
+                m.reload_wanted = false
+            }
+        }
+        .None => {}
+    }
+    if reload_now {
+        manager_request_switch(mut m, cfg, now)
+    }
+    match m.current {
+        .Some(c) => {
+            if !c.ready && now >= c.ready_deadline_ms {
+                m.current = .None
+                ManagerHost.forget_child(c.token)
+                let ran = if now > c.started_ms { now - c.started_ms } else { 0u64 }
+                let reason = failure_for_reason(cfg, "wallpaper did not start in time")
+                match decide_restart(false, ran, m.quick_failures) {
+                    .Ignore => {}
+                    .GiveUp => {
+                        m.quick_failures = MAX_QUICK_FAILURES
+                        m.retry_at_ms = .None
+                        emit_notice(mut m, cfg, "frame-blood", "Wallpaper stopped after repeated failures: $reason")
+                    }
+                    .Restart { quick_failures, delay_ms } => {
+                        m.quick_failures = quick_failures
+                        m.retry_at_ms = .Some(now + delay_ms)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if m.current is .None && m.pending is .None {
+        match m.retry_at_ms {
+            .Some(at) => {
+                if now >= at {
+                    m.retry_at_ms = .None
+                    match wallpaper_state(m.settings) {
+                        .Present => {
+                            match spawn_child(cfg, m.settings, now) {
+                                .Some(child) => m.current = .Some(child),
+                                .None => schedule_retry_or_give_up(mut m, cfg, now, "could not start the wallpaper process"),
+                            }
+                        }
+                        .Missing => {
+                            emit_notice(mut m, cfg, "frame-blood", "Wallpaper file not found: ${m.settings.wallpaper}")
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn manager_force_cleanup(mut m: Manager) needs { ManagerHost } {
+    match m.current {
+        .Some(c) => ManagerHost.forget_child(c.token),
+        .None => {}
+    }
+    match m.pending {
+        .Some(p) => ManagerHost.forget_child(p.token),
+        .None => {}
+    }
+    for r in m.retiring {
+        ManagerHost.forget_child(r.token)
+    }
+    m.current = .None
+    m.pending = .None
+    m.retiring = []
+    m.done = true
+}
+
+pub fn manager_wait_timeout(m: Manager) -> u32 {
+    let now = now_ms()
+    let wait_ms = 1000u64
+    if m.quitting {
+        if m.quit_deadline_ms > now {
+            let left = m.quit_deadline_ms - now
+            if left < wait_ms { wait_ms = left }
+        } else {
+            wait_ms = 0u64
+        }
+    }
+    match m.pending {
+        .Some(p) => {
+            if !p.ready && p.ready_deadline_ms > now && p.ready_deadline_ms - now < wait_ms {
+                wait_ms = p.ready_deadline_ms - now
+            }
+        }
+        .None => {}
+    }
+    match m.current {
+        .Some(c) => {
+            if !c.ready && c.ready_deadline_ms > now && c.ready_deadline_ms - now < wait_ms {
+                wait_ms = c.ready_deadline_ms - now
+            }
+        }
+        .None => {}
+    }
+    match m.retry_at_ms {
+        .Some(at) => {
+            if at > now && at - now < wait_ms {
+                wait_ms = at - now
+            }
+        }
+        .None => {}
+    }
+    wait_ms.to_u32()
+}
+
+pub fn manager_pump(mut m: Manager, cfg: ManagerConfig, wait_ms: u32) needs { ManagerHost, std.sys.Fs } {
+    let _ = ManagerHost.wait(wait_ms)
+    loop {
+        let code: u32 = 0u32
+        let a: u64 = 0u64
+        let b: u64 = 0u64
+        let got = ManagerHost.pop_event(mut code, mut a, mut b)
+        if got == 0 {
+            break
+        }
+        manager_on_event(mut m, cfg, code, a, b, now_ms())
+    }
+    manager_tick(mut m, cfg, now_ms())
+}
+
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch {
+        NotFound { .. } => ""
+    }
+    if !parent.is_empty() {
+        let _ = std.sys.Fs.create_dir(parent) catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
+}
+
+pub fn settings_file_path() -> Option<str> needs { std.sys.Env } {
+    let appdata = std.sys.Env.var("APPDATA") ?? ""
+    if appdata.is_empty() {
+        return .None
+    }
+    .Some("$appdata\\frame-blood\\settings.json")
+}
+
+pub fn worker_log_path() -> Option<str> needs { std.sys.Env } {
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if local.is_empty() {
+        return .None
+    }
+    .Some("$local\\frame-blood\\worker.log")
+}
+
+pub fn default_config() -> Option<ManagerConfig> needs { std.sys.Env, ManagerHost } {
+    let settings_path = match settings_file_path() {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let log_path = match worker_log_path() {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    let n = ManagerHost.self_path(mut buf.view_of_mut())
+    if n <= 0i64 {
+        return .None
+    }
+    let exe = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+    if exe.is_empty() {
+        return .None
+    }
+    .Some(ManagerConfig { exe_path: exe, settings_path, log_path, stub_mode: "", tray: true })
+}
+
+pub fn run_manager() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ManagerHost } fails { std.sys.IoError } {
+    let acquired = ManagerHost.acquire_single(SINGLE_INSTANCE_NAME)
+    if acquired == 0 {
+        std.sys.Stdio.write_out("frame-blood: manager is already running\n")?
+        return 0u8
+    }
+    if acquired < 0 {
+        std.sys.Stdio.write_err_bytes("frame-blood: could not create the manager mutex\n")?
+        return 1u8
+    }
+    let cfg = match default_config() {
+        .Some(c) => c,
+        .None => {
+            std.sys.Stdio.write_err_bytes("frame-blood: cannot resolve APPDATA, LOCALAPPDATA or the executable path\n")?
+            ManagerHost.release_single()
+            return 1u8
+        }
+    }
+    ensure_parent_dir(cfg.log_path)
+    if ManagerHost.init() == 0 {
+        std.sys.Stdio.write_err_bytes("frame-blood: could not create the manager window\n")?
+        ManagerHost.release_single()
+        return 1u8
+    }
+    let _ = ManagerHost.console_ctrl_install()
+    let loaded = load_settings_at(cfg.settings_path)
+    let m = manager_new(loaded.settings)
+    manager_start(mut m, cfg, now_ms())
+    while !m.done {
+        let wait_ms = manager_wait_timeout(m)
+        manager_pump(mut m, cfg, wait_ms)
+    }
+    manager_force_cleanup(mut m)
+    let _ = ManagerHost.tray_remove()
+    ManagerHost.cleanup()
+    0u8
+}
+
+pub fn run_set(path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ManagerHost } fails { std.sys.IoError } {
+    if is_wallpaper_path_problem(path) {
+        std.sys.Stdio.write_err_bytes("frame-blood: wallpaper must be a local file: '$path'\n")?
+        return 1u8
+    }
+    let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    let n = ManagerHost.full_path(path, mut buf.view_of_mut())
+    if n <= 0i64 {
+        std.sys.Stdio.write_err_bytes("frame-blood: invalid wallpaper path: '$path'\n")?
+        return 1u8
+    }
+    let full = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+    if full.is_empty() {
+        std.sys.Stdio.write_err_bytes("frame-blood: invalid wallpaper path: '$path'\n")?
+        return 1u8
+    }
+    let stat = std.sys.Fs.lstat(full) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.write_err_bytes("frame-blood: wallpaper file not found: '$path'\n")?
+            return 1u8
+        }
+    }
+    if stat.kind != .File {
+        std.sys.Stdio.write_err_bytes("frame-blood: wallpaper is not a regular file: '$path'\n")?
+        return 1u8
+    }
+    let settings_path = match settings_file_path() {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.write_err_bytes("frame-blood: cannot resolve APPDATA\n")?
+            return 1u8
+        }
+    }
+    let loaded = load_settings_at(settings_path)
+    let s = loaded.settings
+    s.wallpaper = full
+    match save_settings_at(settings_path, s) {
+        .Ok(_) => {}
+        .Err(msg) => {
+            std.sys.Stdio.write_err_bytes("frame-blood: $msg\n")?
+            return 1u8
+        }
+    }
+    let running = ManagerHost.notify_running()
+    if running != 0 {
+        let text = "frame-blood: wallpaper set to ${s.wallpaper}\n"
+        std.sys.Stdio.write_out(text)?
+    } else {
+        let text = "frame-blood: wallpaper saved to ${s.wallpaper} (no manager is running)\n"
+        std.sys.Stdio.write_out(text)?
+    }
+    0u8
+}
+
+
+

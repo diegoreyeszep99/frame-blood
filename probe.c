@@ -4,8 +4,13 @@
 // own. Success here never proves visibility on the user's desktop.
 
 #include "host_internal.h"
+#include "manager_protocol.h"
 #include <psapi.h>
+#include <shellapi.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #ifndef WS_EX_NOREDIRECTIONBITMAP
 #define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
@@ -2361,3 +2366,313 @@ done:
     }
     return ok ? 0 : -1;
 }
+
+// ---------------------------------------------------------------------------
+// Manager stub child and killed-manager probe. The stub is selected by
+// `--fb-stub <mode>` before Blood main runs, so the normal test harness (or
+// frame_blood.exe) doubles as the stand-in child without touching the desktop.
+
+static HWND g_stub_hwnd;
+static HWND g_stub_mgr_hwnd;
+static DWORD g_stub_mgr_pid;
+static UINT g_stub_msg_ready;
+static UINT g_stub_msg_failed;
+static UINT g_stub_msg_pause;
+static UINT g_stub_msg_resume;
+static UINT g_stub_msg_quit;
+
+static void stub_eprint(const char *text) {
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (h && h != INVALID_HANDLE_VALUE) {
+        DWORD wrote = 0;
+        (void)WriteFile(h, text, (DWORD)strlen(text), &wrote, NULL);
+    }
+}
+
+static LRESULT CALLBACK stub_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    (void)lp;
+    if (msg == g_stub_msg_pause || msg == g_stub_msg_resume || msg == g_stub_msg_quit) {
+        HWND from = (HWND)wp;
+        DWORD pid = 0;
+        if (g_stub_mgr_hwnd && from == g_stub_mgr_hwnd &&
+            GetWindowThreadProcessId(from, &pid) != 0 && pid == g_stub_mgr_pid) {
+            if (msg == g_stub_msg_quit) {
+                PostQuitMessage(0);
+            } else if (msg == g_stub_msg_pause) {
+                stub_eprint("stub paused\n");
+            } else {
+                stub_eprint("stub resumed\n");
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static HWND stub_create_window(void) {
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = stub_wnd_proc;
+    wc.hInstance = hinst;
+    wc.lpszClassName = L"FrameBloodStubChild";
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return NULL;
+    }
+    return CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"frame-blood stub",
+                           WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, hinst, NULL);
+}
+
+static void stub_pump_messages(void) {
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+static int stub_write_pidfile(const wchar_t *path, DWORD pid) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    char digits[32];
+    int n = 0;
+    DWORD v = pid;
+    char rev[16];
+    int rn = 0;
+    do {
+        rev[rn++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u && rn < 16);
+    for (int i = rn - 1; i >= 0; i--) {
+        digits[n++] = rev[i];
+    }
+    digits[n++] = '\n';
+    DWORD wrote = 0;
+    BOOL ok = WriteFile(f, digits, (DWORD)n, &wrote, NULL);
+    CloseHandle(f);
+    return ok ? 1 : 0;
+}
+
+static int stub_holder(int argc, LPWSTR *argv, const wchar_t *pidfile) {
+    wchar_t self[4096];
+    DWORD sn = GetModuleFileNameW(NULL, self, 4096);
+    if (sn == 0 || sn >= 4096) {
+        return 2;
+    }
+    wchar_t cmd[8192];
+    swprintf(cmd, 8192, L"\"%ls\" --fb-stub ready", self);
+    cmd[8191] = 0;
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job) {
+        return 2;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    memset(&limits, 0, sizeof(limits));
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        CloseHandle(job);
+        return 2;
+    }
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+        CloseHandle(job);
+        return 2;
+    }
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        CloseHandle(job);
+        return 2;
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    if (pidfile) {
+        (void)stub_write_pidfile(pidfile, pi.dwProcessId);
+    }
+    (void)WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hProcess);
+    CloseHandle(job);
+    (void)argc;
+    return 0;
+}
+
+static int stub_main(int argc, LPWSTR *argv, int mode_idx) {
+    const wchar_t *mode = argv[mode_idx];
+    const wchar_t *pidfile = NULL;
+    uint64_t manager_hwnd = 0u;
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], FB_MGR_HWND_ARG) == 0 && i + 1 < argc) {
+            manager_hwnd = (uint64_t)wcstoull(argv[i + 1], NULL, 10);
+        } else if (wcscmp(argv[i], L"--stub-pidfile") == 0 && i + 1 < argc) {
+            pidfile = argv[i + 1];
+        }
+    }
+    if (wcscmp(mode, L"holder") == 0) {
+        return stub_holder(argc, argv, pidfile);
+    }
+    g_stub_msg_ready = RegisterWindowMessageW(FB_MGR_MSG_READY_NAME);
+    g_stub_msg_failed = RegisterWindowMessageW(FB_MGR_MSG_FAILED_NAME);
+    g_stub_msg_pause = RegisterWindowMessageW(FB_MGR_MSG_PAUSE_NAME);
+    g_stub_msg_resume = RegisterWindowMessageW(FB_MGR_MSG_RESUME_NAME);
+    g_stub_msg_quit = RegisterWindowMessageW(FB_MGR_MSG_QUIT_NAME);
+    if (manager_hwnd != 0u) {
+        g_stub_mgr_hwnd = (HWND)(uintptr_t)manager_hwnd;
+        DWORD pid = 0;
+        if (g_stub_mgr_hwnd && GetWindowThreadProcessId(g_stub_mgr_hwnd, &pid) != 0) {
+            g_stub_mgr_pid = pid;
+        }
+    }
+    g_stub_hwnd = stub_create_window();
+    if (wcscmp(mode, L"fail") == 0) {
+        stub_eprint("frame-blood: stub failure\n");
+        if (g_stub_hwnd && g_stub_mgr_hwnd) {
+            PostMessageW(g_stub_mgr_hwnd, g_stub_msg_failed, (WPARAM)g_stub_hwnd, 0);
+        }
+        Sleep(80);
+        return 1;
+    }
+    if (wcsncmp(mode, L"crash", 5) == 0) {
+        if (g_stub_hwnd && g_stub_mgr_hwnd) {
+            PostMessageW(g_stub_mgr_hwnd, g_stub_msg_ready, (WPARAM)g_stub_hwnd, 0);
+        }
+        Sleep(120);
+        return 3;
+    }
+    if (wcsncmp(mode, L"delay:", 6) == 0) {
+        int ms = _wtoi(mode + 6);
+        if (ms > 0) {
+            Sleep((DWORD)ms);
+        }
+    }
+    stub_eprint("stub ready\n");
+    if (g_stub_hwnd && g_stub_mgr_hwnd) {
+        PostMessageW(g_stub_mgr_hwnd, g_stub_msg_ready, (WPARAM)g_stub_hwnd, 0);
+    }
+    if (g_stub_hwnd) {
+        stub_pump_messages();
+    } else {
+        Sleep(100000);
+    }
+    return 0;
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((constructor))
+static void fb_stub_ctor(void) {
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) {
+        return;
+    }
+    int mode_idx = -1;
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], FB_MGR_STUB_ARG) == 0) {
+            if (i + 1 < argc) {
+                mode_idx = i + 1;
+            }
+            break;
+        }
+    }
+    if (mode_idx < 0) {
+        LocalFree(argv);
+        return;
+    }
+    int code = stub_main(argc, argv, mode_idx);
+    LocalFree(argv);
+    ExitProcess((UINT)code);
+}
+#endif
+
+static int probe_pid_alive(DWORD pid) {
+    if (pid == 0u) {
+        return 0;
+    }
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        return 0;
+    }
+    DWORD code = 0;
+    BOOL ok = GetExitCodeProcess(h, &code);
+    CloseHandle(h);
+    return (ok && code == STILL_ACTIVE) ? 1 : 0;
+}
+
+int32_t fb_test_manager_killed(const uint8_t *pidfile, size_t pidfile_len) {
+    if (!pidfile || pidfile_len == 0 || pidfile_len > 1024) {
+        return 0;
+    }
+    int need = MultiByteToWideChar(CP_UTF8, 0, (const char *)pidfile, (int)pidfile_len, NULL, 0);
+    if (need <= 0) {
+        return 0;
+    }
+    wchar_t wpid[1100];
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)pidfile, (int)pidfile_len, wpid, need);
+    wpid[need] = 0;
+    wchar_t self[4096];
+    DWORD sn = GetModuleFileNameW(NULL, self, 4096);
+    if (sn == 0 || sn >= 4096) {
+        return 0;
+    }
+    wchar_t cmd[8192];
+    swprintf(cmd, 8192, L"\"%ls\" --fb-stub holder --stub-pidfile \"%ls\"", self, wpid);
+    cmd[8191] = 0;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    DWORD child_pid = 0;
+    for (int tries = 0; tries < 100 && child_pid == 0; tries++) {
+        Sleep(50);
+        HANDLE f = CreateFileW(wpid, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            char buf[32];
+            DWORD got = 0;
+            if (ReadFile(f, buf, sizeof(buf) - 1, &got, NULL) && got > 0) {
+                buf[got] = 0;
+                child_pid = (DWORD)strtoul(buf, NULL, 10);
+            }
+            CloseHandle(f);
+        }
+    }
+    int result = 0;
+    if (child_pid != 0 && probe_pid_alive(child_pid)) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+        for (int i = 0; i < 60; i++) {
+            if (!probe_pid_alive(child_pid)) {
+                result = 1;
+                break;
+            }
+            Sleep(50);
+        }
+        if (!result) {
+            HANDLE ch = OpenProcess(PROCESS_TERMINATE, FALSE, child_pid);
+            if (ch) {
+                TerminateProcess(ch, 1);
+                CloseHandle(ch);
+            }
+        }
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+    }
+    CloseHandle(pi.hProcess);
+    return result;
+}
+
+

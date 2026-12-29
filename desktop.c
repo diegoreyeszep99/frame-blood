@@ -7,6 +7,7 @@
 // Explorer restart recovery, console handling, message loop and clean teardown.
 
 #include "host_internal.h"
+#include "manager_protocol.h"
 #include <shellscalingapi.h>
 #include <stdio.h>
 #include <string.h>
@@ -66,7 +67,7 @@ extern int32_t frame_blood_order_out_of_place(uint64_t count, uint64_t roles);
 extern int32_t frame_blood_window_cover(uint64_t data);
 extern int32_t frame_blood_pause_step(uint64_t all_covered, uint64_t maximized,
                                       uint64_t session_locked, uint64_t battery_saver,
-                                      uint64_t dt_ms, uint64_t state);
+                                      uint64_t user_paused, uint64_t dt_ms, uint64_t state);
 extern int32_t frame_blood_video_backend(uint64_t gif, uint64_t sound,
                                          uint64_t libmpv_available, uint64_t mf_failed);
 extern int32_t frame_blood_backend_message(uint64_t sound, uint64_t out, uint64_t cap);
@@ -100,6 +101,7 @@ static ULONGLONG g_last_guard_trigger_ms;
 static int g_class_registered;
 static int g_console_handler_installed;
 static int g_dpi_done;
+
 FbHostKind g_host_kind = FB_HOST_NONE;
 int g_content_ready;
 FbTarget g_targets[FB_MAX_TARGETS];
@@ -121,6 +123,20 @@ static HANDLE g_power_notify;
 uint64_t g_pause_state[3];
 static ULONGLONG g_pause_last_ms;
 static int g_pause_have_last;
+// Manager control channel: the child observer window accepts pause, resume and
+// quit only from the manager process that started it (checked by hwnd pid).
+static UINT g_wm_mgr_ready;
+static UINT g_wm_mgr_failed;
+static UINT g_wm_mgr_pause;
+static UINT g_wm_mgr_resume;
+static UINT g_wm_mgr_quit;
+static HWND g_manager_hwnd;
+static DWORD g_manager_pid;
+static int g_manager_child;
+static int g_child_ready_sent;
+static int g_child_failed_sent;
+static int g_user_paused;
+static int g_pause_tracking;
 // Video playback state (UI thread only). g_video_player selects the active
 // player: MF per-monitor targets, or libmpv on the single primary target.
 // g_video_released is MF's long-pause released state (all target windows are
@@ -146,6 +162,60 @@ HWND g_insert_after;
 static const GUID FB_GUID_POWER_SAVING_STATUS = {
     0xE00958C0, 0xC213, 0x4ACE, { 0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5 }
 };
+
+int32_t fb_set_manager(uint64_t hwnd) {
+    g_manager_hwnd = NULL;
+    g_manager_pid = 0u;
+    g_manager_child = 0;
+    g_child_ready_sent = 0;
+    g_child_failed_sent = 0;
+    g_user_paused = 0;
+    if (hwnd == 0u) {
+        return 1;
+    }
+    HWND h = (HWND)(uintptr_t)hwnd;
+    DWORD pid = 0u;
+    if (!IsWindow(h) || GetWindowThreadProcessId(h, &pid) == 0u || pid == 0u) {
+        return 0;
+    }
+    UINT ready = RegisterWindowMessageW(FB_MGR_MSG_READY_NAME);
+    UINT failed = RegisterWindowMessageW(FB_MGR_MSG_FAILED_NAME);
+    UINT pause = RegisterWindowMessageW(FB_MGR_MSG_PAUSE_NAME);
+    UINT resume = RegisterWindowMessageW(FB_MGR_MSG_RESUME_NAME);
+    UINT quit = RegisterWindowMessageW(FB_MGR_MSG_QUIT_NAME);
+    if (ready == 0u || failed == 0u || pause == 0u || resume == 0u || quit == 0u) {
+        return 0;
+    }
+    g_wm_mgr_ready = ready;
+    g_wm_mgr_failed = failed;
+    g_wm_mgr_pause = pause;
+    g_wm_mgr_resume = resume;
+    g_wm_mgr_quit = quit;
+    g_manager_hwnd = h;
+    g_manager_pid = pid;
+    g_manager_child = 1;
+    return 1;
+}
+
+static void manager_report_ready(void) {
+    if (!g_manager_child || g_child_ready_sent || !g_manager_hwnd || !g_observer) {
+        return;
+    }
+    if (PostMessageW(g_manager_hwnd, g_wm_mgr_ready, (WPARAM)g_observer, 0)) {
+        g_child_ready_sent = 1;
+    }
+}
+
+static void manager_report_failed(void) {
+    if (!g_manager_child || g_child_failed_sent || !g_manager_hwnd) {
+        return;
+    }
+    if (g_observer && IsWindow(g_observer)) {
+        if (PostMessageW(g_manager_hwnd, g_wm_mgr_failed, (WPARAM)g_observer, 0)) {
+            g_child_failed_sent = 1;
+        }
+    }
+}
 
 static void enable_per_monitor_dpi(void) {
     if (g_dpi_done) {
@@ -547,21 +617,25 @@ static void host_video_play_from_pause(int prev_mode) {
 }
 
 static void pause_check(void) {
-    if (!g_pause_enabled || g_host_kind != FB_HOST_VIDEO) {
+    if (!g_pause_tracking || g_host_kind != FB_HOST_VIDEO) {
+        return;
+    }
+    if (!g_pause_enabled && !g_user_paused && g_pause_state[0] == FB_PAUSE_MODE_PLAYING) {
         return;
     }
     ULONGLONG now = GetTickCount64();
     uint64_t dt = g_pause_have_last ? (uint64_t)(now - g_pause_last_ms) : 0;
     g_pause_last_ms = now;
     g_pause_have_last = 1;
-    int locked = g_session_locked != 0;
-    int battery = fb_pause_query_battery() != 0;
+    int auto_on = g_pause_enabled != 0;
+    int locked = auto_on && g_session_locked != 0;
+    int battery = auto_on && fb_pause_query_battery() != 0;
     HWND own[FB_MAX_TARGETS];
     int own_n = own_windows(own, FB_MAX_TARGETS);
     HMONITOR monitors[FB_MAX_TARGETS];
     uint8_t covers[FB_MAX_TARGETS];
     memset(covers, 0, sizeof(covers));
-    if (!(locked || battery)) {
+    if (auto_on && !(locked || battery)) {
         int mon_n = 0;
         for (int i = 0; i < g_target_count && mon_n < FB_MAX_TARGETS; i++) {
             if (g_targets[i].active) {
@@ -571,7 +645,7 @@ static void pause_check(void) {
         // One pass collects all eligible windows for every monitor this tick.
         fb_pause_scan_covers(monitors, mon_n, own, own_n, covers);
     }
-    int all_covered = g_target_count > 0;
+    int all_covered = auto_on && g_target_count > 0;
     int present_changed = 0;
     int monitor_i = 0;
     for (int i = 0; i < g_target_count; i++) {
@@ -579,7 +653,7 @@ static void pause_check(void) {
         if (!t->active) {
             continue;
         }
-        int covered_now = (locked || battery) ? 1 : (covers[monitor_i] != 0 ? 1 : 0);
+        int covered_now = auto_on ? ((locked || battery) ? 1 : (covers[monitor_i] != 0 ? 1 : 0)) : 0;
         monitor_i++;
         uint64_t out[3] = { t->covered ? 1u : 0u, t->clear_ms, t->present ? 1u : 0u };
         int present = frame_blood_monitor_pause((uint64_t)(covered_now ? 1u : 0u),
@@ -601,7 +675,8 @@ static void pause_check(void) {
         (void)host_video_sync_targets();
     }
     uint64_t prev_mode = g_pause_state[0];
-    int32_t action = frame_blood_pause_step((uint64_t)(all_covered ? 1u : 0u), 0, 0, 0, dt,
+    int32_t action = frame_blood_pause_step((uint64_t)(all_covered ? 1u : 0u), 0, 0, 0,
+                                            (uint64_t)(g_user_paused ? 1u : 0u), dt,
                                             (uint64_t)(uintptr_t)g_pause_state);
     uint64_t new_mode = g_pause_state[0];
     if (action == FB_PAUSE_ACTION_PLAY && prev_mode != FB_PAUSE_MODE_PLAYING &&
@@ -616,8 +691,9 @@ static void pause_check(void) {
     }
 }
 
-static void pause_start(void) {
-    g_pause_enabled = 1;
+static void pause_tracking_start(int auto_pause) {
+    g_pause_enabled = auto_pause ? 1 : 0;
+    g_pause_tracking = 1;
     for (int i = 0; i < g_target_count; i++) {
         if (g_targets[i].active) {
             g_targets[i].covered = 0;
@@ -653,6 +729,8 @@ static void pause_stop(void) {
         g_power_notify = NULL;
     }
     g_pause_enabled = 0;
+    g_pause_tracking = 0;
+    g_user_paused = 0;
     for (int i = 0; i < g_target_count; i++) {
         if (g_targets[i].active) {
             g_targets[i].covered = 0;
@@ -681,6 +759,22 @@ static LRESULT CALLBACK fb_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_taskbar_msg != 0 && msg == g_taskbar_msg) {
         InterlockedExchange(&g_restart_requested, 1);
         return 0;
+    }
+    if (g_manager_child && hwnd == g_observer && g_manager_hwnd) {
+        if (msg == g_wm_mgr_pause || msg == g_wm_mgr_resume || msg == g_wm_mgr_quit) {
+            HWND from = (HWND)wp;
+            DWORD pid = 0u;
+            if (from == g_manager_hwnd && GetWindowThreadProcessId(from, &pid) != 0u &&
+                pid == g_manager_pid) {
+                if (msg == g_wm_mgr_quit) {
+                    InterlockedExchange(&g_quit_requested, 1);
+                } else {
+                    g_user_paused = (msg == g_wm_mgr_pause) ? 1 : 0;
+                    pause_check();
+                }
+            }
+            return 0;
+        }
     }
     switch (msg) {
         case WM_TIMER:
@@ -1192,6 +1286,8 @@ static void reset_run_state(uint8_t *err, size_t err_len) {
     g_quit_requested = 0;
     g_restart_requested = 0;
     g_pause_enabled = 0;
+    g_pause_tracking = 0;
+    g_user_paused = 0;
     g_pause_state[0] = FB_PAUSE_MODE_PLAYING;
     g_pause_state[1] = 0;
     g_pause_state[2] = 0;
@@ -1244,7 +1340,8 @@ static int host_video_event(UINT ev, uint32_t generation, uint8_t *err, size_t e
         g_content_ready = 1;
         g_video_released = 0;
         show_all_targets(1);
-        if (g_pause_enabled && g_pause_state[0] != FB_PAUSE_MODE_PLAYING) {
+        manager_report_ready();
+        if ((g_pause_enabled || g_user_paused) && g_pause_state[0] != FB_PAUSE_MODE_PLAYING) {
             fb_mf_set_paused(1);
         }
         return 0;
@@ -1293,7 +1390,8 @@ static int host_video_event(UINT ev, uint32_t generation, uint8_t *err, size_t e
                 return 1;
             }
             g_content_ready = 1;
-            if (g_pause_enabled && g_pause_state[0] != FB_PAUSE_MODE_PLAYING) {
+            manager_report_ready();
+            if ((g_pause_enabled || g_user_paused) && g_pause_state[0] != FB_PAUSE_MODE_PLAYING) {
                 (void)fb_mpv_set_paused(1);
             }
             return 0;
@@ -1408,8 +1506,12 @@ int32_t fb_run_image(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint3
     (void)SetTimer(g_observer, FB_GUARD_TIMER_ID, FB_GUARD_TICK_MS, NULL);
     show_all_targets(1);
     desktop_guard_order();
+    manager_report_ready();
 
     int failed = run_host_loop(err, err_len);
+    if (failed || g_recovery_failed) {
+        manager_report_failed();
+    }
     cleanup_all();
     if (g_recovery_failed) {
         fb_err_set(err, err_len, (const char *)g_recovery_error);
@@ -1492,6 +1594,7 @@ int32_t fb_run_video(const uint8_t *path, size_t path_len, uint32_t volume, uint
     desktop_guard_order();
     if (backend == 1) {
         if (!fb_mf_open_start(g_video_path, g_video_path_len, err, err_len)) {
+            manager_report_failed();
             cleanup_all();
             return -1;
         }
@@ -1499,18 +1602,26 @@ int32_t fb_run_video(const uint8_t *path, size_t path_len, uint32_t volume, uint
         HWND primary = primary_target_hwnd();
         if (!fb_mpv_open(primary, g_video_path, g_video_path_len, g_video_volume,
                          g_video_sound, err, err_len)) {
+            manager_report_failed();
             cleanup_all();
             return -1;
         }
         g_content_ready = 1;
         show_all_targets(1);
+        manager_report_ready();
     }
     if (pause != 0) {
-        pause_start();
+        pause_tracking_start(1);
+        pause_check();
+    } else if (g_manager_child) {
+        pause_tracking_start(0);
         pause_check();
     }
 
     int failed = run_host_loop(err, err_len);
+    if (failed || g_recovery_failed) {
+        manager_report_failed();
+    }
     cleanup_all();
     if (g_recovery_failed) {
         fb_err_set(err, err_len, (const char *)g_recovery_error);

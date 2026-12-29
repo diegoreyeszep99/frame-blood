@@ -1,14 +1,16 @@
 namespace frame_blood
 
-// Commands: version, help, the static image wallpaper and the video wallpaper.
+// Commands: manager (no arguments), set, version, help, image and video.
 
-priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path> [--monitor all|primary|N]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. Monitors are numbered from 1 left to right, then top to bottom.\n"
+priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path>      Store the wallpaper and tell a running manager to switch\n  frame-blood image <path> [--monitor all|primary|N]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. Monitors are numbered from 1 left to right, then top to bottom.\n"
 
-priv const USAGE: str = "Usage: frame-blood [--version | --help | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+priv const USAGE: str = "Usage: frame-blood [--version | --help | set <path> | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
 
 pub enum Command {
     Help
     Version
+    Manager
+    Set(str)
     Image(ImageRequest)
     Video(VideoRequest)
     Invalid(str)
@@ -17,7 +19,7 @@ pub enum Command {
 
 pub fn parse(args: [str]) -> Command {
     if args.len() == 0 {
-        return .Usage
+        return .Manager
     }
     if args[0] == "--help" {
         if args.len() == 1 {
@@ -30,6 +32,15 @@ pub fn parse(args: [str]) -> Command {
             return .Version
         }
         return .Usage
+    }
+    if args[0] == "set" {
+        if args.len() != 2 {
+            return .Invalid("usage: frame-blood set <path>")
+        }
+        if args[1].is_empty() {
+            return .Invalid("missing path for set")
+        }
+        return .Set(args[1].clone())
     }
     if args[0] == "image" {
         match parse_image_args(args) {
@@ -75,13 +86,29 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } fails
             std.sys.Stdio.write_err_bytes(USAGE)?
             2
         },
+        .Manager => {
+            std.sys.Stdio.write_err_bytes(USAGE)?
+            2
+        },
+        .Set(_) => {
+            std.sys.Stdio.write_err_bytes(USAGE)?
+            2
+        },
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     try {
-        provide { Desktop } {
-            run(std.os.args())?
+        provide { Desktop, ManagerHost } {
+            let args = std.os.args()
+            if !is_internal_child_args(args) {
+                let _ = ManagerHost.console_attach()
+            }
+            match parse(args) {
+                .Manager => run_manager()?,
+                .Set(path) => run_set(path)?,
+                _ => run(args)?,
+            }
         }
     } catch {
         std.sys.IoError { .. } => {

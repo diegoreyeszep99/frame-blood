@@ -331,3 +331,24 @@ test "coverage tolerance matches upstream pixels" {
     assert rect_covers(work, not_zoomed, 12)
 }
 
+
+test "user pause wins over automatic resume and releases after thirty seconds" {
+    let user = PauseFacts { fullscreen: false, maximized: false, session_locked: false, battery_saver: false, user_paused: true }
+    let calm = PauseFacts { fullscreen: false, maximized: false, session_locked: false, battery_saver: false }
+    let first = decide_pause(user, pause_state(.Playing, 0), 1000)
+    assert first.action == .Pause && first.state.mode == .Paused
+    // Clear screen and system facts never resume while the user paused.
+    let still = decide_pause(user, first.state, 1000)
+    assert still.action == .Pause && still.state.mode == .Paused
+    let held = PauseState { mode: .Paused, clear_ms: 0, paused_ms: 29000 }
+    let released = decide_pause(user, held, 1000)
+    assert released.action == .Release && released.state.mode == .Released
+    // While released, clearing facts without clearing user pause stays released.
+    let kept = decide_pause(user, released.state, 1000)
+    assert kept.action == .Release && kept.state.mode == .Released
+    // Clearing user pause resumes after the clear hysteresis hold.
+    let wait = decide_pause(calm, released.state, 1000)
+    assert wait.action == .Release && wait.state.mode == .Released && wait.state.clear_ms == 1000
+    let back = decide_pause(calm, wait.state, 500)
+    assert back.action == .Play && back.state.mode == .Playing
+}
