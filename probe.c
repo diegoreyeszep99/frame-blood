@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 // Test-only entry points kept out of the production hosting path: they exercise
 // composition and libmpv playback on a hidden, unparented top-level window of our
 // own. Success here never proves visibility on the user's desktop.
@@ -2509,6 +2509,8 @@ static int stub_holder(int argc, LPWSTR *argv, const wchar_t *pidfile) {
     return 0;
 }
 
+static int foreign_library_main(void);
+
 static int stub_main(int argc, LPWSTR *argv, int mode_idx) {
     const wchar_t *mode = argv[mode_idx];
     const wchar_t *pidfile = NULL;
@@ -2519,6 +2521,9 @@ static int stub_main(int argc, LPWSTR *argv, int mode_idx) {
         } else if (wcscmp(argv[i], L"--stub-pidfile") == 0 && i + 1 < argc) {
             pidfile = argv[i + 1];
         }
+    }
+    if (wcscmp(mode, L"libwin") == 0) {
+        return foreign_library_main();
     }
     if (wcscmp(mode, L"holder") == 0) {
         return stub_holder(argc, argv, pidfile);
@@ -2882,4 +2887,160 @@ void fb_test_pump_messages(void) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Visible off-screen library-class window of our own process and a foreign-process
+// window of the same class/title for owner-resolution tests. Neither is on screen.
+static HWND g_test_lib_visible;
+static int g_test_lib_visible_class;
+
+static LRESULT CALLBACK fb_test_lib_visible_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+uint64_t fb_test_library_window_visible(void) {
+    if (g_test_lib_visible) {
+        return (uint64_t)(uintptr_t)g_test_lib_visible;
+    }
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = fb_test_lib_visible_wnd_proc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"BloodUiWindowClass";
+    ATOM a = RegisterClassExW(&wc);
+    if (a != 0) {
+        g_test_lib_visible_class = 1;
+    } else if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return 0;
+    }
+    g_test_lib_visible = CreateWindowExW(WS_EX_TOOLWINDOW, L"BloodUiWindowClass", L"frame-blood",
+                                         WS_POPUP | WS_VISIBLE, -30000, -30000, 60, 40, NULL, NULL,
+                                         inst, NULL);
+    return (uint64_t)(uintptr_t)g_test_lib_visible;
+}
+
+void fb_test_library_window_visible_close(void) {
+    if (g_test_lib_visible) {
+        DestroyWindow(g_test_lib_visible);
+        g_test_lib_visible = NULL;
+    }
+    if (g_test_lib_visible_class) {
+        UnregisterClassW(L"BloodUiWindowClass", GetModuleHandleW(NULL));
+        g_test_lib_visible_class = 0;
+    }
+}
+
+static LRESULT CALLBACK fb_foreign_lib_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CLOSE) {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int foreign_library_main(void) {
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = fb_foreign_lib_wnd_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"BloodUiWindowClass";
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return 1;
+    }
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"BloodUiWindowClass", L"frame-blood",
+                                WS_POPUP | WS_VISIBLE, -30000, -30000, 60, 40, NULL, NULL,
+                                wc.hInstance, NULL);
+    if (!hwnd) {
+        return 1;
+    }
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0u, 0u) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+static HANDLE g_foreign_proc;
+static DWORD g_foreign_pid;
+static HWND g_foreign_hwnd;
+
+static BOOL CALLBACK fb_foreign_window_find(HWND hwnd, LPARAM lp) {
+    (void)lp;
+    if (!IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, 64) == 0 || wcscmp(cls, L"BloodUiWindowClass") != 0) {
+        return TRUE;
+    }
+    DWORD pid = 0u;
+    if (GetWindowThreadProcessId(hwnd, &pid) == 0u || pid != g_foreign_pid) {
+        return TRUE;
+    }
+    g_foreign_hwnd = hwnd;
+    return FALSE;
+}
+
+int32_t fb_test_foreign_library_window_start(void) {
+    if (g_foreign_proc) {
+        return g_foreign_hwnd ? 1 : 0;
+    }
+    wchar_t self[4096];
+    DWORD n = GetModuleFileNameW(NULL, self, (DWORD)(sizeof(self) / sizeof(self[0])));
+    if (n == 0u || n >= (DWORD)(sizeof(self) / sizeof(self[0]))) {
+        return 0;
+    }
+    wchar_t cmd[4600];
+    swprintf(cmd, 4600u, L"\"%ls\" --fb-stub libwin", self);
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    g_foreign_proc = pi.hProcess;
+    g_foreign_pid = pi.dwProcessId;
+    g_foreign_hwnd = NULL;
+    for (int i = 0; i < 300 && !g_foreign_hwnd; i++) {
+        EnumWindows(fb_foreign_window_find, 0);
+        if (!g_foreign_hwnd) {
+            Sleep(10);
+        }
+    }
+    if (!g_foreign_hwnd) {
+        TerminateProcess(g_foreign_proc, 1);
+        WaitForSingleObject(g_foreign_proc, 1000u);
+        CloseHandle(g_foreign_proc);
+        g_foreign_proc = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+void fb_test_foreign_library_window_stop(void) {
+    if (g_foreign_hwnd) {
+        (void)PostMessageW(g_foreign_hwnd, WM_CLOSE, 0u, 0u);
+    }
+    if (g_foreign_proc) {
+        if (WaitForSingleObject(g_foreign_proc, 2000u) != WAIT_OBJECT_0) {
+            TerminateProcess(g_foreign_proc, 1);
+            (void)WaitForSingleObject(g_foreign_proc, 1000u);
+        }
+        CloseHandle(g_foreign_proc);
+        g_foreign_proc = NULL;
+    }
+    g_foreign_hwnd = NULL;
+    g_foreign_pid = 0u;
 }

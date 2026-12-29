@@ -117,13 +117,13 @@ test "pick result mapping treats cancel as empty and errors as text" {
         .Ok(paths) => assert paths.is_empty(),
         .Err(_) => assert false,
     }
-    let failed = std.bytes.of_str("the file dialog failed")
+    let failed = std.bytes.of_str("the file dialog failed (HRESULT 0x80070005)")
     match map_pick_result(1, 0, empty.view_of(), failed.view_of()) {
-        .Err(text) => assert text == "the file dialog failed",
+        .Err(text) => assert text == "Could not open the file dialog. (HRESULT 0x80070005)",
         .Ok(_) => assert false,
     }
     match map_pick_result(1, 0, empty.view_of(), none.view_of()) {
-        .Err(text) => assert text == "the file dialog failed",
+        .Err(text) => assert text == "Could not open the file dialog.",
         .Ok(_) => assert false,
     }
     let one = std.bytes.Bytes.new()
@@ -140,7 +140,6 @@ test "picker host rejects an invalid filter without starting a picker" {
         let empty: Vec<u8> = []
         let err: Vec<u8> = std.Vec.filled(256, 0)
         let rc = LibraryHost.pick_start(
-            0,
             empty.view_of(),
             empty.view_of(),
             mut err.view_of_mut(),
@@ -153,6 +152,38 @@ test "picker host rejects an invalid filter without starting a picker" {
             .Ok(_) => assert false,
         }
         pick_cancel()
+    }
+}
+
+test "picker errors show a short sentence with the HRESULT code" {
+    assert picker_error_text("the file dialog failed (HRESULT 0x80070005)") == "Could not open the file dialog. (HRESULT 0x80070005)"
+    assert picker_error_text("the file dialog could not be created (HRESULT 0x80004005)") == "Could not open the file dialog. (HRESULT 0x80004005)"
+    assert picker_error_text("the file dialog failed") == "Could not open the file dialog."
+    assert picker_error_text("") == "Could not open the file dialog."
+    assert picker_error_text("invalid file filter") == "invalid file filter"
+    assert picker_error_text("a file picker is already open") == "a file picker is already open"
+}
+
+test "picker owner is this process's visible library window only" {
+    provide { LibraryHost } {
+        LibraryHost.test_library_window_close()
+        LibraryHost.test_library_window_visible_close()
+        assert LibraryHost.picker_owner() == 0u64
+        // A hidden window of our own process is not a dialog owner.
+        let hidden = LibraryHost.test_library_window()
+        assert hidden != 0u64
+        assert LibraryHost.picker_owner() == 0u64
+        LibraryHost.test_library_window_close()
+        // A visible BloodUiWindowClass window of our own process is found.
+        let own = LibraryHost.test_library_window_visible()
+        defer LibraryHost.test_library_window_visible_close()
+        assert own != 0u64
+        assert LibraryHost.picker_owner() == own
+        LibraryHost.test_library_window_visible_close()
+        // Another process's visible window of the same class is ignored.
+        assert LibraryHost.test_foreign_library_window_start() == 1
+        defer LibraryHost.test_foreign_library_window_stop()
+        assert LibraryHost.picker_owner() == 0u64
     }
 }
 
