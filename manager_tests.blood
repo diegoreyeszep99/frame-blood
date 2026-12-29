@@ -20,11 +20,11 @@ priv fn args_eq(a: Vec<str>, b: [str]) -> bool {
 }
 
 priv fn temp_text(path: str) -> str needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_regular_bounded(path, 65536) catch {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, 65536)? } catch {
         std.sys.IoError { .. } => return ""
     }
-    raw.to_str() catch {
-        std.Malformed { .. } => ""
+    try { raw.to_str()? } catch {
+        std.Malformed { .. } => return ""
     }
 }
 
@@ -113,8 +113,6 @@ test "child arguments select image or video and forward settings" {
     assert args_eq(muted, ["video", "C:\\vids\\b.webm", "--monitor", "primary", "--manager-hwnd", "9"])
     let line = command_line("C:\\Program Files\\fb.exe", img)
     assert line == "\"C:\\Program Files\\fb.exe\" image C:\\pics\\a.png --manager-hwnd 123"
-    assert is_internal_child_args(["--manager-hwnd", "5"])
-    assert !is_internal_child_args(["image", "a.png"])
 }
 
 test "wallpaper name and failure reason come from paths and logs" {
@@ -156,4 +154,274 @@ test "settings file missing uses defaults, corrupt is backed up, unknown fields 
         assert wallpaper_state(default_settings()) == .None
     }
 }
+
+
+priv fn self_exe_text() -> str needs { ManagerHost } {
+    let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    let n = ManagerHost.self_path(mut buf.view_of_mut())
+    if n <= 0i64 {
+        return ""
+    }
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+}
+
+priv fn test_cfg(exe: str, settings_path: str, log_path: str, stub: str) -> ManagerConfig {
+    ManagerConfig { exe_path: exe.clone(), settings_path: settings_path.clone(), log_path: log_path.clone(), stub_mode: stub.clone(), tray: false }
+}
+
+priv fn pump_until_ready(mut m: Manager, cfg: ManagerConfig, timeout_ms: u64) -> bool needs { ManagerHost, std.sys.Fs } {
+    let end = now_ms() + timeout_ms
+    while now_ms() < end {
+        manager_pump(mut m, cfg, 20u32)
+        match m.current {
+            .Some(c) => if c.ready { return true },
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn pump_ms(mut m: Manager, cfg: ManagerConfig, ms: u64) needs { ManagerHost, std.sys.Fs } {
+    let end = now_ms() + ms
+    while now_ms() < end {
+        manager_pump(mut m, cfg, 20u32)
+    }
+}
+
+priv fn pump_until_done(mut m: Manager, cfg: ManagerConfig, timeout_ms: u64) -> bool needs { ManagerHost, std.sys.Fs } {
+    let end = now_ms() + timeout_ms
+    while now_ms() < end {
+        manager_pump(mut m, cfg, 20u32)
+        if m.done { return true }
+    }
+    m.done
+}
+
+test "manager stub ready, pause, resume and quit leave no child behind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-ready")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        assert !exe.is_empty()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        let stored = Settings { version: 1u64, wallpaper: pic.clone(), monitor: .All, volume: 50u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path).settings)
+        manager_start(mut m, cfg, now_ms())
+        assert pump_until_ready(mut m, cfg, 3000u64)
+        let child = match m.current { .Some(c) => c, .None => Child { token: 0u64, pid: 0u32, started_ms: 0u64, ready: false, failed: false, ready_deadline_ms: 0u64 } }
+        assert child.token != 0u64 && child.pid != 0u32
+        assert ManagerHost.process_alive(child.pid) == 1
+        manager_on_event(mut m, cfg, EV_MENU_PAUSE, 0u64, 0u64, now_ms())
+        assert m.paused
+        pump_ms(mut m, cfg, 200u64)
+        let log1 = temp_text(log_path)
+        assert log1.contains("stub ready")
+        assert log1.contains("stub paused")
+        manager_on_event(mut m, cfg, EV_MENU_PAUSE, 0u64, 0u64, now_ms())
+        assert !m.paused
+        pump_ms(mut m, cfg, 200u64)
+        assert temp_text(log_path).contains("stub resumed")
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 3000u64)
+        pump_ms(mut m, cfg, 100u64)
+        assert ManagerHost.process_alive(child.pid) == 0
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "manager stub child fail is reported in the log and schedules a retry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        let stored = Settings { version: 1u64, wallpaper: pic.clone(), monitor: .All, volume: 50u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "fail")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path).settings)
+        manager_start(mut m, cfg, now_ms())
+        let end = now_ms() + 2500u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg, 20u32)
+            if m.current is .None && m.retry_at_ms is .Some(_) {
+                break
+            }
+        }
+        assert m.current is .None
+        assert m.quick_failures == 1u32
+        assert m.retry_at_ms is .Some(_)
+        assert temp_text(log_path).contains("stub failure")
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "manager crash restarts with backoff and stops after repeated quick failures" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-crash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        let stored = Settings { version: 1u64, wallpaper: pic.clone(), monitor: .All, volume: 50u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "crash")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path).settings)
+        manager_start(mut m, cfg, now_ms())
+        // First crash schedules the first backoff step.
+        let end1 = now_ms() + 2000u64
+        while now_ms() < end1 {
+            manager_pump(mut m, cfg, 20u32)
+            if m.quick_failures >= 1u32 && m.retry_at_ms is .Some(_) {
+                break
+            }
+        }
+        assert m.quick_failures == 1u32
+        assert m.retry_at_ms is .Some(_)
+        // Repeated quick crashes end in GiveUp with a notice.
+        let end2 = now_ms() + 12000u64
+        while now_ms() < end2 {
+            manager_pump(mut m, cfg, 20u32)
+            if m.quick_failures == MAX_QUICK_FAILURES && m.retry_at_ms is .None {
+                break
+            }
+        }
+        assert m.quick_failures == MAX_QUICK_FAILURES
+        assert m.retry_at_ms is .None
+        assert m.last_notice_text.contains("repeated failures")
+        assert m.current is .None
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "manager switch keeps the old child until the new one is ready and keeps it on failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-switch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        let stored = Settings { version: 1u64, wallpaper: pic.clone(), monitor: .All, volume: 50u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored).is_ok()
+        let cfg_ready = test_cfg(exe, settings_path, log_path, "ready")
+        let cfg_delay = test_cfg(exe, settings_path, log_path, "delay:400")
+        let cfg_fail = test_cfg(exe, settings_path, log_path, "fail")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path).settings)
+        manager_start(mut m, cfg_ready, now_ms())
+        assert pump_until_ready(mut m, cfg_ready, 3000u64)
+        let old = match m.current { .Some(c) => c, .None => Child { token: 0u64, pid: 0u32, started_ms: 0u64, ready: false, failed: false, ready_deadline_ms: 0u64 } }
+        assert old.pid != 0u32 && ManagerHost.process_alive(old.pid) == 1
+        // Reload starts a delayed child while the old one keeps running.
+        manager_on_event(mut m, cfg_delay, EV_RELOAD, 0u64, 0u64, now_ms())
+        assert m.pending is .Some(_)
+        assert m.current is .Some(_)
+        pump_ms(mut m, cfg_delay, 150u64)
+        assert ManagerHost.process_alive(old.pid) == 1
+        let end = now_ms() + 3000u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg_delay, 20u32)
+            match m.current {
+                .Some(c) => if c.ready && c.token != old.token { break },
+                .None => {}
+            }
+        }
+        let newc = match m.current { .Some(c) => c, .None => old }
+        assert newc.token != old.token && newc.ready
+        assert m.pending is .None
+        assert ManagerHost.process_alive(newc.pid) == 1
+        pump_ms(mut m, cfg_delay, 400u64)
+        assert ManagerHost.process_alive(old.pid) == 0
+        // A failing new child leaves the current child running and shows the reason.
+        manager_on_event(mut m, cfg_fail, EV_RELOAD, 0u64, 0u64, now_ms())
+        let endf = now_ms() + 3000u64
+        while now_ms() < endf {
+            manager_pump(mut m, cfg_fail, 20u32)
+            if m.pending is .None && m.last_notice_text.contains("Could not switch") {
+                break
+            }
+        }
+        assert m.last_notice_text.contains("Could not switch")
+        assert m.last_notice_text.contains("stub failure")
+        match m.current {
+            .Some(c) => {
+                assert c.token == newc.token
+                assert c.ready
+            },
+            .None => assert false,
+        }
+        assert ManagerHost.process_alive(newc.pid) == 1
+        manager_on_event(mut m, cfg_fail, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg_fail, 3000u64)
+        pump_ms(mut m, cfg_fail, 100u64)
+        assert ManagerHost.process_alive(newc.pid) == 0
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "manager killed leaves no child in its job object" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-killed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let pidfile = td.join("child.pid")?
+        let bytes = std.bytes.of_str(pidfile)
+        assert ManagerHost.test_killed(bytes.view_of()) == 1
+    }
+}
+
+test "second manager instance is refused by the local named mutex" {
+    provide { std.sys.SystemEnv, ManagerHost } {
+        let name = "Local\\frame-blood-manager-test-${now_ms()}-${std.perf.now_ns()}"
+        assert ManagerHost.acquire_single(name) == 1
+        assert ManagerHost.acquire_single(name) == 0
+        ManagerHost.release_single()
+        assert ManagerHost.acquire_single(name) == 1
+        ManagerHost.release_single()
+    }
+}
+
+
+
+
+
+
+
+
+
+test "notify_running posts the reload event to the manager window" {
+    provide { std.sys.SystemEnv, ManagerHost } {
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        assert ManagerHost.notify_running() == 1
+        let _ = ManagerHost.wait(100u32)
+        let code: u32 = 0u32
+        let a: u64 = 0u64
+        let b: u64 = 0u64
+        assert ManagerHost.pop_event(mut code, mut a, mut b) == 1
+        assert code == EV_RELOAD
+    }
+}
+
 

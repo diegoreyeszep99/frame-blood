@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+﻿// SPDX-License-Identifier: GPL-3.0-only
 // Win32 host for the frame-blood manager: hidden tray window, tray icon and
 // menu, child processes in Job Objects, captured stderr log and message pump.
 // Supervision decisions live in manager.blood.
@@ -636,7 +636,7 @@ int64_t fb_mgr_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *log_path
     si.hStdInput = nul == INVALID_HANDLE_VALUE ? NULL : nul;
     si.hStdOutput = pipe_write;
     si.hStdError = pipe_write;
-    BOOL created = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+    BOOL created = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     if (nul != INVALID_HANDLE_VALUE && nul) {
         CloseHandle(nul);
     }
@@ -763,37 +763,6 @@ int32_t fb_mgr_notify_running(void) {
     return PostMessageW(hwnd, g_msg_reload, 0u, 0u) ? 1 : 0;
 }
 
-int32_t fb_mgr_console_attach(void) {
-    if (!AttachConsole(ATTACH_PARENT_PROCESS)) {
-        return 0;
-    }
-    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (!hout || hout == INVALID_HANDLE_VALUE || GetFileType(hout) == FILE_TYPE_UNKNOWN) {
-        HANDLE c = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (c != INVALID_HANDLE_VALUE) {
-            SetStdHandle(STD_OUTPUT_HANDLE, c);
-        }
-    }
-    HANDLE herr = GetStdHandle(STD_ERROR_HANDLE);
-    if (!herr || herr == INVALID_HANDLE_VALUE || GetFileType(herr) == FILE_TYPE_UNKNOWN) {
-        HANDLE c = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (c != INVALID_HANDLE_VALUE) {
-            SetStdHandle(STD_ERROR_HANDLE, c);
-        }
-    }
-    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
-    if (!hin || hin == INVALID_HANDLE_VALUE || GetFileType(hin) == FILE_TYPE_UNKNOWN) {
-        HANDLE c = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (c != INVALID_HANDLE_VALUE) {
-            SetStdHandle(STD_INPUT_HANDLE, c);
-        }
-    }
-    return 1;
-}
-
 static BOOL WINAPI mgr_console_ctrl(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
         ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_LOGOFF_EVENT ||
@@ -822,3 +791,4 @@ int32_t fb_mgr_console_ctrl_install(void) {
     }
     return 0;
 }
+

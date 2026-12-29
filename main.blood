@@ -1,4 +1,4 @@
-namespace frame_blood
+﻿namespace frame_blood
 
 // Commands: manager (no arguments), set, version, help, image and video.
 
@@ -101,9 +101,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     try {
         provide { Desktop, ManagerHost } {
             let args = std.os.args()
-            if !is_internal_child_args(args) {
-                let _ = ManagerHost.console_attach()
-            }
             match parse(args) {
                 .Manager => run_manager()?,
                 .Set(path) => run_set(path)?,
@@ -117,3 +114,4 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         }
     }
 }
+

@@ -1,4 +1,4 @@
-namespace frame_blood
+﻿namespace frame_blood
 
 test "version prints the version and exits zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
@@ -17,10 +17,7 @@ test "help prints help and exits zero" {
 }
 
 test "no arguments parses as the manager command" {
-    match parse([]) {
-        .Manager => {}
-        _ => assert false,
-    }
+    assert parse([]) is .Manager
 }
 
 test "set parses one path and rejects missing or extra arguments" {
@@ -132,3 +129,4 @@ test "video argument errors print a message on stderr and exit 2" {
         assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: invalid --volume '101' (use an integer from 0 to 100)\n"
     }
 }
+

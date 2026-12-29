@@ -209,13 +209,13 @@ pub fn quote_arg(arg: str) -> str {
     if arg.is_empty() {
         return "\"\""
     }
-    let needs_quotes = false
-    for i in 0..arg.len() {
+    let needs_quotes = for i in 0..arg.len() {
         let b = arg.byte(i)
         if b == ' ' || b == '\t' || b == '"' {
-            needs_quotes = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !needs_quotes {
         return arg.clone()
@@ -258,7 +258,7 @@ pub fn command_line(exe_path: str, args: [str]) -> str {
     out
 }
 
-pub fn child_args(wallpaper: str, monitor: MonitorChoice, volume: u32, muted: bool, auto_pause: bool, manager_hwnd: u64) -> Vec<str> {
+priv fn child_args(wallpaper: str, monitor: MonitorChoice, volume: u32, muted: bool, auto_pause: bool, manager_hwnd: u64) -> Vec<str> {
     let out: Vec<str> = []
     if is_video_wallpaper(wallpaper) {
         out.push("video")
@@ -299,15 +299,6 @@ pub fn parse_hwnd_text(raw: str) -> Option<u64> {
         return .None
     }
     .Some(value)
-}
-
-pub fn is_internal_child_args(args: [str]) -> bool {
-    for a in args {
-        if a == "--manager-hwnd" {
-            return true
-        }
-    }
-    false
 }
 
 @derive(Copy, Eq, Show)
@@ -383,7 +374,6 @@ extern service ManagerHost {
     fn forget_child(token: u64) = "fb_mgr_forget_child"
     fn process_alive(pid: u32) -> i32 = "fb_mgr_process_alive"
     fn notify_running() -> i32 = "fb_mgr_notify_running"
-    fn console_attach() -> i32 = "fb_mgr_console_attach"
     fn console_ctrl_install() -> i32 = "fb_mgr_console_ctrl_install"
     fn test_killed(pidfile: [u8]) -> i32 = "fb_test_manager_killed"
 }
@@ -454,11 +444,11 @@ pub fn tooltip_for(settings: Settings) -> str {
 }
 
 priv fn read_worker_log(cfg: ManagerConfig) -> str needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_regular_bounded(cfg.log_path, SETTINGS_MAX_BYTES) catch {
+    let raw = try { std.sys.Fs.read_regular_bounded(cfg.log_path, SETTINGS_MAX_BYTES)? } catch {
         std.sys.IoError { .. } => return ""
     }
-    raw.to_str() catch {
-        std.Malformed { .. } => ""
+    try { raw.to_str()? } catch {
+        std.Malformed { .. } => return ""
     }
 }
 
@@ -482,7 +472,7 @@ fn spawn_child(cfg: ManagerConfig, settings: Settings, now: u64) -> Option<Child
     let args: Vec<str> = if !cfg.stub_mode.is_empty() {
         ["--fb-stub", cfg.stub_mode.clone(), "--manager-hwnd", "${hwnd}"]
     } else {
-        child_args(settings.wallpaper.clone(), settings.monitor, settings.volume, settings.muted, settings.auto_pause, hwnd)
+        child_args(settings.wallpaper, settings.monitor, settings.volume, settings.muted, settings.auto_pause, hwnd)
     }
     let line = command_line(cfg.exe_path, args.view_of())
     let token = ManagerHost.spawn(line, cfg.log_path)
@@ -965,11 +955,11 @@ pub fn manager_pump(mut m: Manager, cfg: ManagerConfig, wait_ms: u32) needs { Ma
 
 pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
     let parent = std.path.parent(path) catch {
-        NotFound { .. } => ""
+        NotFound { .. } => return
     }
     if !parent.is_empty() {
         let _ = std.sys.Fs.create_dir(parent) catch {
-            std.sys.IoError { .. } => ()
+            std.sys.IoError { .. } => return
         }
     }
 }
@@ -1102,6 +1092,8 @@ pub fn run_set(path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, 
     }
     0u8
 }
+
+
 
 
 
