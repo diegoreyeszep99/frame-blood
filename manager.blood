@@ -6,11 +6,12 @@ namespace frame_blood
 
 pub const SCHEMA_VERSION: u64 = 1u64
 pub const SETTINGS_MAX_BYTES: u64 = 65536u64
-pub const QUICK_FAILURE_MS: u64 = 30000u64
+pub const HEALTHY_DECAY_MS: u64 = 300000u64
 pub const MAX_QUICK_FAILURES: u32 = 4u32
 pub const RESTART_BASE_MS: u64 = 1000u64
 pub const READY_TIMEOUT_MS: u64 = 15000u64
 pub const QUIT_TIMEOUT_MS: u64 = 4000u64
+pub const RETIRE_TIMEOUT_MS: u64 = 3000u64
 pub const SINGLE_INSTANCE_NAME: str = "Local\\frame-blood-manager"
 
 @derive(Copy, Eq, Show)
@@ -308,18 +309,22 @@ pub enum RestartDecision {
     GiveUp
 }
 
-pub fn decide_restart(quit_requested: bool, ran_ms: u64, prev_quick_failures: u32) -> RestartDecision {
+/// Every crash counts, including a child killed at the 15 s ready timeout and
+/// one that crashes after 31 s (still below HEALTHY_DECAY_MS). A run of at
+/// least HEALTHY_DECAY_MS removes one earlier failure instead of resetting all.
+pub fn decide_restart(quit_requested: bool, ran_ms: u64, prev_failures: u32) -> RestartDecision {
     if quit_requested {
         return .Ignore
     }
-    if ran_ms >= QUICK_FAILURE_MS {
-        return .Restart { quick_failures: 0u32, delay_ms: RESTART_BASE_MS }
+    let next = if ran_ms >= HEALTHY_DECAY_MS {
+        if prev_failures > 0u32 { prev_failures - 1u32 } else { 0u32 }
+    } else {
+        prev_failures + 1u32
     }
-    let next = prev_quick_failures + 1u32
     if next >= MAX_QUICK_FAILURES {
         return .GiveUp
     }
-    let delay = RESTART_BASE_MS << (next - 1u32).to_u64()
+    let delay = if next == 0u32 { RESTART_BASE_MS } else { RESTART_BASE_MS << (next - 1u32).to_u64() }
     .Restart { quick_failures: next, delay_ms: delay }
 }
 
@@ -394,6 +399,7 @@ pub struct Child {
     pub ready: bool
     pub failed: bool
     pub ready_deadline_ms: u64
+    pub retired_at_ms: u64 = 0u64
 }
 
 pub struct Manager {
@@ -407,6 +413,7 @@ pub struct Manager {
     pub quitting: bool
     pub quit_deadline_ms: u64
     pub reload_wanted: bool
+    pub settings_corrupt: bool
     pub last_notice_title: str
     pub last_notice_text: str
     pub done: bool
@@ -416,9 +423,10 @@ pub fn now_ms() -> u64 {
     std.perf.now_ns() / 1_000_000u64
 }
 
-pub fn manager_new(settings: Settings) -> Manager {
+pub fn manager_new(loaded: LoadedSettings) -> Manager {
+    let corrupt = loaded.status == .CorruptBackedUp
     Manager {
-        settings: settings.clone()
+        settings: loaded.settings.clone()
         current: .None
         pending: .None
         retiring: []
@@ -428,6 +436,7 @@ pub fn manager_new(settings: Settings) -> Manager {
         quitting: false
         quit_deadline_ms: 0u64
         reload_wanted: false
+        settings_corrupt: corrupt
         last_notice_title: ""
         last_notice_text: ""
         done: false
@@ -534,6 +543,10 @@ pub fn manager_start(mut m: Manager, cfg: ManagerConfig, now: u64) needs { Manag
     }
     update_tooltip(mut m, cfg)
     let _ = ManagerHost.set_paused(0u32)
+    if m.settings_corrupt {
+        m.settings_corrupt = false
+        emit_notice(mut m, cfg, "frame-blood", "Settings were invalid; backed up to ${cfg.settings_path}.bak; started with defaults")
+    }
     match wallpaper_state(m.settings) {
         .None => {}
         .Missing => {
@@ -548,12 +561,14 @@ pub fn manager_start(mut m: Manager, cfg: ManagerConfig, now: u64) needs { Manag
     }
 }
 
-priv fn stop_current(mut m: Manager) needs { ManagerHost } {
+priv fn stop_current(mut m: Manager, now: u64) needs { ManagerHost } {
     match m.current {
         .Some(old) => {
             if old.ready {
                 let _ = ManagerHost.control(old.token, CMD_QUIT)
-                m.retiring.push(old)
+                let retired = old
+                retired.retired_at_ms = now
+                m.retiring.push(retired)
             } else {
                 ManagerHost.forget_child(old.token)
             }
@@ -569,7 +584,7 @@ pub fn manager_request_switch(mut m: Manager, cfg: ManagerConfig, now: u64) need
     }
     match wallpaper_state(m.settings) {
         .None => {
-            stop_current(mut m)
+            stop_current(mut m, now)
             update_tooltip(mut m, cfg)
             m.quick_failures = 0u32
             m.retry_at_ms = .None
@@ -641,7 +656,9 @@ pub fn manager_on_event(mut m: Manager, cfg: ManagerConfig, code: u32, a: u64, b
             .Some(p) => {
                 if p.ready {
                     let _ = ManagerHost.control(p.token, CMD_QUIT)
-                    m.retiring.push(p)
+                    let retired = p
+                    retired.retired_at_ms = now
+                    m.retiring.push(retired)
                 } else {
                     ManagerHost.forget_child(p.token)
                 }
@@ -659,6 +676,10 @@ pub fn manager_on_event(mut m: Manager, cfg: ManagerConfig, code: u32, a: u64, b
             return
         }
         let loaded = load_settings_at(cfg.settings_path)
+        if loaded.status == .CorruptBackedUp {
+            emit_notice(mut m, cfg, "frame-blood", "Settings were invalid; backed up to ${cfg.settings_path}.bak; keeping the current wallpaper")
+            return
+        }
         m.settings = loaded.settings
         if m.pending is .Some(_) {
             m.reload_wanted = true
@@ -678,7 +699,9 @@ pub fn manager_on_event(mut m: Manager, cfg: ManagerConfig, code: u32, a: u64, b
                         .Some(old) => {
                             if old.ready {
                                 let _ = ManagerHost.control(old.token, CMD_QUIT)
-                                m.retiring.push(old)
+                                let retired = old
+                                retired.retired_at_ms = now
+                                m.retiring.push(retired)
                             } else {
                                 ManagerHost.forget_child(old.token)
                             }
@@ -819,6 +842,17 @@ pub fn manager_tick(mut m: Manager, cfg: ManagerConfig, now: u64) needs { Manage
         }
         return
     }
+    if m.retiring.len() > 0u64 {
+        let keep: Vec<Child> = []
+        for r in m.retiring {
+            if r.retired_at_ms > 0u64 && now >= r.retired_at_ms + RETIRE_TIMEOUT_MS {
+                ManagerHost.forget_child(r.token)
+            } else {
+                keep.push(r)
+            }
+        }
+        m.retiring = keep
+    }
     let reload_now = false
     match m.pending {
         .Some(p) => {
@@ -935,6 +969,14 @@ pub fn manager_wait_timeout(m: Manager) -> u32 {
         }
         .None => {}
     }
+    for r in m.retiring {
+        if r.retired_at_ms > 0u64 {
+            let deadline = r.retired_at_ms + RETIRE_TIMEOUT_MS
+            if deadline > now && deadline - now < wait_ms {
+                wait_ms = deadline - now
+            }
+        }
+    }
     wait_ms.to_u32()
 }
 
@@ -1027,7 +1069,7 @@ pub fn run_manager() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, Manag
     }
     let _ = ManagerHost.console_ctrl_install()
     let loaded = load_settings_at(cfg.settings_path)
-    let m = manager_new(loaded.settings)
+    let m = manager_new(loaded)
     manager_start(mut m, cfg, now_ms())
     while !m.done {
         let wait_ms = manager_wait_timeout(m)

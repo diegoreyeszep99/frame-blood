@@ -2380,6 +2380,7 @@ static UINT g_stub_msg_failed;
 static UINT g_stub_msg_pause;
 static UINT g_stub_msg_resume;
 static UINT g_stub_msg_quit;
+static int g_stub_ignore_quit;
 
 static void stub_eprint(const char *text) {
     HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
@@ -2397,7 +2398,9 @@ static LRESULT CALLBACK stub_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_stub_mgr_hwnd && from == g_stub_mgr_hwnd &&
             GetWindowThreadProcessId(from, &pid) != 0 && pid == g_stub_mgr_pid) {
             if (msg == g_stub_msg_quit) {
-                PostQuitMessage(0);
+                if (!g_stub_ignore_quit) {
+                    PostQuitMessage(0);
+                }
             } else if (msg == g_stub_msg_pause) {
                 stub_eprint("stub paused\n");
             } else {
@@ -2546,6 +2549,9 @@ static int stub_main(int argc, LPWSTR *argv, int mode_idx) {
         }
         Sleep(120);
         return 3;
+    }
+    if (wcsncmp(mode, L"ignorequit", 10) == 0) {
+        g_stub_ignore_quit = 1;
     }
     if (wcsncmp(mode, L"delay:", 6) == 0) {
         int ms = _wtoi(mode + 6);

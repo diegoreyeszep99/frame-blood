@@ -86,13 +86,20 @@ test "serialize writes monitor choice and volume" {
     assert !back.muted && !back.auto_pause
 }
 
-test "restart decision backs off, resets after a long run and gives up after repeated quick failures" {
+test "restart decision backs off, counts slow crashes and decays only after a healthy run" {
     assert decide_restart(true, 0u64, 0u32) is .Ignore
     assert decide_restart(false, 0u64, 0u32) is .Restart { quick_failures: 1u32, delay_ms: 1000u64 }
     assert decide_restart(false, 10u64, 1u32) is .Restart { quick_failures: 2u32, delay_ms: 2000u64 }
     assert decide_restart(false, 10u64, 2u32) is .Restart { quick_failures: 3u32, delay_ms: 4000u64 }
     assert decide_restart(false, 10u64, 3u32) is .GiveUp
-    assert decide_restart(false, QUICK_FAILURE_MS, 3u32) is .Restart { quick_failures: 0u32, delay_ms: 1000u64 }
+    // A child killed at the ready timeout, or crashing every 31 s, still counts.
+    assert decide_restart(false, READY_TIMEOUT_MS, 0u32) is .Restart { quick_failures: 1u32, delay_ms: 1000u64 }
+    assert decide_restart(false, READY_TIMEOUT_MS, 3u32) is .GiveUp
+    assert decide_restart(false, 31000u64, 0u32) is .Restart { quick_failures: 1u32, delay_ms: 1000u64 }
+    assert decide_restart(false, 31000u64, 3u32) is .GiveUp
+    // A long healthy run decays one failure instead of resetting to zero.
+    assert decide_restart(false, HEALTHY_DECAY_MS, 3u32) is .Restart { quick_failures: 2u32, delay_ms: 2000u64 }
+    assert decide_restart(false, HEALTHY_DECAY_MS, 0u32) is .Restart { quick_failures: 0u32, delay_ms: 1000u64 }
 }
 
 test "Windows argument quoting handles spaces, quotes and trailing backslashes" {
@@ -213,7 +220,7 @@ test "manager stub ready, pause, resume and quit leave no child behind" {
         ensure_parent_dir(log_path)
         assert ManagerHost.init() == 1
         defer ManagerHost.cleanup()
-        let m = manager_new(load_settings_at(settings_path).settings)
+        let m = manager_new(load_settings_at(settings_path))
         manager_start(mut m, cfg, now_ms())
         assert pump_until_ready(mut m, cfg, 3000u64)
         let child = match m.current { .Some(c) => c, .None => Child { token: 0u64, pid: 0u32, started_ms: 0u64, ready: false, failed: false, ready_deadline_ms: 0u64 } }
@@ -252,7 +259,7 @@ test "manager stub child fail is reported in the log and schedules a retry" {
         ensure_parent_dir(log_path)
         assert ManagerHost.init() == 1
         defer ManagerHost.cleanup()
-        let m = manager_new(load_settings_at(settings_path).settings)
+        let m = manager_new(load_settings_at(settings_path))
         manager_start(mut m, cfg, now_ms())
         let end = now_ms() + 2500u64
         while now_ms() < end {
@@ -284,7 +291,7 @@ test "manager crash restarts with backoff and stops after repeated quick failure
         ensure_parent_dir(log_path)
         assert ManagerHost.init() == 1
         defer ManagerHost.cleanup()
-        let m = manager_new(load_settings_at(settings_path).settings)
+        let m = manager_new(load_settings_at(settings_path))
         manager_start(mut m, cfg, now_ms())
         // First crash schedules the first backoff step.
         let end1 = now_ms() + 2000u64
@@ -329,7 +336,7 @@ test "manager switch keeps the old child until the new one is ready and keeps it
         ensure_parent_dir(log_path)
         assert ManagerHost.init() == 1
         defer ManagerHost.cleanup()
-        let m = manager_new(load_settings_at(settings_path).settings)
+        let m = manager_new(load_settings_at(settings_path))
         manager_start(mut m, cfg_ready, now_ms())
         assert pump_until_ready(mut m, cfg_ready, 3000u64)
         let old = match m.current { .Some(c) => c, .None => Child { token: 0u64, pid: 0u32, started_ms: 0u64, ready: false, failed: false, ready_deadline_ms: 0u64 } }
@@ -425,3 +432,121 @@ test "notify_running posts the reload event to the manager window" {
 }
 
 
+
+
+test "manager notifies once when corrupt settings are backed up at startup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-corrupt-start")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        std.sys.write_text(settings_path, "{bad json")?
+        let loaded = load_settings_at(settings_path)
+        assert loaded.status == .CorruptBackedUp
+        assert temp_text("$settings_path.bak") == "{bad json"
+        let cfg = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(loaded)
+        manager_start(mut m, cfg, now_ms())
+        assert m.last_notice_text.contains(".bak")
+        assert m.last_notice_text.contains("started with defaults")
+        assert !m.settings_corrupt
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "manager reload with corrupt settings notifies and keeps the current wallpaper" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-corrupt-reload")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        let stored = Settings { version: 1u64, wallpaper: pic.clone(), monitor: .All, volume: 50u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        manager_start(mut m, cfg, now_ms())
+        assert pump_until_ready(mut m, cfg, 3000u64)
+        let old = match m.current { .Some(c) => c, .None => Child { token: 0u64, pid: 0u32, started_ms: 0u64, ready: false, failed: false, ready_deadline_ms: 0u64 } }
+        assert old.pid != 0u32
+        std.sys.write_text(settings_path, "{bad json")?
+        manager_on_event(mut m, cfg, EV_RELOAD, 0u64, 0u64, now_ms())
+        pump_ms(mut m, cfg, 150u64)
+        assert m.last_notice_text.contains(".bak")
+        assert m.last_notice_text.contains("keeping the current wallpaper")
+        match m.current {
+            .Some(c) => {
+                assert c.token == old.token
+                assert c.ready
+            },
+            .None => assert false,
+        }
+        assert ManagerHost.process_alive(old.pid) == 1
+        assert temp_text("$settings_path.bak") == "{bad json"
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 3000u64)
+        pump_ms(mut m, cfg, 100u64)
+        assert ManagerHost.process_alive(old.pid) == 0
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "manager terminates a retired child that ignores quit after the retire timeout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-retire")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        let stored = Settings { version: 1u64, wallpaper: pic.clone(), monitor: .All, volume: 50u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored).is_ok()
+        let cfg_old = test_cfg(exe, settings_path, log_path, "ignorequit")
+        let cfg_new = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        manager_start(mut m, cfg_old, now_ms())
+        assert pump_until_ready(mut m, cfg_old, 3000u64)
+        let old = match m.current { .Some(c) => c, .None => Child { token: 0u64, pid: 0u32, started_ms: 0u64, ready: false, failed: false, ready_deadline_ms: 0u64 } }
+        assert old.pid != 0u32
+        manager_on_event(mut m, cfg_new, EV_RELOAD, 0u64, 0u64, now_ms())
+        let end = now_ms() + 3000u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg_new, 20u32)
+            match m.current {
+                .Some(c) => if c.ready && c.token != old.token { break },
+                .None => {}
+            }
+        }
+        let newc = match m.current { .Some(c) => c, .None => old }
+        assert newc.token != old.token && newc.ready
+        assert m.retiring.len() == 1u64
+        assert ManagerHost.process_alive(old.pid) == 1
+        let end2 = now_ms() + 4000u64
+        while now_ms() < end2 {
+            manager_pump(mut m, cfg_new, 20u32)
+            if m.retiring.len() == 0u64 {
+                break
+            }
+        }
+        assert m.retiring.len() == 0u64
+        assert ManagerHost.process_alive(old.pid) == 0
+        manager_on_event(mut m, cfg_new, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg_new, 3000u64)
+        pump_ms(mut m, cfg_new, 100u64)
+        assert ManagerHost.process_alive(newc.pid) == 0
+        manager_force_cleanup(mut m)
+    }
+}

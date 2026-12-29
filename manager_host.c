@@ -10,7 +10,6 @@
 #include <string.h>
 
 #define FB_MGR_MAX_CHILDREN 8
-#define FB_MGR_LOG_CAP 65536u
 #define FB_MGR_EVENT_CAP 256
 #define FB_MGR_TRAY_CB (WM_APP + 2u)
 #define FB_MGR_TRAY_ID 1u
@@ -37,9 +36,6 @@ typedef struct FbMgrChild {
     int ready;
     int failed;
     int exit_queued;
-    HANDLE pipe_read;
-    HANDLE log_file;
-    uint64_t log_written;
 } FbMgrChild;
 
 static HWND g_mgr_hwnd;
@@ -70,9 +66,30 @@ void fb_mgr_forget_child(uint64_t token);
 static BOOL WINAPI mgr_console_ctrl(DWORD ctrl_type);
 static int32_t fb_mgr_remove_tray_internal(void);
 
+static int is_child_event(uint32_t code) {
+    return code == FB_MGR_EVENT_CHILD_READY || code == FB_MGR_EVENT_CHILD_FAILED ||
+           code == FB_MGR_EVENT_CHILD_EXITED;
+}
+
 static void push_event(uint32_t code, uint64_t a, uint64_t b) {
     if (g_event_count >= FB_MGR_EVENT_CAP) {
-        return;
+        // Prefer dropping the oldest non-child event; child events drive supervision.
+        int drop = -1;
+        for (int i = 0; i < g_event_count; i++) {
+            uint32_t ev_code = g_events[(g_event_head + i) % FB_MGR_EVENT_CAP].code;
+            if (!is_child_event(ev_code)) {
+                drop = i;
+                break;
+            }
+        }
+        if (drop < 0) {
+            drop = 0;
+        }
+        for (int j = drop; j + 1 < g_event_count; j++) {
+            g_events[(g_event_head + j) % FB_MGR_EVENT_CAP] =
+                g_events[(g_event_head + j + 1) % FB_MGR_EVENT_CAP];
+        }
+        g_event_count--;
     }
     int at = (g_event_head + g_event_count) % FB_MGR_EVENT_CAP;
     g_events[at].code = code;
@@ -85,9 +102,7 @@ static void remove_events_for_token(uint64_t token) {
     int out = 0;
     for (int i = 0; i < g_event_count; i++) {
         FbMgrEvent ev = g_events[(g_event_head + i) % FB_MGR_EVENT_CAP];
-        int child_event = ev.code == FB_MGR_EVENT_CHILD_READY || ev.code == FB_MGR_EVENT_CHILD_FAILED ||
-                          ev.code == FB_MGR_EVENT_CHILD_EXITED;
-        if (child_event && ev.a == token) {
+        if (is_child_event(ev.code) && ev.a == token) {
             continue;
         }
         g_events[(g_event_head + out) % FB_MGR_EVENT_CAP] = ev;
@@ -468,56 +483,16 @@ void fb_mgr_set_paused(uint32_t paused) {
     g_tray_paused = paused != 0u ? 1 : 0;
 }
 
-static void drain_pipe(FbMgrChild *rec) {
-    if (!rec || !rec->pipe_read) {
-        return;
-    }
-    for (;;) {
-        DWORD avail = 0;
-        if (!PeekNamedPipe(rec->pipe_read, NULL, 0, NULL, &avail, NULL)) {
-            DWORD err = GetLastError();
-            if (err == ERROR_BROKEN_PIPE || err == ERROR_INVALID_HANDLE) {
-                CloseHandle(rec->pipe_read);
-                rec->pipe_read = NULL;
-            }
-            return;
-        }
-        if (avail == 0) {
-            return;
-        }
-        char buf[1024];
-        DWORD want = avail > (DWORD)sizeof(buf) ? (DWORD)sizeof(buf) : avail;
-        DWORD got = 0;
-        if (!ReadFile(rec->pipe_read, buf, want, &got, NULL) || got == 0) {
-            return;
-        }
-        if (rec->log_file && rec->log_written < FB_MGR_LOG_CAP) {
-            uint64_t room = FB_MGR_LOG_CAP - rec->log_written;
-            DWORD n = (uint64_t)got < room ? got : (DWORD)room;
-            DWORD wrote = 0;
-            if (WriteFile(rec->log_file, buf, n, &wrote, NULL)) {
-                rec->log_written += wrote;
-            }
-        }
-    }
-}
-
 int32_t fb_mgr_wait(uint32_t timeout_ms) {
     if (!g_mgr_hwnd) {
         return 0;
     }
-    HANDLE handles[FB_MGR_MAX_CHILDREN * 2];
+    HANDLE handles[FB_MGR_MAX_CHILDREN];
     DWORD n_handles = 0;
     for (int i = 0; i < FB_MGR_MAX_CHILDREN; i++) {
         FbMgrChild *rec = &g_children[i];
-        if (!rec->used || rec->exit_queued) {
-            continue;
-        }
-        if (rec->process) {
+        if (rec->used && !rec->exit_queued && rec->process) {
             handles[n_handles++] = rec->process;
-        }
-        if (rec->pipe_read) {
-            handles[n_handles++] = rec->pipe_read;
         }
     }
     if (timeout_ms > 10000u) {
@@ -539,17 +514,7 @@ int32_t fb_mgr_wait(uint32_t timeout_ms) {
         if (!rec->used || rec->exit_queued) {
             continue;
         }
-        drain_pipe(rec);
         if (rec->process && WaitForSingleObject(rec->process, 0u) == WAIT_OBJECT_0) {
-            drain_pipe(rec);
-            if (rec->pipe_read) {
-                CloseHandle(rec->pipe_read);
-                rec->pipe_read = NULL;
-            }
-            if (rec->log_file) {
-                CloseHandle(rec->log_file);
-                rec->log_file = NULL;
-            }
             DWORD code = 0;
             if (!GetExitCodeProcess(rec->process, &code)) {
                 code = 1;
@@ -599,20 +564,14 @@ int64_t fb_mgr_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *log_path
     memset(&sa, 0, sizeof(sa));
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
-    HANDLE pipe_read = NULL;
-    HANDLE pipe_write = NULL;
     HANDLE log_file = NULL;
     HANDLE job = NULL;
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
     int ok = 0;
-    if (!CreatePipe(&pipe_read, &pipe_write, &sa, 0)) {
-        goto done;
-    }
-    (void)SetHandleInformation(pipe_read, HANDLE_FLAG_INHERIT, 0);
     log_file = CreateFileW(wlog, GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                           &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (log_file == INVALID_HANDLE_VALUE) {
         log_file = NULL;
         goto done;
@@ -634,8 +593,8 @@ int64_t fb_mgr_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *log_path
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = nul == INVALID_HANDLE_VALUE ? NULL : nul;
-    si.hStdOutput = pipe_write;
-    si.hStdError = pipe_write;
+    si.hStdOutput = log_file;
+    si.hStdError = log_file;
     BOOL created = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     if (nul != INVALID_HANDLE_VALUE && nul) {
         CloseHandle(nul);
@@ -643,21 +602,19 @@ int64_t fb_mgr_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *log_path
     if (!created) {
         const char *msg = "frame-blood: could not start the wallpaper process\n";
         DWORD wrote = 0;
-        if (log_file) {
-            (void)WriteFile(log_file, msg, (DWORD)strlen(msg), &wrote, NULL);
-        }
+        (void)WriteFile(log_file, msg, (DWORD)strlen(msg), &wrote, NULL);
         goto done;
     }
+    CloseHandle(log_file);
+    log_file = NULL;
     if (!AssignProcessToJobObject(job, pi.hProcess)) {
         TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
         goto done;
     }
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
-    CloseHandle(pipe_write);
-    pipe_write = NULL;
+    if (ResumeThread(pi.hThread) == (DWORD)-1) {
+        TerminateProcess(pi.hProcess, 1);
+        goto done;
+    }
     FbMgrChild *rec = &g_children[slot];
     memset(rec, 0, sizeof(*rec));
     rec->used = 1;
@@ -665,18 +622,16 @@ int64_t fb_mgr_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *log_path
     rec->pid = pi.dwProcessId;
     rec->job = job;
     rec->process = pi.hProcess;
-    rec->pipe_read = pipe_read;
-    rec->log_file = log_file;
     job = NULL;
-    pipe_read = NULL;
-    log_file = NULL;
+    pi.hProcess = NULL;
+    CloseHandle(pi.hThread);
+    pi.hThread = NULL;
     ok = 1;
 done:
-    if (pipe_read) CloseHandle(pipe_read);
-    if (pipe_write) CloseHandle(pipe_write);
+    if (pi.hThread) CloseHandle(pi.hThread);
+    if (pi.hProcess) CloseHandle(pi.hProcess);
     if (log_file) CloseHandle(log_file);
     if (job) CloseHandle(job);
-    if (!ok && pi.hProcess) CloseHandle(pi.hProcess);
     HeapFree(GetProcessHeap(), 0, wcmd);
     HeapFree(GetProcessHeap(), 0, wlog);
     if (ok) {
@@ -692,7 +647,14 @@ uint32_t fb_mgr_child_pid(uint64_t token) {
 
 int32_t fb_mgr_control(uint64_t token, uint32_t command) {
     FbMgrChild *rec = find_child_by_token(token);
-    if (!rec || !rec->observer || !IsWindow(rec->observer)) {
+    if (!rec || rec->exit_queued || !rec->observer || !IsWindow(rec->observer)) {
+        return 0;
+    }
+    if (!rec->process || WaitForSingleObject(rec->process, 0u) == WAIT_OBJECT_0) {
+        return 0;
+    }
+    DWORD owner = 0u;
+    if (GetWindowThreadProcessId(rec->observer, &owner) == 0u || owner != rec->pid) {
         return 0;
     }
     UINT msg = 0;
@@ -719,14 +681,6 @@ void fb_mgr_forget_child(uint64_t token) {
             (void)TerminateJobObject(rec->job, 1u);
         }
         (void)WaitForSingleObject(rec->process, 500u);
-    }
-    if (rec->pipe_read) {
-        CloseHandle(rec->pipe_read);
-        rec->pipe_read = NULL;
-    }
-    if (rec->log_file) {
-        CloseHandle(rec->log_file);
-        rec->log_file = NULL;
     }
     if (rec->job) {
         CloseHandle(rec->job);

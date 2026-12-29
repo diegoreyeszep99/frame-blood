@@ -1,4 +1,4 @@
-# frame-blood
+﻿# frame-blood
 
 A live wallpaper engine for Windows, written in the [Blood](https://github.com/anomalyco/blood)
 programming language. It is a modified port of
@@ -45,7 +45,9 @@ Settings live in `%APPDATA%\frame-blood\settings.json` (JSON, schema `version: 1
 ```
 
 Unknown fields are skipped; missing fields use defaults. A corrupt or invalid
-file is copied to `settings.json.bak` and replaced with defaults. Writes go
+file is copied to settings.json.bak and replaced with defaults with a tray
+notification naming the .bak file; a reload with an invalid file keeps the
+current wallpaper. Writes go
 through a temporary file renamed over the target. `set <path>` accepts an
 existing local regular file, stores its full path and notifies a running
 manager to switch; without a manager it only stores the wallpaper and says so.
@@ -55,14 +57,18 @@ not started.
 The manager runs the wallpaper as a child of the same executable, using the
 `image` or `video` command plus an internal `--manager-hwnd <handle>` argument.
 The child runs without a console window, in a Job Object with
-`KILL_ON_JOB_CLOSE`, with stderr captured (max 64 KiB) to
-`%LOCALAPPDATA%\frame-blood\worker.log`. Switching starts the new child and
+KILL_ON_JOB_CLOSE, with stdout/stderr written directly to
+%LOCALAPPDATA%\\frame-blood\\worker.log (truncated on each launch). Switching
+starts the new child and
 waits until it reports ready (15 s timeout), then asks the old child to quit, so
 the desktop never flashes; if the new child fails, the old one keeps running
-and a tray notification shows the reason. A crash restarts with backoff
-(1 s, 2 s, 4 s) and stops after four quick failures with a tray notification;
-a normal quit is not a crash. Quit and shutdown ask children to quit and close
-the Job Objects, so no child is left behind.
+and a tray notification shows the reason. A retired child that ignores quit is
+terminated through its Job Object after 3 s. Crashes restart with backoff
+(1 s, 2 s, 4 s); a failure counts whether it came quickly, at the 15 s ready
+timeout or after 31 s, and a run of 5 healthy minutes removes one earlier
+failure. Four failures stop the wallpaper with a tray notification; a normal
+quit is not a crash. Quit and shutdown ask children to quit and close the Job
+Objects, so no child is left behind.
 
 The manager and child exchange registered window messages (`FrameBloodManagerReady`,
 `FrameBloodManagerFailed`, `FrameBloodManagerPause`, `FrameBloodManagerResume`,
@@ -192,3 +198,4 @@ libmpv pause and Media Foundation probes (play, loop, pause, release, resume,
 stop, fallback, bad-file and multi-monitor one-decoder cases) run when
 `FRAME_BLOOD_TEST_CLIP` names a local short video file; without it the probe
 tests are skipped.
+
