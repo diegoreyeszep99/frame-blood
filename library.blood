@@ -91,22 +91,6 @@ pub fn serialize_library(lib: Library) -> str {
     std.json.encode(file)
 }
 
-/// Adds a valid local path unless it is a case-insensitive duplicate or the list is full.
-priv fn library_add(mut lib: Library, path: str) -> bool {
-    if !path_is_valid(path) {
-        return false
-    }
-    if lib.items.len() >= LIBRARY_MAX_ITEMS {
-        return false
-    }
-    let duplicate = library_contains(lib.items, path)
-    if duplicate {
-        return false
-    }
-    lib.items.push(path.clone())
-    true
-}
-
 /// Removes the first case-insensitive match; returns whether anything was removed.
 pub fn library_remove(mut lib: Library, path: str) -> bool {
     let found: Option<u64> = .None
@@ -117,14 +101,9 @@ pub fn library_remove(mut lib: Library, path: str) -> bool {
         }
     }
     let .Some(ix) = found else { return false }
-    let old = move lib.items
-    let out: Vec<str> = []
-    for i in 0..old.len() {
-        if i != ix {
-            out.push(old[i].clone())
-        }
+    let _ = lib.items.remove(ix) catch {
+        std.NotFound {} => return false
     }
-    lib.items = move out
     true
 }
 
@@ -141,28 +120,39 @@ pub struct AddFilesOutcome {
     pub added: Vec<str>
 }
 
+priv fn add_files_note_duplicate(mut summary: AddFilesSummary) {
+    summary.duplicates += 1u64
+}
+
+priv fn add_files_note_rejected(mut summary: AddFilesSummary) {
+    summary.rejected += 1u64
+}
+
+/// Records one validated, non-duplicate path: accepted while below the cap, full after it.
+priv fn add_files_accept(mut lib: Library, mut summary: AddFilesSummary, mut added: Vec<str>, path: str) {
+    if lib.items.len() >= LIBRARY_MAX_ITEMS {
+        summary.full += 1u64
+    } else {
+        lib.items.push(path.clone())
+        summary.accepted += 1u64
+        added.push(path.clone())
+    }
+}
+
 /// Validates picked files, adds good non-duplicate ones and stops at the item cap.
 /// Path checks and content checks live only in validate_added_file.
-pub fn add_files_to_library(mut lib: Library, paths: [str]) -> AddFilesOutcome needs { std.sys.Fs } {
+priv fn add_files_to_library(mut lib: Library, paths: [str]) -> AddFilesOutcome needs { std.sys.Fs } {
     let summary = AddFilesSummary {}
     let added: Vec<str> = []
     for i in 0..paths.len() {
         let path = paths[i]
         if library_contains(lib.items, path) {
-            summary.duplicates += 1u64
+            add_files_note_duplicate(mut summary)
             continue
         }
         match validate_added_file(path) {
-            .Ok(_) => {
-                if lib.items.len() >= LIBRARY_MAX_ITEMS {
-                    summary.full += 1u64
-                } else {
-                    lib.items.push(path.clone())
-                    summary.accepted += 1u64
-                    added.push(path.clone())
-                }
-            },
-            .Err(_) => summary.rejected += 1u64,
+            .Ok(_) => add_files_accept(mut lib, mut summary, mut added, path),
+            .Err(_) => add_files_note_rejected(mut summary),
         }
     }
     AddFilesOutcome { summary, added }
@@ -333,6 +323,7 @@ pub struct LibraryState {
     pub paused: bool = false
     pub manager_running: bool = false
     pub picking: bool = false
+    pub pending_active: bool = false
     pub notice: str = ""
     pub monitor_count: u64 = 0u64
     pub monitor: MonitorChoice = .All
@@ -402,16 +393,7 @@ pub fn library_state_from(lib: Library, settings: Settings, monitor_count: u64) 
     }
     for i in 0..paths.len() {
         let path: str = paths[i].clone()
-        let missing = !regular_file_exists(path)
-        s.items.push(LibraryItem {
-            path: path.clone()
-            name: item_name(path)
-            kind: kind_for_path(path)
-            missing
-            thumb: .Pending
-            width: 0u32
-            height: 0u32
-        })
+        s.items.push(new_library_item(path))
     }
     s.selected = initial_selection(s)
     s
@@ -543,9 +525,10 @@ pub fn normalize_monitor_choice(choice: MonitorChoice, count: u64) -> MonitorCho
     }
 }
 
-/// Whether picking files is allowed; Add files is disabled while the picker is open.
+/// Whether picking files is allowed; Add files is disabled while the picker is open
+/// or a previous add batch is still being validated.
 pub fn add_files_enabled(s: LibraryState) -> bool {
-    !s.picking
+    !s.picking && !s.pending_active
 }
 
 pub fn active_monitor_button(choice: MonitorChoice, count: u64) -> u64 {
@@ -667,23 +650,9 @@ pub fn set_item_thumb(mut s: LibraryState, ix: u64, state: ThumbState, width: u3
 
 fn remove_index(mut s: LibraryState, ix: u64) -> str {
     let removed: str = s.items[ix].path.clone()
-    let old = move s.items
-    let out: Vec<LibraryItem> = []
-    for i in 0..old.len() {
-        if i != ix {
-            let item = old[i]
-            out.push(LibraryItem {
-                path: item.path.clone()
-                name: item.name.clone()
-                kind: item.kind
-                missing: item.missing
-                thumb: item.thumb
-                width: item.width
-                height: item.height
-            })
-        }
+    let _ = s.items.remove(ix) catch {
+        std.NotFound {} => return ""
     }
-    s.items = move out
     if s.items.len() == 0u64 {
         s.selected = 0u64
     } else if ix >= s.items.len() {
@@ -756,7 +725,7 @@ pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<Libra
             }
             apply_current(mut s, ix)
         },
-        .AddFiles => if s.picking { .None } else { .Some(.AddFiles) },
+        .AddFiles => if s.picking || s.pending_active { .None } else { .Some(.AddFiles) },
         .SetMonitor(button) => {
             s.monitor = if button == 0u64 { .All } else { .Number(button.to_u32()) }
             .Some(.ChangeSettings { change: .Monitor(s.monitor) })
