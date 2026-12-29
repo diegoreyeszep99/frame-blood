@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wincodec.h>
 
 #define LH_MAX_READS 150u
 #define LH_PICK_LIMIT 500u
@@ -603,6 +604,121 @@ done:
 int32_t fb_thumb_frame(const uint8_t *path, size_t path_len, uint32_t dst_w, uint32_t dst_h,
                        uint8_t *out, size_t out_cap, uint8_t *err, size_t err_len) {
     return thumb_frame_impl(path, path_len, dst_w, dst_h, out, out_cap, err, err_len, NULL);
+}
+
+// Decodes the whole picture with the Windows Imaging Component so corrupt or
+// unsupported files are rejected off the UI thread.
+static int32_t validate_picture_file(const uint8_t *path, size_t path_len, uint8_t *err,
+                                     size_t err_len, const volatile int *cancel) {
+    fb_err_clear(err, err_len);
+    if (!path || path_len == 0) {
+        fb_err_set(err, err_len, "missing file path");
+        return 1;
+    }
+    wchar_t *wpath = lh_utf8_to_wide(path, path_len);
+    if (!wpath) {
+        fb_err_set(err, err_len, "invalid picture path");
+        return 1;
+    }
+    int com_owned = 0;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) {
+        com_owned = 1;
+    } else if (hr != RPC_E_CHANGED_MODE) {
+        free(wpath);
+        lh_err_hr(err, err_len, "the picture decoder could not initialize COM", hr);
+        return 1;
+    }
+    IWICImagingFactory *factory = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICFormatConverter *converter = NULL;
+    int32_t rc = 1;
+    hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IWICImagingFactory, (void **)&factory);
+    if (FAILED(hr) || !factory) {
+        lh_err_hr(err, err_len, "the picture decoder could not start", hr);
+        goto done;
+    }
+    hr = factory->lpVtbl->CreateDecoderFromFilename(factory, wpath, NULL, GENERIC_READ,
+                                                    WICDecodeMetadataCacheOnLoad, &decoder);
+    if (FAILED(hr) || !decoder) {
+        fb_err_set(err, err_len, "not a supported video or picture");
+        goto done;
+    }
+    GUID container;
+    memset(&container, 0, sizeof(container));
+    hr = decoder->lpVtbl->GetContainerFormat(decoder, &container);
+    if (FAILED(hr) ||
+        !(IsEqualGUID(&container, &GUID_ContainerFormatPng) ||
+          IsEqualGUID(&container, &GUID_ContainerFormatJpeg) ||
+          IsEqualGUID(&container, &GUID_ContainerFormatGif) ||
+          IsEqualGUID(&container, &GUID_ContainerFormatBmp))) {
+        fb_err_set(err, err_len, "not a supported video or picture");
+        goto done;
+    }
+    hr = decoder->lpVtbl->GetFrame(decoder, 0, &frame);
+    if (FAILED(hr) || !frame) {
+        fb_err_set(err, err_len, "not a supported video or picture");
+        goto done;
+    }
+    UINT pw = 0;
+    UINT ph = 0;
+    hr = frame->lpVtbl->GetSize(frame, &pw, &ph);
+    if (FAILED(hr) || pw == 0 || ph == 0 || (uint64_t)pw > FB_MAX_DIMENSION ||
+        (uint64_t)ph > FB_MAX_DIMENSION ||
+        (uint64_t)pw * (uint64_t)ph > FB_MAX_PIXELS) {
+        fb_err_set(err, err_len, "image dimensions are not supported");
+        goto done;
+    }
+    if (cancel && *cancel) {
+        fb_err_set(err, err_len, "cancelled");
+        goto done;
+    }
+    hr = factory->lpVtbl->CreateFormatConverter(factory, &converter);
+    if (FAILED(hr) || !converter) {
+        lh_err_hr(err, err_len, "the picture decoder could not start", hr);
+        goto done;
+    }
+    hr = converter->lpVtbl->Initialize(converter, (IWICBitmapSource *)frame,
+                                       &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
+                                       NULL, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) {
+        fb_err_set(err, err_len, "not a supported video or picture");
+        goto done;
+    }
+    if (cancel && *cancel) {
+        fb_err_set(err, err_len, "cancelled");
+        goto done;
+    }
+    uint64_t need = (uint64_t)pw * (uint64_t)ph * 4u;
+    if (need > (uint64_t)0xFFFFFFFFu) {
+        fb_err_set(err, err_len, "image dimensions are not supported");
+        goto done;
+    }
+    uint8_t *pixels = (uint8_t *)malloc((size_t)need);
+    if (!pixels) {
+        fb_err_set(err, err_len, "the picture is too large");
+        goto done;
+    }
+    hr = converter->lpVtbl->CopyPixels(converter, NULL, pw * 4u, (UINT)need, pixels);
+    free(pixels);
+    if (FAILED(hr)) {
+        fb_err_set(err, err_len, "not a supported video or picture");
+        goto done;
+    }
+    rc = 0;
+
+done:
+    LH_REL(converter);
+    LH_REL(frame);
+    LH_REL(decoder);
+    LH_REL(factory);
+    free(wpath);
+    if (com_owned) {
+        CoUninitialize();
+    }
+    return rc;
 }
 // ---------------------------------------------------------------------------
 // Native file picker
@@ -1280,6 +1396,7 @@ typedef struct ThumbWorker {
     volatile int cancel;
     int stop;
     int has_job;
+    int job_kind;
     uint64_t job_id;
     uint8_t *job_path;
     size_t job_path_len;
@@ -1309,12 +1426,14 @@ static DWORD WINAPI thumb_worker_proc(LPVOID arg) {
         size_t jpl = 0;
         uint32_t jw = 0;
         uint32_t jh = 0;
+        int jkind = 0;
         if (has) {
             jid = g_tw.job_id;
             jp = g_tw.job_path;
             jpl = g_tw.job_path_len;
             jw = g_tw.job_w;
             jh = g_tw.job_h;
+            jkind = g_tw.job_kind;
             g_tw.job_path = NULL;
             g_tw.job_path_len = 0;
             g_tw.has_job = 0;
@@ -1327,12 +1446,18 @@ static DWORD WINAPI thumb_worker_proc(LPVOID arg) {
             }
             continue;
         }
-        size_t need = (size_t)jw * (size_t)jh * 4u;
-        uint8_t *pix = (uint8_t *)malloc(need ? need : 1u);
-        uint8_t err[512];
+        size_t need = jkind == 0 ? (size_t)jw * (size_t)jh * 4u : 0u;
+        uint8_t *pix = NULL;
         int ok = 0;
-        if (pix && thumb_frame_impl(jp, jpl, jw, jh, pix, need, err, sizeof(err), &g_tw.cancel) == 0) {
-            ok = 1;
+        if (jkind == 1) {
+            uint8_t err[512];
+            ok = validate_picture_file(jp, jpl, err, sizeof(err), &g_tw.cancel) == 0 ? 1 : 0;
+        } else {
+            pix = (uint8_t *)malloc(need ? need : 1u);
+            uint8_t err[512];
+            if (pix && thumb_frame_impl(jp, jpl, jw, jh, pix, need, err, sizeof(err), &g_tw.cancel) == 0) {
+                ok = 1;
+            }
         }
         free(jp);
         EnterCriticalSection(&g_tw.lock);
@@ -1345,8 +1470,8 @@ static DWORD WINAPI thumb_worker_proc(LPVOID arg) {
             g_tw.res_bytes = ok ? need : 0;
             g_tw.res_id = jid;
             g_tw.res_ok = ok;
-            g_tw.res_w = jw;
-            g_tw.res_h = jh;
+            g_tw.res_w = jkind == 1 ? 0u : jw;
+            g_tw.res_h = jkind == 1 ? 0u : jh;
             g_tw.has_result = 1;
             pix = NULL;
         }
@@ -1390,9 +1515,12 @@ int32_t fb_thumb_worker_start(void) {
     return 1;
 }
 
-int32_t fb_thumb_worker_submit(uint64_t id, const uint8_t *path, size_t path_len,
-                               uint32_t w, uint32_t h) {
-    if (!g_tw.started || !path || path_len == 0 || w == 0 || h == 0) {
+static int32_t thumb_worker_submit_kind(uint64_t id, const uint8_t *path, size_t path_len,
+                                        uint32_t w, uint32_t h, int kind) {
+    if (!g_tw.started || !path || path_len == 0) {
+        return 0;
+    }
+    if (kind == 0 && (w == 0 || h == 0)) {
         return 0;
     }
     EnterCriticalSection(&g_tw.lock);
@@ -1411,10 +1539,20 @@ int32_t fb_thumb_worker_submit(uint64_t id, const uint8_t *path, size_t path_len
     g_tw.job_path_len = path_len;
     g_tw.job_w = w;
     g_tw.job_h = h;
+    g_tw.job_kind = kind;
     g_tw.has_job = 1;
     LeaveCriticalSection(&g_tw.lock);
     SetEvent(g_tw.wake);
     return 1;
+}
+
+int32_t fb_thumb_worker_submit(uint64_t id, const uint8_t *path, size_t path_len,
+                               uint32_t w, uint32_t h) {
+    return thumb_worker_submit_kind(id, path, path_len, w, h, 0);
+}
+
+int32_t fb_thumb_worker_validate_submit(uint64_t id, const uint8_t *path, size_t path_len) {
+    return thumb_worker_submit_kind(id, path, path_len, 0u, 0u, 1);
 }
 
 int32_t fb_thumb_worker_poll(uint64_t *out_id, uint32_t *out_w, uint32_t *out_h,

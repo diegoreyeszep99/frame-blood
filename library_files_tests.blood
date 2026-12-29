@@ -112,24 +112,18 @@ test "pick results decode NUL separated paths and keep long paths" {
 
 test "pick result mapping treats cancel as empty and errors as text" {
     let empty: Vec<u8> = []
-    let none: Vec<u8> = []
-    match map_pick_result(0, 0, empty.view_of(), none.view_of()) {
+    match map_pick_result(0, empty.view_of()) {
         .Ok(paths) => assert paths.is_empty(),
         .Err(_) => assert false,
     }
     let failed = std.bytes.of_str("the file dialog failed (HRESULT 0x80070005)")
-    match map_pick_result(1, 0, empty.view_of(), failed.view_of()) {
-        .Err(text) => assert text == "Could not open the file dialog. (HRESULT 0x80070005)",
-        .Ok(_) => assert false,
-    }
-    match map_pick_result(1, 0, empty.view_of(), none.view_of()) {
-        .Err(text) => assert text == "Could not open the file dialog.",
-        .Ok(_) => assert false,
-    }
+    assert picker_failed(failed.view_of()) == "Could not open the file dialog. (HRESULT 0x80070005)"
+    let none: Vec<u8> = []
+    assert picker_failed(none.view_of()) == "Could not open the file dialog."
     let one = std.bytes.Bytes.new()
     one.push_str("C:\\a.png")
     one.push_byte(0)
-    match map_pick_result(0, 1, one.view_of(), none.view_of()) {
+    match map_pick_result(1, one.view_of()) {
         .Ok(paths) => assert paths.len() == 1 && paths[0] == "C:\\a.png",
         .Err(_) => assert false,
     }
@@ -548,6 +542,54 @@ test "thumbnail handles repeated calls without handle or private memory growth" 
         assert LibraryHost.process_stats(mut handles_after, mut private_after) == 0
         assert handles_after <= handles_before + 2u32
         assert private_after <= private_before + 8192u64
+    }
+}
+
+priv fn wait_worker_result(want_id: u64, want_w: u32, want_h: u32) -> (bool, i32) needs { LibraryHost } {
+    let id: u64 = 0u64
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let ok: i32 = 0i32
+    let end = now_ms() + 3000u64
+    while now_ms() < end {
+        if LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 1 {
+            assert id == want_id
+            assert w == want_w && h == want_h
+            LibraryHost.thumb_worker_clear()
+            return (true, ok)
+        }
+    }
+    (false, 0i32)
+}
+
+test "thumbnail worker validates picture files off the calling thread" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        assert LibraryHost.thumb_worker_start() == 1
+        defer LibraryHost.thumb_worker_stop()
+        let td = std.r#test.TempDir.with_prefix("fbvalidate-worker")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let source = image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255] }
+        let png = image.png_encode(source)?
+        let png_path = td.join("picture.png")?
+        std.sys.Fs.write(png_path, png)?
+        let jpeg = image.jpeg_encode(source, 90)?
+        let jpg_path = td.join("picture.jpg")?
+        std.sys.Fs.write(jpg_path, jpeg)?
+        let bad_path = td.join("bad.png")?
+        std.sys.Fs.write(bad_path, [1, 2, 3, 4])?
+        let png_bytes = std.bytes.of_str(png_path)
+        let jpg_bytes = std.bytes.of_str(jpg_path)
+        let bad_bytes = std.bytes.of_str(bad_path)
+        assert LibraryHost.thumb_worker_validate_submit(21u64, png_bytes.view_of()) == 1
+        assert LibraryHost.thumb_worker_validate_submit(22u64, bad_bytes.view_of()) == 0
+        let (got, ok) = wait_worker_result(21u64, 0u32, 0u32)
+        assert got && ok == 1i32
+        assert LibraryHost.thumb_worker_validate_submit(22u64, bad_bytes.view_of()) == 1
+        let (got_bad, bad_ok) = wait_worker_result(22u64, 0u32, 0u32)
+        assert got_bad && bad_ok == 0i32
+        assert LibraryHost.thumb_worker_validate_submit(23u64, jpg_bytes.view_of()) == 1
+        let (got_jpg, jpg_ok) = wait_worker_result(23u64, 0u32, 0u32)
+        assert got_jpg && jpg_ok == 1i32
     }
 }
 
