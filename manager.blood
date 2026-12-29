@@ -637,6 +637,71 @@ pub fn decide_restart(quit_requested: bool, ran_ms: u64, prev_failures: u32) -> 
     .Restart { quick_failures: next, delay_ms: delay }
 }
 
+/// Hybrid split: an unmuted video spanning several monitors runs the first
+/// monitor with sound (libmpv) and the remaining monitors muted (MF).
+pub fn group_needs_split(path: str, monitors: [u32], muted: bool) -> bool {
+    is_video_wallpaper(path) && !muted && monitors.len() > 1u64
+}
+
+/// Monitors of a group left without a live child, given which of its two
+/// children (first-monitor sound child and muted rest child) exist.
+priv fn group_uncovered(path: str, muted: bool, monitors: [u32], has_primary: bool, has_extra: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if monitors.len() == 0u64 {
+        return out
+    }
+    if group_needs_split(path, monitors, muted) {
+        if !has_primary {
+            out.push(monitors[0])
+        }
+        if !has_extra {
+            for i in 1..monitors.len() {
+                out.push(monitors[i])
+            }
+        }
+    } else if !has_primary {
+        for i in 0..monitors.len() {
+            out.push(monitors[i])
+        }
+    }
+    out
+}
+
+
+
+pub fn uncovered_notice_text(monitors: [u32], why: str) -> str {
+    if monitors.len() == 1u64 {
+        "Monitor ${monitors[0]} has no wallpaper: $why"
+    } else {
+        "Monitors ${format_monitor_numbers(monitors)} have no wallpaper: $why"
+    }
+}
+
+pub fn stopped_notice_text(monitors: [u32], why: str) -> str {
+    if monitors.len() == 0u64 {
+        "Wallpaper stopped after repeated failures: $why"
+    } else if monitors.len() == 1u64 {
+        "Monitor ${monitors[0]} has no wallpaper after repeated failures: $why"
+    } else {
+        "Monitors ${format_monitor_numbers(monitors)} have no wallpaper after repeated failures: $why"
+    }
+}
+
+/// Reason shown when a child died without writing anything to its worker log.
+pub fn exit_failure_reason(exit_code: u64) -> str {
+    if exit_code == 0u64 {
+        "wallpaper exited unexpectedly"
+    } else {
+        "wallpaper exited with code ${exit_code}"
+    }
+}
+
+/// Backoff delay for a dead group's periodic revival, capped by the quick-failure count.
+pub fn capped_retry_delay_ms(quick_failures: u32) -> u64 {
+    let step = std.num.clamp(quick_failures, 1u32, MAX_QUICK_FAILURES)
+    RESTART_BASE_MS << (step - 1u32).to_u64()
+}
+
 pub fn failure_reason(log_text: str) -> str {
     let last: str = ""
     for line in log_text.lines() {
@@ -776,17 +841,24 @@ pub struct Child {
 }
 
 /// One wallpaper group: a path shown on its monitor set, with its own child
-/// supervision (pending/retiring state, backoff and worker log).
+/// supervision (pending/retiring state, backoff and worker log). A video with
+/// sound on several monitors is a hybrid: `current` is the first-monitor
+/// mpv-sound child and `extra` the muted MF child covering the rest.
 pub struct Group {
     pub path: str
     pub monitors: Vec<u32>
     pub slot: u64
     pub log_path: str
+    pub extra_log_path: str = ""
     pub current: Option<Child> = .None
+    pub extra: Option<Child> = .None
     pub pending: Option<Child> = .None
+    pub pending_extra: Option<Child> = .None
     pub retiring: Vec<Child> = []
     pub quick_failures: u32 = 0u32
     pub retry_at_ms: Option<u64> = .None
+    /// Next periodic revival attempt for a dead group whose retries were exhausted.
+    pub revive_at_ms: Option<u64> = .None
     pub reload_wanted: bool = false
     pub leaving: bool = false
     /// Tokens of children spawned before a set-shrinking switch; they still
@@ -862,6 +934,10 @@ pub fn manager_running(m: Manager) -> bool {
             .Some(c) => if c.ready && !c.failed { return true },
             .None => {}
         }
+        match m.groups[i].extra {
+            .Some(c) => if c.ready && !c.failed { return true },
+            .None => {}
+        }
     }
     false
 }
@@ -902,12 +978,28 @@ priv fn manager_apply_paused(mut m: Manager, want: bool) needs { ManagerHost } {
             },
             .None => {}
         }
+        match m.groups[i].extra {
+            .Some(c) => {
+                if c.ready {
+                    let _ = ManagerHost.control(c.token, cmd)
+                }
+            },
+            .None => {}
+        }
     }
 }
 
 /// Replaces the last path component with `worker-<slot>.log`, keeping the directory.
 pub fn worker_log_path_for(base_log_path: str, slot: u64) -> str {
     let name = "worker-${slot}.log"
+    let normalized = base_log_path.replace("\\", "/")
+    let dir = std.path.parent(normalized) ?? ""
+    std.path.join(dir, name)
+}
+
+/// Log of the muted extra child of a split sound group: `worker-<slot>-muted.log`.
+pub fn worker_extra_log_path_for(base_log_path: str, slot: u64) -> str {
+    let name = "worker-${slot}-muted.log"
     let normalized = base_log_path.replace("\\", "/")
     let dir = std.path.parent(normalized) ?? ""
     std.path.join(dir, name)
@@ -947,7 +1039,8 @@ priv fn number_lists_equal(a: [u32], b: [u32]) -> bool {
 }
 
 priv fn group_empty(g: Group) -> bool {
-    g.current is .None && g.pending is .None && g.retiring.len() == 0u64
+    g.current is .None && g.extra is .None && g.pending is .None && g.pending_extra is .None &&
+        g.retiring.len() == 0u64
 }
 
 /// Whether any monitor number in `old` is missing from `new`.
@@ -1029,13 +1122,23 @@ priv fn update_tooltip(mut m: Manager, cfg: ManagerConfig) needs { ManagerHost }
     }
 }
 
-fn spawn_child(cfg: ManagerConfig, settings: Settings, path: str, monitors: [u32], now: u64, log_path: str) -> Option<Child> needs { ManagerHost } {
+fn spawn_child(cfg: ManagerConfig, settings: Settings, path: str, monitors: [u32], muted: bool, now: u64, log_path: str) -> Option<Child> needs { ManagerHost } {
     let hwnd = ManagerHost.hwnd()
     let list = format_monitor_numbers(monitors)
     let args: Vec<str> = if !cfg.stub_mode.is_empty() {
-        ["--fb-stub", cfg.stub_mode.clone(), "--monitor", list, "--manager-hwnd", "${hwnd}"]
+        let stub_args: Vec<str> = ["--fb-stub", cfg.stub_mode.clone(), "--monitor", list, "--manager-hwnd", "${hwnd}"]
+        if is_video_wallpaper(path) {
+            if !muted {
+                stub_args.push("--volume")
+                stub_args.push("${settings.volume}")
+            }
+            if !settings.auto_pause {
+                stub_args.push("--no-pause")
+            }
+        }
+        stub_args
     } else {
-        child_args(path, monitors, settings.volume, settings.muted, settings.auto_pause, hwnd)
+        child_args(path, monitors, settings.volume, muted, settings.auto_pause, hwnd)
     }
     let line = command_line(cfg.exe_path, args.view_of())
     let token = ManagerHost.spawn(line, log_path)
@@ -1053,27 +1156,90 @@ fn spawn_child(cfg: ManagerConfig, settings: Settings, path: str, monitors: [u32
     })
 }
 
+@derive(Copy, Eq)
+priv enum PairFailure {
+    Success
+    Primary
+    Extra
+}
+
+priv struct PairSpawn {
+    primary: Option<Child> = .None
+    extra: Option<Child> = .None
+    failure: PairFailure = .Success
+}
+
+/// Spawns the child set a group needs: one child for images, muted videos and
+/// single-monitor videos, or the hybrid pair for an unmuted multi-monitor video.
+priv fn spawn_pair(cfg: ManagerConfig, settings: Settings, path: str, monitors: [u32], now: u64, log_path: str, extra_log_path: str) -> PairSpawn needs { ManagerHost } {
+    if !group_needs_split(path, monitors, settings.muted) {
+        match spawn_child(cfg, settings, path, monitors, settings.muted, now, log_path) {
+            .Some(c) => return PairSpawn { primary: .Some(c), extra: .None, failure: .Success },
+            .None => return PairSpawn { primary: .None, extra: .None, failure: .Primary },
+        }
+    }
+    let first: Vec<u32> = []
+    first.push(monitors[0])
+    let rest: Vec<u32> = []
+    for i in 1..monitors.len() {
+        rest.push(monitors[i])
+    }
+    let .Some(primary) = spawn_child(cfg, settings, path, first.view_of(), false, now, log_path) else {
+        return PairSpawn { primary: .None, extra: .None, failure: .Primary }
+    }
+    match spawn_child(cfg, settings, path, rest.view_of(), true, now, extra_log_path) {
+        .Some(extra) => PairSpawn { primary: .Some(primary), extra: .Some(extra), failure: .Success },
+        .None => {
+            ManagerHost.forget_child(primary.token)
+            PairSpawn { primary: .None, extra: .None, failure: .Extra }
+        },
+    }
+}
+
 priv fn failure_for_reason(log_path: str, fallback: str) -> str needs { std.sys.Fs } {
     let reason = failure_reason(read_worker_log(log_path))
     if reason.is_empty() { fallback.clone() } else { reason }
 }
 
 /// Records one group's failure and returns the give-up notice to show, if any.
-priv fn group_fail(mut g: Group, now: u64, ran_ms: u64, fallback: str) -> Option<Notice> needs { std.sys.Fs } {
-    let why = failure_for_reason(g.log_path, fallback)
+priv fn group_fail(mut g: Group, now: u64, ran_ms: u64, fallback: str, log_path: str, uncovered: [u32]) -> Option<Notice> needs { std.sys.Fs } {
+    let why = failure_for_reason(log_path, fallback)
     match decide_restart(false, ran_ms, g.quick_failures) {
         .Ignore => .None,
         .GiveUp => {
+            let repeated = g.quick_failures >= MAX_QUICK_FAILURES
             g.quick_failures = MAX_QUICK_FAILURES
             g.retry_at_ms = .None
-            .Some(Notice { title: "frame-blood", text: "Wallpaper stopped after repeated failures: $why" })
+            g.revive_at_ms = .None
+            if repeated {
+                .None
+            } else {
+                .Some(Notice { title: "frame-blood", text: stopped_notice_text(uncovered, why) })
+            }
         },
         .Restart { quick_failures, delay_ms } => {
             g.quick_failures = quick_failures
             g.retry_at_ms = .Some(now + delay_ms)
+            g.revive_at_ms = .None
             .None
         },
     }
+}
+
+priv fn missing_wallpaper_notice(g: Group) -> Notice {
+    Notice {
+        title: "frame-blood"
+        text: uncovered_notice_text(g.monitors.view_of(), "wallpaper file not found: ${g.path}")
+    }
+}
+
+/// Records a spawn failure for a group with no live child set. The notice is
+/// emitted only when this failure newly exhausts the retries (group_fail gates
+/// the stopped notice), so retry loops stay silent.
+priv fn group_spawn_failure_notice(mut g: Group, settings: Settings, now: u64, failure: PairFailure, has_primary: bool, has_extra: bool) -> Option<Notice> needs { std.sys.Fs } {
+    let failed_log = if failure == .Extra { g.extra_log_path.clone() } else { g.log_path.clone() }
+    let unc = group_uncovered(g.path, settings.muted, g.monitors.view_of(), has_primary, has_extra)
+    group_fail(mut g, now, 0u64, "could not start the wallpaper process", failed_log, unc.view_of())
 }
 
 /// Retires a ready child (asks it to quit and tracks it) or forgets an unready
@@ -1095,14 +1261,23 @@ priv fn retire_or_forget(mut g: Group, child: Child, now: u64) needs { ManagerHo
 priv fn group_mark_leaving(mut g: Group, now: u64) needs { ManagerHost } {
     g.leaving = true
     g.retry_at_ms = .None
+    g.revive_at_ms = .None
     g.reload_wanted = false
     if g.current is .Some(old) {
         retire_or_forget(mut g, old, now)
         g.current = .None
     }
+    if g.extra is .Some(old) {
+        retire_or_forget(mut g, old, now)
+        g.extra = .None
+    }
     if g.pending is .Some(p) {
         retire_or_forget(mut g, p, now)
         g.pending = .None
+    }
+    if g.pending_extra is .Some(p) {
+        retire_or_forget(mut g, p, now)
+        g.pending_extra = .None
     }
 }
 
@@ -1117,37 +1292,138 @@ priv fn group_request_switch(mut g: Group, cfg: ManagerConfig, settings: Setting
     }
     match wallpaper_state_of(g.path) {
         .None => .None,
-        .Missing => .Some(Notice { title: "frame-blood", text: "Wallpaper file not found: ${g.path}" }),
+        .Missing => .Some(missing_wallpaper_notice(g)),
         .Present => {
-            match spawn_child(cfg, settings, g.path, g.monitors.view_of(), now, g.log_path) {
-                .Some(child) => {
-                    g.reload_wanted = false
-                    if g.current is .Some(_) {
-                        g.pending = .Some(child)
-                    } else {
-                        g.current = .Some(child)
+            let spawned = spawn_pair(cfg, settings, g.path, g.monitors.view_of(), now, g.log_path, g.extra_log_path)
+            if spawned.failure == .Success {
+                g.reload_wanted = false
+                if g.current is .Some(_) {
+                    g.pending = spawned.primary
+                    g.pending_extra = spawned.extra
+                } else {
+                    g.current = spawned.primary
+                    g.extra = spawned.extra
+                    g.quick_failures = 0u32
+                    g.retry_at_ms = .None
+                    g.revive_at_ms = .None
+                }
+                .None
+            } else {
+                let failed_log = if spawned.failure == .Extra { g.extra_log_path.clone() } else { g.log_path.clone() }
+                let reason = failure_for_reason(failed_log, "could not start the wallpaper process")
+                if g.current is .Some(_) {
+                    // Keep the old child running and retry the switch through the
+                    // existing per-group backoff; a full child table is transient.
+                    let stopped = group_fail(mut g, now, 0u64, "could not start the wallpaper process", failed_log, [])
+                    if stopped is .Some(_) {
                         g.quick_failures = 0u32
-                        g.retry_at_ms = .None
                     }
-                    .None
+                    .Some(Notice { title: "frame-blood", text: "Could not switch wallpaper: $reason" })
+                } else {
+                    group_spawn_failure_notice(mut g, settings, now, spawned.failure, false, false)
+                }
+            }
+        },
+    }
+}
+
+/// Spawns the children of a dead group after its retry or revival delay.
+priv fn group_spawn_dead(mut g: Group, cfg: ManagerConfig, settings: Settings, now: u64) -> Vec<Notice> needs { ManagerHost, std.sys.Fs } {
+    let notices: Vec<Notice> = []
+    match wallpaper_state_of(g.path) {
+        .None => {},
+        .Missing => {
+            notices.push(missing_wallpaper_notice(g))
+        },
+        .Present => {
+            let spawned = spawn_pair(cfg, settings, g.path, g.monitors.view_of(), now, g.log_path, g.extra_log_path)
+            if spawned.failure == .Success {
+                g.current = spawned.primary
+                g.extra = spawned.extra
+                g.retry_at_ms = .None
+                g.revive_at_ms = .None
+            } else {
+                if group_spawn_failure_notice(mut g, settings, now, spawned.failure, false, false) is .Some(n) {
+                    notices.push(n)
+                }
+            }
+        },
+    }
+    notices
+}
+
+/// Spawns only the missing muted rest child of a split group whose sound child
+/// is still alive, leaving the current child untouched.
+priv fn group_spawn_extra(mut g: Group, cfg: ManagerConfig, settings: Settings, now: u64) -> Vec<Notice> needs { ManagerHost, std.sys.Fs } {
+    let notices: Vec<Notice> = []
+    match wallpaper_state_of(g.path) {
+        .None => {},
+        .Missing => {
+            notices.push(missing_wallpaper_notice(g))
+        },
+        .Present => {
+            let rest: Vec<u32> = []
+            for i in 1..g.monitors.len() {
+                rest.push(g.monitors[i])
+            }
+            match spawn_child(cfg, settings, g.path, rest.view_of(), true, now, g.extra_log_path) {
+                .Some(child) => {
+                    g.extra = .Some(child)
+                    g.retry_at_ms = .None
+                    g.revive_at_ms = .None
                 },
                 .None => {
-                    let reason = failure_for_reason(g.log_path, "could not start the wallpaper process")
-                    if g.current is .Some(_) {
-                        // Keep the old child running and retry the switch through the
-                        // existing per-group backoff; a full child table is transient.
-                        let stopped = group_fail(mut g, now, 0u64, "could not start the wallpaper process")
-                        if stopped is .Some(_) {
-                            g.quick_failures = 0u32
-                        }
-                        .Some(Notice { title: "frame-blood", text: "Could not switch wallpaper: $reason" })
-                    } else {
-                        group_fail(mut g, now, 0u64, "could not start the wallpaper process")
+                    if group_spawn_failure_notice(mut g, settings, now, .Extra, true, false) is .Some(n) {
+                        notices.push(n)
                     }
                 },
             }
         },
     }
+    notices
+}
+
+/// Respawns only the missing half of a group: the muted extra when the sound
+/// child is alive, or the full child set when the sound child is gone. A stale
+/// extra without its sound child is retired first so the pair restarts together.
+priv fn group_respawn_missing(mut g: Group, cfg: ManagerConfig, settings: Settings, now: u64) -> Vec<Notice> needs { ManagerHost, std.sys.Fs } {
+    if group_needs_split(g.path, g.monitors.view_of(), settings.muted) {
+        if g.current is .Some(_) && g.extra is .None {
+            return group_spawn_extra(mut g, cfg, settings, now)
+        }
+        if g.current is .Some(_) {
+            return []
+        }
+    } else if g.current is .Some(_) {
+        return []
+    }
+    if g.extra is .Some(sibling) {
+        retire_or_forget(mut g, sibling, now)
+        g.extra = .None
+    }
+    group_spawn_dead(mut g, cfg, settings, now)
+}
+
+/// Bookkeeping after one of a group's current children died or timed out. A
+/// dead primary retires any surviving extra child so the whole group respawns;
+/// a dead extra leaves the primary running until its retry. The notice is gated
+/// by group_fail: only a newly exhausted retry budget emits it.
+priv fn group_after_child_loss(mut g: Group, settings: Settings, now: u64, exited_extra: bool, ran_ms: u64, fallback: str) -> Vec<Notice> needs { ManagerHost, std.sys.Fs } {
+    let notices: Vec<Notice> = []
+    if !exited_extra {
+        if g.extra is .Some(sibling) {
+            retire_or_forget(mut g, sibling, now)
+            g.extra = .None
+        }
+    }
+    let log_path = if exited_extra { g.extra_log_path.clone() } else { g.log_path.clone() }
+    let has_primary = g.current is .Some(_)
+    let has_extra = g.extra is .Some(_)
+    let unc = group_uncovered(g.path, settings.muted, g.monitors.view_of(), has_primary, has_extra)
+    if group_fail(mut g, now, ran_ms, fallback, log_path, unc.view_of()) is .Some(n) {
+        notices.push(n)
+    }
+    notices
 }
 
 pub fn manager_start(mut m: Manager, cfg: ManagerConfig, now: u64) needs { ManagerHost, std.sys.Fs } {
@@ -1183,24 +1459,9 @@ priv fn manager_create_groups(mut m: Manager, cfg: ManagerConfig, now: u64) need
             monitors: desired[i].monitors.clone()
             slot
             log_path: worker_log_path_for(cfg.log_path, slot)
+            extra_log_path: worker_extra_log_path_for(cfg.log_path, slot)
         }
-        let notice: Option<Notice> = .None
-        match wallpaper_state_of(g.path) {
-            .None => {}
-            .Missing => {
-                notice = .Some(Notice { title: "frame-blood", text: "Wallpaper file not found: ${g.path}" })
-            }
-            .Present => {
-                match spawn_child(cfg, m.settings, g.path, g.monitors.view_of(), now, g.log_path) {
-                    .Some(child) => {
-                        g.current = .Some(child)
-                    },
-                    .None => {
-                        notice = group_fail(mut g, now, 0u64, "could not start the wallpaper process")
-                    },
-                }
-            }
-        }
+        let notice = group_request_switch(mut g, cfg, m.settings, now)
         m.groups.push(g)
         if notice is .Some(n) {
             emit_notice(mut m, cfg, n.title, n.text)
@@ -1277,7 +1538,15 @@ priv fn manager_enforce_groups(mut m: Manager, cfg: ManagerConfig, now: u64, pla
                     .Some(c) => group_add_blocker(mut g, c.token),
                     .None => {}
                 }
+                match g.extra {
+                    .Some(c) => group_add_blocker(mut g, c.token),
+                    .None => {}
+                }
                 match g.pending {
+                    .Some(p) => group_add_blocker(mut g, p.token),
+                    .None => {}
+                }
+                match g.pending_extra {
                     .Some(p) => group_add_blocker(mut g, p.token),
                     .None => {}
                 }
@@ -1309,6 +1578,7 @@ priv fn manager_enforce_groups(mut m: Manager, cfg: ManagerConfig, now: u64, pla
                 monitors: monitors.clone()
                 slot
                 log_path: worker_log_path_for(cfg.log_path, slot)
+                extra_log_path: worker_extra_log_path_for(cfg.log_path, slot)
             }
             if blockers_expected {
                 // Wait until shrinking groups retire children still covering these monitors.
@@ -1337,6 +1607,35 @@ priv fn manager_enforce_groups(mut m: Manager, cfg: ManagerConfig, now: u64, pla
         }
     }
     m.groups = next
+}
+
+/// Re-applying unchanged settings revives dead or half-dead groups with no
+/// scheduled retry, respawning only the missing child set. Quick-failure counts
+/// stay, so repeated failures still hit the cap instead of crash-looping.
+priv fn manager_revive_dead(mut m: Manager, cfg: ManagerConfig, now: u64) needs { ManagerHost, std.sys.Fs } {
+    for i in 0..m.groups.len() {
+        let idle = !m.groups[i].leaving && m.groups[i].pending is .None &&
+            m.groups[i].pending_extra is .None && m.groups[i].retry_at_ms is .None
+        if idle {
+            let has_primary = m.groups[i].current is .Some(_)
+            let has_extra = m.groups[i].extra is .Some(_)
+            let missing = group_uncovered(m.groups[i].path, m.settings.muted,
+                m.groups[i].monitors.view_of(), has_primary, has_extra)
+            if missing.len() > 0u64 {
+                let g = m.groups.remove(i) catch {
+                    std.NotFound {} => continue
+                }
+                g.revive_at_ms = .None
+                let notices = group_respawn_missing(mut g, cfg, m.settings, now)
+                m.groups.insert(i, g) catch {
+                    std.NotFound {} => continue
+                }
+                for n in notices {
+                    emit_notice(mut m, cfg, n.title, n.text)
+                }
+            }
+        }
+    }
 }
 
 pub fn manager_on_event(mut m: Manager, cfg: ManagerConfig, code: u32, a: u64, b: u64, now: u64) needs { ManagerHost, std.sys.Fs, SettingsLock } {
@@ -1389,14 +1688,23 @@ priv fn manager_on_event_inner(mut m: Manager, cfg: ManagerConfig, code: u32, a:
                 std.NotFound {} => break
             }
             g.retry_at_ms = .None
+            g.revive_at_ms = .None
             g.reload_wanted = false
             if g.current is .Some(c) {
                 retire_or_forget(mut g, c, now)
                 g.current = .None
             }
+            if g.extra is .Some(c) {
+                retire_or_forget(mut g, c, now)
+                g.extra = .None
+            }
             if g.pending is .Some(p) {
                 retire_or_forget(mut g, p, now)
                 g.pending = .None
+            }
+            if g.pending_extra is .Some(p) {
+                retire_or_forget(mut g, p, now)
+                g.pending_extra = .None
             }
             if !(g.leaving && group_empty(g)) {
                 m.groups.insert(i, g) catch {
@@ -1423,6 +1731,7 @@ priv fn manager_on_event_inner(mut m: Manager, cfg: ManagerConfig, code: u32, a:
             return
         }
         if settings_equal(m.settings, loaded.settings) {
+            manager_revive_dead(mut m, cfg, now)
             return
         }
         let playback_changed = m.settings.volume != loaded.settings.volume ||
@@ -1451,73 +1760,142 @@ priv fn manager_on_event_inner(mut m: Manager, cfg: ManagerConfig, code: u32, a:
     }
     if code == EV_CHILD_READY {
         let pending_ix: Option<u64> = for i in 0..m.groups.len() {
-            match m.groups[i].pending {
-                .Some(p) => if p.token == a {
-                    break .Some(i)
-                },
-                .None => {}
+            let hit = match m.groups[i].pending {
+                .Some(p) => p.token == a,
+                .None => false,
+            }
+            if hit {
+                break .Some(i)
+            }
+            let hit_extra = match m.groups[i].pending_extra {
+                .Some(p) => p.token == a,
+                .None => false,
+            }
+            if hit_extra {
+                break .Some(i)
             }
         } else {
             .None
         }
-        let pending_ready = pending_ix is .Some(_)
-        let ix: Option<u64> = if pending_ready {
-            pending_ix
-        } else {
-            for i in 0..m.groups.len() {
-                match m.groups[i].current {
-                    .Some(c) => if c.token == a && !c.ready {
-                        break .Some(i)
-                    },
-                    .None => {}
-                }
-            } else {
-                .None
+        if pending_ix is .Some(index) {
+            let g = m.groups.remove(index) catch {
+                std.NotFound {} => return
             }
-        }
-        let .Some(index) = ix else { return }
-        let g = m.groups.remove(index) catch { std.NotFound {} => return }
-        let tip = false
-        let notice: Option<Notice> = .None
-        if pending_ready {
-            let .Some(ready) = g.pending else { return }
-            g.pending = .None
-            ready.ready = true
-            if g.current is .Some(old) {
-                retire_or_forget(mut g, old, now)
-            }
-            g.current = .Some(ready)
-            g.quick_failures = 0u32
-            g.retry_at_ms = .None
-            tip = true
-            if m.paused {
-                let _ = ManagerHost.control(ready.token, CMD_PAUSE)
-            }
-            if g.reload_wanted {
-                g.reload_wanted = false
-                notice = group_request_switch(mut g, cfg, m.settings, now)
-            }
-        } else {
-            match g.current {
-                .Some(c) => {
-                    let ready = c
+            match g.pending {
+                .Some(p) => if p.token == a {
+                    let ready = p
                     ready.ready = true
-                    g.current = .Some(ready)
-                    if m.paused {
-                        let _ = ManagerHost.control(ready.token, CMD_PAUSE)
-                    }
+                    g.pending = .Some(ready)
                 },
                 .None => {}
             }
+            match g.pending_extra {
+                .Some(p) => if p.token == a {
+                    let ready = p
+                    ready.ready = true
+                    g.pending_extra = .Some(ready)
+                },
+                .None => {}
+            }
+            let primary_ready = match g.pending {
+                .Some(p) => p.ready,
+                .None => false,
+            }
+            // Load-bearing default: no pending extra means a single-child
+            // switch. The old pair is replaced only when BOTH new children are ready.
+            let extra_ready = match g.pending_extra {
+                .Some(p) => p.ready,
+                .None => true,
+            }
+            let tip = false
+            let notice: Option<Notice> = .None
+            if primary_ready && extra_ready {
+                let .Some(ready) = g.pending else { return }
+                let ready_extra = g.pending_extra
+                g.pending = .None
+                g.pending_extra = .None
+                if g.current is .Some(old) {
+                    retire_or_forget(mut g, old, now)
+                }
+                if g.extra is .Some(old_extra) {
+                    retire_or_forget(mut g, old_extra, now)
+                }
+                g.current = .Some(ready)
+                g.extra = ready_extra
+                g.quick_failures = 0u32
+                g.retry_at_ms = .None
+                g.revive_at_ms = .None
+                tip = true
+                if m.paused {
+                    let _ = ManagerHost.control(ready.token, CMD_PAUSE)
+                    if ready_extra is .Some(e) {
+                        if e.ready {
+                            let _ = ManagerHost.control(e.token, CMD_PAUSE)
+                        }
+                    }
+                }
+                if g.reload_wanted {
+                    g.reload_wanted = false
+                    notice = group_request_switch(mut g, cfg, m.settings, now)
+                }
+            }
+            m.groups.insert(index, g) catch {
+                std.NotFound {} => return
+            }
+            if tip {
+                update_tooltip(mut m, cfg)
+            }
+            if notice is .Some(n) {
+                emit_notice(mut m, cfg, n.title, n.text)
+            }
+            return
+        }
+        let ix: Option<u64> = for i in 0..m.groups.len() {
+            let hit = match m.groups[i].current {
+                .Some(c) => c.token == a && !c.ready,
+                .None => false,
+            }
+            if hit {
+                break .Some(i)
+            }
+            let hit_extra = match m.groups[i].extra {
+                .Some(c) => c.token == a && !c.ready,
+                .None => false,
+            }
+            if hit_extra {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let .Some(index) = ix else { return }
+        let g = m.groups.remove(index) catch {
+            std.NotFound {} => return
+        }
+        match g.current {
+            .Some(c) => if c.token == a {
+                let ready = c
+                ready.ready = true
+                g.current = .Some(ready)
+                if m.paused {
+                    let _ = ManagerHost.control(ready.token, CMD_PAUSE)
+                }
+            },
+            .None => {}
+        }
+        match g.extra {
+            .Some(c) => if c.token == a {
+                let ready = c
+                ready.ready = true
+                g.extra = .Some(ready)
+                if m.paused {
+                    let _ = ManagerHost.control(ready.token, CMD_PAUSE)
+                }
+            },
+            .None => {}
         }
         m.groups.insert(index, g) catch {
             std.NotFound {} => return
-        }
-        if tip {
-            update_tooltip(mut m, cfg)
-        }
-        if notice is .Some(n) {
-            emit_notice(mut m, cfg, n.title, n.text)
         }
         return
     }
@@ -1531,11 +1909,27 @@ priv fn manager_on_event_inner(mut m: Manager, cfg: ManagerConfig, code: u32, a:
                 },
                 .None => {}
             }
+            match m.groups[i].extra {
+                .Some(c) => if c.token == a {
+                    let failed = c
+                    failed.failed = true
+                    m.groups[i].extra = .Some(failed)
+                },
+                .None => {}
+            }
             match m.groups[i].pending {
                 .Some(p) => if p.token == a {
                     let failed = p
                     failed.failed = true
                     m.groups[i].pending = .Some(failed)
+                },
+                .None => {}
+            }
+            match m.groups[i].pending_extra {
+                .Some(p) => if p.token == a {
+                    let failed = p
+                    failed.failed = true
+                    m.groups[i].pending_extra = .Some(failed)
                 },
                 .None => {}
             }
@@ -1576,22 +1970,48 @@ priv fn manager_on_event_inner(mut m: Manager, cfg: ManagerConfig, code: u32, a:
             }
             return
         }
-        let pix: Option<u64> = .None
-        for i in 0..m.groups.len() {
-            match m.groups[i].pending {
-                .Some(p) => if p.token == a {
-                    pix = .Some(i)
-                    break
-                },
-                .None => {}
+        let pix: Option<u64> = for i in 0..m.groups.len() {
+            let hit = match m.groups[i].pending {
+                .Some(p) => p.token == a,
+                .None => false,
             }
+            if hit {
+                break .Some(i)
+            }
+            let hit_extra = match m.groups[i].pending_extra {
+                .Some(p) => p.token == a,
+                .None => false,
+            }
+            if hit_extra {
+                break .Some(i)
+            }
+        } else {
+            .None
         }
         if pix is .Some(index) {
             let g = m.groups.remove(index) catch { std.NotFound {} => return }
-            g.pending = .None
+            let exited_extra = match g.pending_extra {
+                .Some(p) => p.token == a,
+                .None => false,
+            }
+            let log_path = if exited_extra { g.extra_log_path.clone() } else { g.log_path.clone() }
             ManagerHost.forget_child(a)
             group_remove_blocker(mut g, a)
-            let reason = failure_for_reason(g.log_path, "wallpaper failed")
+            // A failed pending switch tears down its surviving counterpart too;
+            // the old current pair keeps running until the next attempt.
+            if g.pending is .Some(p) {
+                if p.token != a {
+                    retire_or_forget(mut g, p, now)
+                }
+                g.pending = .None
+            }
+            if g.pending_extra is .Some(p) {
+                if p.token != a {
+                    retire_or_forget(mut g, p, now)
+                }
+                g.pending_extra = .None
+            }
+            let reason = failure_for_reason(log_path, exit_failure_reason(b))
             let notices: Vec<Notice> = []
             notices.push(Notice { title: "frame-blood", text: "Could not switch wallpaper: $reason" })
             if g.reload_wanted {
@@ -1609,20 +2029,46 @@ priv fn manager_on_event_inner(mut m: Manager, cfg: ManagerConfig, code: u32, a:
             }
             return
         }
-        let cix: Option<u64> = .None
-        for i in 0..m.groups.len() {
-            match m.groups[i].current {
-                .Some(c) => if c.token == a {
-                    cix = .Some(i)
-                    break
-                },
-                .None => {}
+        let cix: Option<u64> = for i in 0..m.groups.len() {
+            let hit = match m.groups[i].current {
+                .Some(c) => c.token == a,
+                .None => false,
             }
+            if hit {
+                break .Some(i)
+            }
+            let hit_extra = match m.groups[i].extra {
+                .Some(c) => c.token == a,
+                .None => false,
+            }
+            if hit_extra {
+                break .Some(i)
+            }
+        } else {
+            .None
         }
         if cix is .Some(index) {
             let g = m.groups.remove(index) catch { std.NotFound {} => return }
-            let .Some(exited) = g.current else { return }
-            g.current = .None
+            let exited_extra = match g.extra {
+                .Some(e) => e.token == a,
+                .None => false,
+            }
+            let exited = if exited_extra {
+                match g.extra {
+                    .Some(e) => e,
+                    .None => return,
+                }
+            } else {
+                match g.current {
+                    .Some(c) => c,
+                    .None => return,
+                }
+            }
+            if exited_extra {
+                g.extra = .None
+            } else {
+                g.current = .None
+            }
             ManagerHost.forget_child(a)
             group_remove_blocker(mut g, a)
             if m.quitting {
@@ -1637,13 +2083,13 @@ priv fn manager_on_event_inner(mut m: Manager, cfg: ManagerConfig, code: u32, a:
                 return
             }
             let ran_ms = if now > exited.started_ms { now - exited.started_ms } else { 0u64 }
-            let notice = group_fail(mut g, now, ran_ms, "wallpaper failed")
+            let notices = group_after_child_loss(mut g, m.settings, now, exited_extra, ran_ms, exit_failure_reason(b))
             if !(g.leaving && group_empty(g)) {
                 m.groups.insert(index, g) catch {
                     std.NotFound {} => return
                 }
             }
-            if notice is .Some(n) {
+            for n in notices {
                 emit_notice(mut m, cfg, n.title, n.text)
             }
             return
@@ -1717,17 +2163,27 @@ pub fn manager_tick(mut m: Manager, cfg: ManagerConfig, now: u64) needs { Manage
             g.retiring = keep
         }
         let pending_timed_out = false
-        match g.pending {
-            .Some(p) => {
-                if !p.ready && now >= p.ready_deadline_ms {
-                    g.pending = .None
-                    ManagerHost.forget_child(p.token)
-                    group_remove_blocker(mut g, p.token)
-                    notices.push(Notice { title: "frame-blood", text: "Could not switch wallpaper: wallpaper did not start in time" })
-                    pending_timed_out = true
-                }
-            },
-            .None => {}
+        let primary_timed_out = match g.pending {
+            .Some(p) => !p.ready && now >= p.ready_deadline_ms,
+            .None => false,
+        }
+        let extra_timed_out = match g.pending_extra {
+            .Some(p) => !p.ready && now >= p.ready_deadline_ms,
+            .None => false,
+        }
+        if primary_timed_out || extra_timed_out {
+            pending_timed_out = true
+            if g.pending is .Some(p) {
+                ManagerHost.forget_child(p.token)
+                group_remove_blocker(mut g, p.token)
+                g.pending = .None
+            }
+            if g.pending_extra is .Some(p) {
+                ManagerHost.forget_child(p.token)
+                group_remove_blocker(mut g, p.token)
+                g.pending_extra = .None
+            }
+            notices.push(Notice { title: "frame-blood", text: "Could not switch wallpaper: wallpaper did not start in time" })
         }
         if pending_timed_out && g.reload_wanted {
             g.reload_wanted = false
@@ -1736,22 +2192,31 @@ pub fn manager_tick(mut m: Manager, cfg: ManagerConfig, now: u64) needs { Manage
                 notices.push(n)
             }
         }
-        match g.current {
-            .Some(c) => {
-                if !c.ready && now >= c.ready_deadline_ms {
-                    g.current = .None
-                    ManagerHost.forget_child(c.token)
-                    group_remove_blocker(mut g, c.token)
-                    let ran = if now > c.started_ms { now - c.started_ms } else { 0u64 }
-                    let notice = group_fail(mut g, now, ran, "wallpaper did not start in time")
-                    if notice is .Some(n) {
-                        notices.push(n)
-                    }
+        if g.current is .Some(c) {
+            if !c.ready && now >= c.ready_deadline_ms {
+                g.current = .None
+                ManagerHost.forget_child(c.token)
+                group_remove_blocker(mut g, c.token)
+                let ran = if now > c.started_ms { now - c.started_ms } else { 0u64 }
+                let ns = group_after_child_loss(mut g, m.settings, now, false, ran, "wallpaper did not start in time")
+                for n in ns {
+                    notices.push(n.clone())
                 }
-            },
-            .None => {}
+            }
         }
-        if g.current is .None && g.pending is .None && g.reload_wanted && !manager_has_blockers(m) {
+        if g.extra is .Some(c) {
+            if !c.ready && now >= c.ready_deadline_ms {
+                g.extra = .None
+                ManagerHost.forget_child(c.token)
+                group_remove_blocker(mut g, c.token)
+                let ran = if now > c.started_ms { now - c.started_ms } else { 0u64 }
+                let ns = group_after_child_loss(mut g, m.settings, now, true, ran, "wallpaper did not start in time")
+                for n in ns {
+                    notices.push(n.clone())
+                }
+            }
+        }
+        if g.current is .None && g.extra is .None && g.pending is .None && g.pending_extra is .None && g.reload_wanted && !manager_has_blockers(m) {
             // Deferred new group: shrinking groups have retired their old children.
             g.reload_wanted = false
             let notice = group_request_switch(mut g, cfg, m.settings, now)
@@ -1759,45 +2224,84 @@ pub fn manager_tick(mut m: Manager, cfg: ManagerConfig, now: u64) needs { Manage
                 notices.push(n)
             }
         }
-        if g.current is .None && g.pending is .None {
+        if g.current is .None && g.extra is .None && g.pending is .None && g.pending_extra is .None {
             match g.retry_at_ms {
                 .Some(at) => {
                     if now >= at {
                         g.retry_at_ms = .None
-                        match wallpaper_state_of(g.path) {
-                            .Present => {
-                                match spawn_child(cfg, m.settings, g.path, g.monitors.view_of(), now, g.log_path) {
-                                    .Some(child) => g.current = .Some(child),
-                                    .None => {
-                                        let notice = group_fail(mut g, now, 0u64, "could not start the wallpaper process")
-                                        if notice is .Some(n) {
-                                            notices.push(n)
-                                        }
-                                    },
-                                }
-                            },
-                            .Missing => {
-                                notices.push(Notice { title: "frame-blood", text: "Wallpaper file not found: ${g.path}" })
-                            },
-                            .None => {}
+                        let ns = group_respawn_missing(mut g, cfg, m.settings, now)
+                        for n in ns {
+                            notices.push(n.clone())
                         }
                     }
                 },
                 .None => {}
             }
         }
-        if g.current is .Some(_) && g.pending is .None {
+        if g.current is .Some(_) && g.pending is .None && g.pending_extra is .None {
             match g.retry_at_ms {
                 .Some(at) => {
                     if now >= at {
                         g.retry_at_ms = .None
-                        let notice = group_request_switch(mut g, cfg, m.settings, now)
-                        if notice is .Some(n) {
-                            notices.push(n)
+                        let healthy_primary = match g.current {
+                            .Some(c) => c.ready && !c.failed,
+                            .None => false,
+                        }
+                        if group_needs_split(g.path, g.monitors.view_of(), m.settings.muted) &&
+                            healthy_primary && g.extra is .None {
+                            // Only the muted half is missing: respawn it alone so
+                            // the healthy sound child keeps playing without audio dropouts.
+                            let ns = group_spawn_extra(mut g, cfg, m.settings, now)
+                            for n in ns {
+                                notices.push(n.clone())
+                            }
+                        } else {
+                            // Full pair switch is needed when the old pair still
+                            // covers the group (failed switch retry), the primary is
+                            // not ready/healthy, or the group is not split.
+                            let notice = group_request_switch(mut g, cfg, m.settings, now)
+                            if notice is .Some(n) {
+                                notices.push(n)
+                            }
                         }
                     }
                 },
                 .None => {}
+            }
+        }
+        if !g.leaving && g.pending is .None && g.pending_extra is .None {
+            let has_primary = g.current is .Some(_)
+            let has_extra = g.extra is .Some(_)
+            let missing = group_uncovered(g.path, m.settings.muted, g.monitors.view_of(), has_primary, has_extra)
+            if missing.len() > 0u64 {
+                if g.retry_at_ms is .Some(_) || g.reload_wanted {
+                    g.revive_at_ms = .None
+                } else {
+                    match g.revive_at_ms {
+                        .Some(at) => {
+                            if now >= at {
+                                g.revive_at_ms = .None
+                                let ns = group_respawn_missing(mut g, cfg, m.settings, now)
+                                for n in ns {
+                                    notices.push(n.clone())
+                                }
+                                let hp = g.current is .Some(_)
+                                let he = g.extra is .Some(_)
+                                let still_missing = group_uncovered(g.path, m.settings.muted,
+                                    g.monitors.view_of(), hp, he)
+                                if g.retry_at_ms is .None && still_missing.len() > 0u64 &&
+                                    wallpaper_state_of(g.path) == .Present {
+                                    g.revive_at_ms = .Some(now + capped_retry_delay_ms(g.quick_failures))
+                                }
+                            }
+                        },
+                        .None => {
+                            if wallpaper_state_of(g.path) == .Present {
+                                g.revive_at_ms = .Some(now + capped_retry_delay_ms(g.quick_failures))
+                            }
+                        },
+                    }
+                }
             }
         }
         if !(g.leaving && group_empty(g)) {
@@ -1818,7 +2322,15 @@ pub fn manager_force_cleanup(mut m: Manager) needs { ManagerHost } {
             .Some(c) => ManagerHost.forget_child(c.token),
             .None => {}
         }
+        match m.groups[i].extra {
+            .Some(c) => ManagerHost.forget_child(c.token),
+            .None => {}
+        }
         match m.groups[i].pending {
+            .Some(p) => ManagerHost.forget_child(p.token),
+            .None => {}
+        }
+        match m.groups[i].pending_extra {
             .Some(p) => ManagerHost.forget_child(p.token),
             .None => {}
         }
@@ -1852,6 +2364,14 @@ pub fn manager_wait_timeout(m: Manager) -> u32 {
             },
             .None => {}
         }
+        match m.groups[i].pending_extra {
+            .Some(p) => {
+                if !p.ready && p.ready_deadline_ms > now && p.ready_deadline_ms - now < wait_ms {
+                    wait_ms = p.ready_deadline_ms - now
+                }
+            },
+            .None => {}
+        }
         match m.groups[i].current {
             .Some(c) => {
                 if !c.ready && c.ready_deadline_ms > now && c.ready_deadline_ms - now < wait_ms {
@@ -1860,7 +2380,23 @@ pub fn manager_wait_timeout(m: Manager) -> u32 {
             },
             .None => {}
         }
+        match m.groups[i].extra {
+            .Some(c) => {
+                if !c.ready && c.ready_deadline_ms > now && c.ready_deadline_ms - now < wait_ms {
+                    wait_ms = c.ready_deadline_ms - now
+                }
+            },
+            .None => {}
+        }
         match m.groups[i].retry_at_ms {
+            .Some(at) => {
+                if at > now && at - now < wait_ms {
+                    wait_ms = at - now
+                }
+            },
+            .None => {}
+        }
+        match m.groups[i].revive_at_ms {
             .Some(at) => {
                 if at > now && at - now < wait_ms {
                     wait_ms = at - now

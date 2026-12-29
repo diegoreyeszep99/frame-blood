@@ -16,6 +16,7 @@
 #define FB_MAX_DIMENSION 16384u
 #define FB_MAX_PIXELS 67108864ull
 #define FB_MAX_TARGETS 8
+#define FB_WALLPAPER_CLASS_NAME L"FrameBloodWallpaper"
 #define FB_WM_MPV_WAKE (WM_APP + 1)
 #define FB_WM_VIDEO_EVENT (WM_APP + 2)
 #define FB_VIDEO_EVENT_READY 1
@@ -107,6 +108,9 @@ static inline void fb_err_set_hresult(uint8_t *err, size_t cap, const char *call
 void fb_pause_scan_covers(const HMONITOR *monitors, int monitor_count,
                           const HWND *own, int own_count, uint8_t *covered_out);
 int fb_pause_query_battery(void);
+
+// desktop.c: crash reporter installed by the wallpaper child hosts.
+void fb_install_crash_filter(void);
 
 // desktop.c: Explorer desktop z-order guard helpers (also exercised by probes).
 int desktop_order_out_of_place(HWND parent, HWND defview, const HWND *own, int own_count);
@@ -215,6 +219,11 @@ int32_t fb_test_mf_multi(const uint8_t *path, size_t path_len,
                          uint8_t *err, size_t err_len);
 int32_t fb_test_callbacks(uint8_t *report, size_t report_len,
                           uint8_t *err, size_t err_len);
+int32_t fb_test_two_mpv_sound(const uint8_t *path, size_t path_len,
+                              uint8_t *report, size_t report_len,
+                              uint8_t *err, size_t err_len);
+int32_t fb_test_crash_report(uint8_t *report, size_t report_len,
+                             uint8_t *err, size_t err_len);
 
 // Internal loader used by production and the missing-DLL probe.
 HMODULE fb_load_dll_module(const wchar_t *path, uint8_t *err, size_t err_len);

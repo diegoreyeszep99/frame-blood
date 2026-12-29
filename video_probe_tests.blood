@@ -2,6 +2,44 @@ namespace frame_blood
 
 // Hidden-window Media Foundation probes with the reference clip.
 // Set FRAME_BLOOD_TEST_CLIP to a local video file; the test is skipped otherwise.
+test "hidden window two mpv sound children both run together" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Desktop } {
+        let clip = std.sys.Env.var("FRAME_BLOOD_TEST_CLIP")
+        if clip is .Some(candidate) {
+            let present = std.sys.Fs.exists(candidate) catch {
+                std.sys.IoError { .. } => false
+            }
+            if present {
+                let bytes = std.bytes.of_str(candidate)
+                let report: Vec<u8> = std.Vec.filled(1400, 0)
+                let message: Vec<u8> = std.Vec.filled(512, 0)
+                let rc = Desktop.test_two_mpv_sound(
+                    bytes.view_of(), mut report.view_of_mut(), mut message.view_of_mut())
+                assert rc == 0
+                let text = c_message(report.view_of())
+                assert text.contains("two_mpv=ok")
+                assert text.contains("p1_alive=0") && text.contains("p2_alive=0")
+            } else {
+                assert !present
+            }
+        } else {
+            assert clip is .None
+        }
+    }
+}
+
+test "child crash reporter writes a failure line for the manager" {
+    provide { Desktop } {
+        let report: Vec<u8> = std.Vec.filled(700, 0)
+        let message: Vec<u8> = std.Vec.filled(256, 0)
+        let rc = Desktop.test_crash_report(mut report.view_of_mut(), mut message.view_of_mut())
+        assert rc == 0
+        let text = c_message(report.view_of())
+        assert text.contains("crash_report=ok")
+        assert text.contains("crashed with exception")
+    }
+}
+
 test "hidden window Media Foundation probe plays, loops, pauses, releases and resumes" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, Desktop } {
         let clip = std.sys.Env.var("FRAME_BLOOD_TEST_CLIP")
