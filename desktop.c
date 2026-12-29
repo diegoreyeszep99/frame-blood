@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 // Ported from frame-rust crates/desktop-host/src/{embed,window,host,raii,monitor}.rs,
 // v3.5.0 commit 01f5067. Copyright (C) frame-rust contributors;
 // modified for frame-blood (flat Win32 calls, concrete picture/video content).
@@ -82,7 +82,7 @@ typedef struct FbFacts {
     int has_no_redirection_bitmap;
 } FbFacts;
 
-static const wchar_t *const FB_CLASS = L"FrameBloodWallpaper";
+static const wchar_t *const FB_CLASS = FB_WALLPAPER_CLASS_NAME;
 
 static HINSTANCE g_hinst;
 HWND g_observer;
@@ -103,6 +103,7 @@ static int g_console_handler_installed;
 static int g_dpi_done;
 
 FbHostKind g_host_kind = FB_HOST_NONE;
+static volatile LONG g_crash_reporting;
 int g_content_ready;
 FbTarget g_targets[FB_MAX_TARGETS];
 int g_target_count;
@@ -162,6 +163,36 @@ HWND g_insert_after;
 static const GUID FB_GUID_POWER_SAVING_STATUS = {
     0xE00958C0, 0xC213, 0x4ACE, { 0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5 }
 };
+
+static LONG WINAPI fb_crash_filter(EXCEPTION_POINTERS *info) {
+    if (InterlockedExchange(&g_crash_reporting, 1) != 0) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    DWORD code = 0;
+    void *addr = NULL;
+    if (info && info->ExceptionRecord) {
+        code = info->ExceptionRecord->ExceptionCode;
+        addr = info->ExceptionRecord->ExceptionAddress;
+    }
+    char line[160];
+    int n = snprintf(line, sizeof(line), "frame-blood: crashed with exception 0x%08lX at %p\n",
+                     (unsigned long)code, addr);
+    if (n > 0) {
+        if ((size_t)n >= sizeof(line)) {
+            n = (int)sizeof(line) - 1;
+        }
+        HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+        if (h && h != INVALID_HANDLE_VALUE) {
+            DWORD wrote = 0;
+            (void)WriteFile(h, line, (DWORD)n, &wrote, NULL);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void fb_install_crash_filter(void) {
+    (void)SetUnhandledExceptionFilter(fb_crash_filter);
+}
 
 int32_t fb_set_manager(uint64_t hwnd) {
     g_manager_hwnd = NULL;
@@ -352,6 +383,11 @@ static int classify_order_child(HWND child, HWND defview, const HWND *own, int o
     int len = GetClassNameW(child, cls, 64);
     if (len > 0) {
         cls[len < 64 ? len : 63] = 0;
+        // Sibling frame-blood wallpaper processes share our window class and
+        // belong to the same wallpaper block right behind SHELLDLL_DefView.
+        if (lstrcmpW(cls, FB_CLASS) == 0) {
+            return 3; // Own (our class, possibly another process)
+        }
         if (lstrcmpW(cls, L"WorkerW") == 0) {
             return 2; // WorkerW
         }
@@ -1378,7 +1414,7 @@ static int host_video_event(UINT ev, uint32_t generation, uint8_t *err, size_t e
                                                fb_mpv_dll_present() ? 1u : 0u, 1);
         if (backend == 2) {
             int requested_multi = g_target_count > 1 ? 1 : 0;
-            if (!fallback_to_mpv_primary(requested_multi, err, err_len)) {
+            if (!fallback_to_mpv_first(requested_multi, err, err_len)) {
                 g_video_player = FB_PLAYER_NONE;
                 return 1;
             }
@@ -1415,7 +1451,15 @@ static int host_video_event(UINT ev, uint32_t generation, uint8_t *err, size_t e
 
 static int run_host_loop(uint8_t *err, size_t err_len) {
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+    for (;;) {
+        BOOL got = GetMessageW(&msg, NULL, 0, 0);
+        if (got == 0) {
+            break;
+        }
+        if (got == -1) {
+            fb_err_set(err, err_len, "the window message loop failed");
+            return 1;
+        }
         if (g_host_kind == FB_HOST_VIDEO && msg.message == FB_WM_MPV_WAKE) {
             if (g_video_player == FB_PLAYER_MPV && fb_mpv_drain(err, err_len) != 0) {
                 return 1;
@@ -1439,6 +1483,7 @@ static int run_host_loop(uint8_t *err, size_t err_len) {
 }
 
 static int host_setup_common(FbHostKind kind, uint8_t *err, size_t err_len) {
+    fb_install_crash_filter();
     enable_per_monitor_dpi();
     g_host_kind = kind;
     g_content_ready = 0;
@@ -1509,6 +1554,9 @@ int32_t fb_run_image(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint3
     manager_report_ready();
 
     int failed = run_host_loop(err, err_len);
+    if (failed && (!err || err_len == 0 || err[0] == 0)) {
+        fb_err_set(err, err_len, "image playback failed");
+    }
     if (failed || g_recovery_failed) {
         manager_report_failed();
     }
@@ -1619,6 +1667,9 @@ int32_t fb_run_video(const uint8_t *path, size_t path_len, uint32_t volume, uint
     }
 
     int failed = run_host_loop(err, err_len);
+    if (failed && (!err || err_len == 0 || err[0] == 0)) {
+        fb_err_set(err, err_len, "video playback failed");
+    }
     if (failed || g_recovery_failed) {
         manager_report_failed();
     }

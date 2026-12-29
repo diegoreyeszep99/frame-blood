@@ -11,7 +11,7 @@ test "version prints the version and exits zero" {
 test "help prints help and exits zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run(["--help"])? == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path>      Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. Monitors are numbered from 1 left to right, then top to bottom.\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path> [--monitor all|primary|N|list]\n                              Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N|list]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. A list like 1,2 selects several monitors. Monitors are numbered from 1 left to right, then top to bottom.\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
@@ -20,21 +20,64 @@ test "no arguments parses as the manager command" {
     assert parse([]) is .Manager
 }
 
-test "set parses one path and rejects missing or extra arguments" {
+test "set parses one path, optional monitor target and rejects bad arguments" {
     match parse(["set", "C:\\pics\\a.png"]) {
-        .Set(path) => assert path == "C:\\pics\\a.png",
+        .Set(req) => {
+            assert req.path == "C:\\pics\\a.png"
+            assert req.monitor == .All
+        },
+        _ => assert false,
+    }
+    match parse(["set", "C:\\pics\\a.png", "--monitor", "2"]) {
+        .Set(req) => {
+            assert req.path == "C:\\pics\\a.png"
+            assert req.monitor == .Number(2)
+        },
+        _ => assert false,
+    }
+    match parse(["set", "--monitor", "primary", "C:\\pics\\a.png"]) {
+        .Set(req) => assert req.monitor == .Primary,
+        _ => assert false,
+    }
+    match parse(["set", "C:\\pics\\a.png", "--monitor", "1,2"]) {
+        .Set(req) => {
+            assert req.monitor == .List([1u32, 2u32])
+        },
+        _ => assert false,
+    }
+    match parse(["set", "x.png", "--monitor", "all"]) {
+        .Set(req) => {
+            assert req.path == "x.png"
+            assert req.monitor == .All
+        },
+        _ => assert false,
+    }
+    match parse(["set", "--bogus"]) {
+        .Invalid(msg) => assert msg == "unknown set option '--bogus'",
         _ => assert false,
     }
     match parse(["set"]) {
-        .Invalid(msg) => assert msg == "usage: frame-blood set <path>",
+        .Invalid(msg) => assert msg == "usage: frame-blood set <path> [--monitor all|primary|N|list]",
         _ => assert false,
     }
     match parse(["set", "a.png", "b.png"]) {
-        .Invalid(msg) => assert msg == "usage: frame-blood set <path>",
+        .Invalid(msg) => assert msg == "usage: frame-blood set <path> [--monitor all|primary|N|list]",
         _ => assert false,
     }
     match parse(["set", ""]) {
         .Invalid(msg) => assert msg == "missing path for set",
+        _ => assert false,
+    }
+    match parse(["set", "a.png", "--monitor", "left"]) {
+        .Invalid(msg) => assert msg == "invalid --monitor 'left' (use all, primary, a number from 1 to 8 or a list like 1,2)",
+        _ => assert false,
+    }
+    match parse(["set", "a.png", "--monitor", "0"]) {
+        .Invalid(msg) => assert msg == "invalid --monitor '0' (use all, primary, a number from 1 to 8 or a list like 1,2)",
+        _ => assert false,
+    }
+    match parse(["set", "a.png", "--monitor"]) {
+        .Invalid(msg) => assert msg == "missing value for --monitor (use all, primary, a number or a list like 1,2)",
         _ => assert false,
     }
 }
@@ -43,7 +86,7 @@ test "unknown argument prints usage on stderr and exits non-zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run(["--bogus"])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | set <path> | library | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | set <path> [--monitor all|primary|N|list] | library | image <path> [--monitor all|primary|N|list] | video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
     }
 }
 
@@ -69,6 +112,11 @@ test "parse accepts an image path and monitor choice" {
         .Image(req) => assert req.monitor == .Primary,
         _ => assert false,
     }
+    let cmd4 = parse(["image", "picture.png", "--monitor", "1,2"])
+    match cmd4 {
+        .Image(req) => assert req.monitor == .List([1u32, 2u32]),
+        _ => assert false,
+    }
 }
 
 test "parse rejects image without a path, unknown options or bad monitor values" {
@@ -89,11 +137,11 @@ test "parse rejects image without a path, unknown options or bad monitor values"
         _ => assert false,
     }
     match parse(["image", "--monitor", "left", "a.png"]) {
-        .Invalid(msg) => assert msg == "invalid --monitor 'left' (use all, primary or a number from 1)",
+        .Invalid(msg) => assert msg == "invalid --monitor 'left' (use all, primary, a number from 1 or a list like 1,2)",
         _ => assert false,
     }
     match parse(["image", "--monitor"]) {
-        .Invalid(msg) => assert msg == "missing value for --monitor (use all, primary or a number)",
+        .Invalid(msg) => assert msg == "missing value for --monitor (use all, primary, a number or a list like 1,2)",
         _ => assert false,
     }
 }
@@ -128,7 +176,7 @@ test "library subcommand parses without initializing ui" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run(["library"])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | set <path> | library | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | set <path> [--monitor all|primary|N|list] | library | image <path> [--monitor all|primary|N|list] | video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
     }
 }
 

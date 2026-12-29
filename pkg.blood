@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/pkg/src/pkg.rs, reader.rs and error.rs, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+const MAX_MAGIC_LEN: u64 = 32u64
+const MAX_PATH_LEN: u64 = 4096u64
+const MAX_ENTRY_COUNT: u32 = 250000u32
+
+/// Errors returned by `.pkg` and `.tex` parsers and texture decoders.
+@derive(Copy, Eq, Show)
+pub enum PkgError {
+    Eof
+    InvalidUtf8
+    OutOfBounds
+    UnsupportedPkgVersion
+    UnsafeEntryPath
+    UnsupportedTexMagic
+    UnsupportedTexFormat { id: u32 }
+    EmbeddedVideoTexture
+    Lz4Decompress(lz4.Error)
+    ImageCodec
+    MissingImageData
+    DecompressedTooLarge
+    MipmapTooLarge
+    TotalTooLarge
+}
+
+/// Metadata for a single file packed inside a `.pkg` archive.
+pub struct PkgEntry {
+    /// Original path string stored in the archive.
+    pub raw_path: str
+    /// Normalized forward-slash path used for virtual lookup.
+    pub normalized_path: str
+    /// Offset relative to the start of the payload section.
+    pub relative_offset: u32
+    /// Absolute byte offset in the `.pkg` buffer.
+    pub absolute_offset: u64
+    /// Payload size in bytes.
+    pub length: u64
+}
+
+priv struct RawEntry {
+    priv path: str
+    priv relative_offset: u32
+    priv length: u32
+}
+
+/// Parsed Wallpaper Engine `.pkg` archive backed by an owned byte buffer for zero-copy slicing.
+pub struct PkgArchive {
+    pub version: u32
+    pub magic: str
+    pub data_base_offset: u64
+    pub entries: Vec<PkgEntry>
+    priv index: std.SecureMap<str, u64>
+    priv bytes: Vec<u8>
+}
+
+/// Normalizes backslashes to forward slashes and strips leading `./` or `/`.
+priv fn normalize_virtual_path(raw: str) -> str {
+    let replaced = raw.replace("\\", "/")
+    let n = replaced.len()
+    let at = 0u64
+    while at + 2u64 <= n && replaced.byte(at) == '.' && replaced.byte(at + 1u64) == '/' {
+        at += 2u64
+    }
+    while at < n && replaced.byte(at) == '/' {
+        at += 1u64
+    }
+    if at == 0u64 {
+        return replaced
+    }
+    replaced[at..n].clone()
+}
+
+/// Rejects empty, absolute, drive-prefixed, NUL-containing and `..` paths; returns the clean
+/// relative path. The later extraction slice must also reject NTFS alternate data streams
+/// (`:` inside a segment), Windows reserved device names (CON, NUL, ...), and segments ending
+/// in `.` or a space.
+priv fn validate_safe_relative_path(normalized: str) -> Result<str, PkgError> {
+    if normalized.is_empty() {
+        return .Err(.UnsafeEntryPath)
+    }
+    for i in 0..normalized.len() {
+        if normalized.byte(i) == 0u8 {
+            return .Err(.UnsafeEntryPath)
+        }
+    }
+    if normalized.len() >= 2u64 {
+        let b0 = normalized.byte(0u64)
+        let b1 = normalized.byte(1u64)
+        let letter = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)
+        if letter && b1 == 58u8 {
+            return .Err(.UnsafeEntryPath)
+        }
+    }
+    let clean: str = ""
+    for seg in normalized.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            return .Err(.UnsafeEntryPath)
+        }
+        if !clean.is_empty() {
+            clean.push("/")
+        }
+        clean.push(seg)
+    }
+    if clean.is_empty() {
+        return .Err(.UnsafeEntryPath)
+    }
+    .Ok(clean)
+}
+
+priv fn pkg_safe_relative_path(entry: PkgEntry) -> Result<str, PkgError> {
+    if entry.raw_path.starts_with("/") || entry.raw_path.starts_with("\\") {
+        return .Err(.UnsafeEntryPath)
+    }
+    validate_safe_relative_path(entry.normalized_path)
+}
+
+/// Parses a `"PKGV####"` magic string (4 ASCII digits, version >= 1).
+priv fn parse_pkg_version(magic: str) -> Option<u32> {
+    if !magic.starts_with("PKGV") || magic.len() != 8u64 {
+        return .None
+    }
+    let value = 0u32
+    for i in 4..8u64 {
+        let b = magic.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        value = value * 10u32 + (b - 48u8).to_u32()
+    }
+    if value >= 1u32 {
+        return .Some(value)
+    }
+    .None
+}
+
+/// Parses a `.pkg` archive. Production callers must pass `std.crypto.SipKey.random()`
+/// (which needs `std.sys.Random` on their side); tests may pass a fixed key.
+priv fn parse_pkg(
+    move bytes: Vec<u8>, key: std.crypto.SipKey,
+) -> PkgArchive fails { PkgError } {
+    let total_len = bytes.len()
+    let r = std.bytes.Reader.new(bytes.view_of())
+
+    let magic = read_len_string(mut r, MAX_MAGIC_LEN)?
+    let .Some(version) = parse_pkg_version(magic) else {
+        fail .UnsupportedPkgVersion
+    }
+
+    let entry_count = read_u32(mut r)?
+    if entry_count > MAX_ENTRY_COUNT {
+        fail .OutOfBounds
+    }
+
+    let raw_entries: Vec<RawEntry> = []
+    for _ in 0..entry_count.to_u64() {
+        let raw_path = read_len_string(mut r, MAX_PATH_LEN)?
+        let relative_offset = read_u32(mut r)?
+        let length = read_u32(mut r)?
+        raw_entries.push(RawEntry {
+            path: raw_path
+            relative_offset
+            length
+        })
+    }
+
+    let data_base_offset = r.pos()
+    let entries: Vec<PkgEntry> = []
+    let index: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(key)
+    for raw in raw_entries {
+        let raw_path = raw.path.clone()
+        let relative_offset = raw.relative_offset
+        let length = raw.length.to_u64()
+        if data_base_offset > std.u64.MAX - relative_offset.to_u64() {
+            fail .OutOfBounds
+        }
+        let abs_start = data_base_offset + relative_offset.to_u64()
+        if abs_start > std.u64.MAX - length {
+            fail .OutOfBounds
+        }
+        let abs_end = abs_start + length
+        if abs_end > total_len {
+            fail .OutOfBounds
+        }
+        let normalized_path = normalize_virtual_path(raw_path)
+        if validate_safe_relative_path(normalized_path) is .Err(_) {
+            fail .UnsafeEntryPath
+        }
+        let idx = entries.len()
+        index.insert(normalized_path.clone(), idx)
+        entries.push(PkgEntry {
+            raw_path
+            normalized_path
+            relative_offset
+            absolute_offset: abs_start
+            length
+        })
+    }
+
+    PkgArchive {
+        version
+        magic
+        data_base_offset
+        entries
+        index
+        bytes
+    }
+}
+
+priv fn pkg_entry_bytes(archive: PkgArchive, entry: PkgEntry) -> [u8] from { archive } {
+    let all = archive.bytes.view_of()
+    let start = entry.absolute_offset
+    all[start .. start + entry.length]
+}
+
+priv fn pkg_get_bytes(archive: PkgArchive, virtual_path: str) -> Option<[u8]> from { archive } {
+    let key = normalize_virtual_path(virtual_path)
+    match archive.index.get_cloned_str(key) {
+        .Some(idx) => {
+            let entry = archive.entries[idx]
+            .Some(pkg_entry_bytes(archive, entry))
+        },
+        .None => .None,
+    }
+}
+
+/// Builds a valid synthetic `.pkg` binary buffer.
+priv fn build_synthetic_pkg(magic: str, files: [(str, [u8])]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(magic.len().to_u32())
+    out.push_str(magic)
+    out.push_u32_le(files.len().to_u32())
+
+    let next_offset = 0u32
+    for f in files {
+        out.push_u32_le(f.0.len().to_u32())
+        out.push_str(f.0)
+        out.push_u32_le(next_offset)
+        out.push_u32_le(f.1.len().to_u32())
+        next_offset += f.1.len().to_u32()
+    }
+    for f in files {
+        out.push_bytes(f.1)
+    }
+    out.into_vec()
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { PkgError } {
+    match r.u32_le() {
+        .Some(v) => v,
+        .None => fail .Eof,
+    }
+}
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { PkgError } {
+    match r.u8() {
+        .Some(v) => v,
+        .None => fail .Eof,
+    }
+}
+
+priv fn read_i32(mut r: std.bytes.Reader) -> i32 fails { PkgError } {
+    match r.i32_le() {
+        .Some(v) => v,
+        .None => fail .Eof,
+    }
+}
+
+priv fn read_f32(mut r: std.bytes.Reader) -> f32 fails { PkgError } {
+    std.f32.from_bits(read_u32(mut r)?)
+}
+
+priv fn read_exact(mut r: std.bytes.Reader, len: u64) -> [u8] fails { PkgError } {
+    match r.take(len) {
+        .Some(v) => v,
+        .None => fail .Eof,
+    }
+}
+
+priv fn read_len_string(mut r: std.bytes.Reader, max_len: u64) -> str fails { PkgError } {
+    let len = read_u32(mut r)?.to_u64()
+    if len > max_len {
+        fail .OutOfBounds
+    }
+    let bytes = read_exact(mut r, len)?
+    std.text.from_utf8_slice(bytes) catch { _ => fail .InvalidUtf8 }
+}
+
+priv fn read_nul_string(mut r: std.bytes.Reader, max_len: u64) -> str fails { PkgError } {
+    let all = r.view_of()
+    let pos = r.pos()
+    let rest_len = all.len() - pos
+    let search_limit = std.num.min(rest_len, max_len + 1u64)
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < search_limit {
+        if all[pos + i] == 0u8 {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(found_at) = found else {
+        if rest_len > max_len {
+            fail .OutOfBounds
+        }
+        fail .Eof
+    }
+    let bytes = read_exact(mut r, found_at)?
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail .InvalidUtf8 }
+    let _ = read_u8(mut r)?
+    text
+}

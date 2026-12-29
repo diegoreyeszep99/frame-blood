@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/pkg/src/dxt.rs, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+@derive(Copy)
+priv enum DxtKind {
+    Dxt1
+    Dxt3
+    Dxt5
+}
+
+/// Decodes a BC1 (DXT1) compressed buffer of `width x height` pixels into RGBA8.
+priv fn decode_dxt1(data: [u8], width: u32, height: u32) -> Vec<u8> fails { PkgError } {
+    decode_blocks(data, width, height, 8u64, .Dxt1)?
+}
+
+/// Decodes a BC2 (DXT3) compressed buffer of `width x height` pixels into RGBA8.
+priv fn decode_dxt3(data: [u8], width: u32, height: u32) -> Vec<u8> fails { PkgError } {
+    decode_blocks(data, width, height, 16u64, .Dxt3)?
+}
+
+/// Decodes a BC3 (DXT5) compressed buffer of `width x height` pixels into RGBA8.
+priv fn decode_dxt5(data: [u8], width: u32, height: u32) -> Vec<u8> fails { PkgError } {
+    decode_blocks(data, width, height, 16u64, .Dxt5)?
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { PkgError } {
+    if a != 0u64 && b > std.u64.MAX / a {
+        fail .OutOfBounds
+    }
+    a * b
+}
+
+priv fn rgb565_to_rgb888(c: u16) -> [u8; 3] {
+    let r5 = (c >> 11u16) & 0x1Fu16
+    let g6 = (c >> 5u16) & 0x3Fu16
+    let b5 = c & 0x1Fu16
+    let r = ((r5 << 3u16) | (r5 >> 2u16)).to_u8()
+    let g = ((g6 << 2u16) | (g6 >> 4u16)).to_u8()
+    let b = ((b5 << 3u16) | (b5 >> 2u16)).to_u8()
+    [r, g, b]
+}
+
+priv fn decode_color_block(src: [u8], allow_punchthrough_alpha: bool, mut out: [u8; 64]) {
+    let c0 = std.bytes.load_u16_le(src, 0u64)
+    let c1 = std.bytes.load_u16_le(src, 2u64)
+    let bits = std.bytes.load_u32_le(src, 4u64)
+    let rgb0 = rgb565_to_rgb888(c0)
+    let rgb1 = rgb565_to_rgb888(c1)
+
+    let palette = [0u8; 16]
+    palette[0] = rgb0[0]
+    palette[1] = rgb0[1]
+    palette[2] = rgb0[2]
+    palette[3] = 255u8
+    palette[4] = rgb1[0]
+    palette[5] = rgb1[1]
+    palette[6] = rgb1[2]
+    palette[7] = 255u8
+
+    if c0 > c1 || !allow_punchthrough_alpha {
+        for ch in 0..3u64 {
+            let a = rgb0[ch].to_u32()
+            let b = rgb1[ch].to_u32()
+            palette[8 + ch] = ((2u32 * a + b + 1u32) / 3u32).to_u8()
+            palette[12 + ch] = ((a + 2u32 * b + 1u32) / 3u32).to_u8()
+        }
+        palette[11] = 255u8
+        palette[15] = 255u8
+    } else {
+        for ch in 0..3u64 {
+            let a = rgb0[ch].to_u32()
+            let b = rgb1[ch].to_u32()
+            palette[8 + ch] = ((a + b) / 2u32).to_u8()
+        }
+        palette[11] = 255u8
+        palette[12] = 0u8
+        palette[13] = 0u8
+        palette[14] = 0u8
+        palette[15] = 0u8
+    }
+
+    for i in 0..16u32 {
+        let code = ((bits >> (i * 2u32)) & 3u32).to_u64()
+        let base = i.to_u64() * 4u64
+        for ch in 0..4u64 {
+            out[base + ch] = palette[code * 4u64 + ch]
+        }
+    }
+}
+
+priv fn decode_bc1_block(src: [u8], mut out: [u8; 64]) {
+    decode_color_block(src, true, mut out)
+}
+
+priv fn decode_bc2_block(src: [u8], mut out: [u8; 64]) {
+    decode_color_block(src[8..16], false, mut out)
+    let alpha_bits = std.bytes.load_u64_le(src, 0u64)
+    for i in 0..16u32 {
+        let a4 = ((alpha_bits >> (i * 4u32)) & 0xFu64).to_u8()
+        out[i.to_u64() * 4u64 + 3u64] = (a4 << 4u8) | a4
+    }
+}
+
+priv fn decode_bc3_block(src: [u8], mut out: [u8; 64]) {
+    decode_color_block(src[8..16], false, mut out)
+
+    let a0 = src[0].to_u32()
+    let a1 = src[1].to_u32()
+    let alphas = [0u8; 8]
+    alphas[0] = a0.to_u8()
+    alphas[1] = a1.to_u8()
+
+    if a0 > a1 {
+        for k in 1..=6u32 {
+            let value = ((7u32 - k) * a0 + k * a1 + 3u32) / 7u32
+            alphas[(k + 1u32).to_u64()] = value.to_u8()
+        }
+    } else {
+        for k in 1..=4u32 {
+            let value = ((5u32 - k) * a0 + k * a1 + 2u32) / 5u32
+            alphas[(k + 1u32).to_u64()] = value.to_u8()
+        }
+        alphas[6] = 0u8
+        alphas[7] = 255u8
+    }
+
+    // 48-bit little-endian packed 3-bit indices across src[2..8].
+    let index_bits = std.bytes.load_u64_le(src, 2u64)
+    for i in 0..16u32 {
+        let idx = (index_bits >> (i * 3u32)) & 7u64
+        out[i.to_u64() * 4u64 + 3u64] = alphas[idx]
+    }
+}
+
+priv fn decode_block(kind: DxtKind, src: [u8], mut out: [u8; 64]) {
+    match kind {
+        .Dxt1 => decode_bc1_block(src, mut out),
+        .Dxt3 => decode_bc2_block(src, mut out),
+        .Dxt5 => decode_bc3_block(src, mut out),
+    }
+}
+
+priv fn decode_blocks(
+    data: [u8], width: u32, height: u32, block_bytes: u64, kind: DxtKind,
+) -> Vec<u8> fails { PkgError } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let bw = (w + 3u64) / 4u64
+    let bh = (h + 3u64) / 4u64
+    let required = checked_mul(checked_mul(bw, bh)?, block_bytes)?
+    if data.len() < required {
+        fail .OutOfBounds
+    }
+    let out_len = checked_mul(checked_mul(w, h)?, 4u64)?
+    let out: Vec<u8> = std.Vec.filled(out_len, 0u8)
+    let block = [0u8; 64]
+
+    for by in 0..bh {
+        for bx in 0..bw {
+            let block_idx = by * bw + bx
+            let start = block_idx * block_bytes
+            let src = data[start .. start + block_bytes]
+            decode_block(kind, src, mut block)
+            for py in 0..4u64 {
+                let y = by * 4u64 + py
+                if y < h {
+                    for px in 0..4u64 {
+                        let x = bx * 4u64 + px
+                        if x < w {
+                            let dst = (y * w + x) * 4u64
+                            let src_px = (py * 4u64 + px) * 4u64
+                            for ch in 0..4u64 {
+                                out[dst + ch] = block[src_px + ch]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

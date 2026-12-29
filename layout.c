@@ -113,6 +113,28 @@ static void pack_monitor_facts(const FbMonitorFact *facts, int count, int32_t *o
     }
 }
 
+// Packed monitor facts for the manager: 10 int32 per monitor, returns the count.
+int32_t fb_mgr_list_monitors(int32_t *out, size_t max_facts) {
+    if (!out || max_facts < 10u) {
+        return 0;
+    }
+    FbMonInfo buf[FB_MAX_TARGETS];
+    int n = enumerate_monitors(buf, FB_MAX_TARGETS);
+    int cap = (int)(max_facts / 10u);
+    if (cap > FB_MAX_TARGETS) {
+        cap = FB_MAX_TARGETS;
+    }
+    if (n > cap) {
+        n = cap;
+    }
+    FbMonitorFact facts[FB_MAX_TARGETS];
+    for (int i = 0; i < n; i++) {
+        facts[i] = buf[i].fact;
+    }
+    pack_monitor_facts(facts, n, out);
+    return (int32_t)n;
+}
+
 // Returns selected input indices in stable order, or a negative error code
 // after writing the Blood-formatted error message into msg.
 static int select_monitors_blood(const FbMonInfo *mons, int count, uint32_t kind, uint32_t index,
@@ -638,17 +660,13 @@ static int enumerate_select_and_apply(int initial, uint8_t *err, size_t err_len)
         return 1;
     }
     if (g_host_kind == FB_HOST_VIDEO && g_video_player == FB_PLAYER_MPV) {
-        // libmpv stays on the primary monitor; pick it from all monitors.
+        // libmpv fallback stays on the first monitor of its selected set.
         if (sel_count > 1 && !g_fallback_note_printed) {
-            (void)fprintf(stderr, "frame-blood: libmpv fallback runs on the primary monitor only\n");
+            (void)fprintf(stderr, "frame-blood: libmpv fallback runs on the first monitor of its set only\n");
             fflush(stderr);
             g_fallback_note_printed = 1;
         }
-        int primary_idx = primary_monitor_index_blood(mons, mon_count);
-        if (primary_idx >= 0) {
-            selected[0] = (uint64_t)primary_idx;
-            sel_count = 1;
-        }
+        sel_count = 1;
     }
     if (initial && (!g_parent || !IsWindow(g_parent))) {
         HWND parent = NULL;
@@ -682,16 +700,26 @@ void layout_update_tick(void) {
     desktop_guard_order();
 }
 
-int fallback_to_mpv_primary(int requested_multi, uint8_t *err, size_t err_len) {
+int fallback_to_mpv_first(int requested_multi, uint8_t *err, size_t err_len) {
     FbMonInfo mons[FB_MAX_TARGETS];
     int mon_count = enumerate_monitors(mons, FB_MAX_TARGETS);
-    int primary_idx = primary_monitor_index_blood(mons, mon_count);
-    if (primary_idx < 0) {
+    uint64_t selected[FB_MAX_TARGETS];
+    uint8_t sel_msg[512];
+    memset(sel_msg, 0, sizeof(sel_msg));
+    int sel_count = select_monitors_blood(mons, mon_count, g_monitor_kind, g_monitor_index,
+                                          selected, FB_MAX_TARGETS, sel_msg, sizeof(sel_msg));
+    int chosen = -1;
+    if (sel_count > 0) {
+        chosen = (int)selected[0];
+    } else {
+        chosen = primary_monitor_index_blood(mons, mon_count);
+    }
+    if (chosen < 0 || chosen >= mon_count) {
         fb_err_set(err, err_len, "no monitor for the libmpv fallback");
         return 0;
     }
-    if (requested_multi && !g_fallback_note_printed) {
-        (void)fprintf(stderr, "frame-blood: libmpv fallback runs on the primary monitor only\n");
+    if ((requested_multi || sel_count > 1) && !g_fallback_note_printed) {
+        (void)fprintf(stderr, "frame-blood: libmpv fallback runs on the first monitor of its set only\n");
         fflush(stderr);
         g_fallback_note_printed = 1;
     }
@@ -699,14 +727,14 @@ int fallback_to_mpv_primary(int requested_multi, uint8_t *err, size_t err_len) {
     FbTarget t;
     memset(&t, 0, sizeof(t));
     t.active = 1;
-    t.hmon = mons[primary_idx].hmon;
-    t.id = mons[primary_idx].fact.id;
-    t.left = mons[primary_idx].fact.left;
-    t.top = mons[primary_idx].fact.top;
-    t.width = mons[primary_idx].fact.width;
-    t.height = mons[primary_idx].fact.height;
-    t.dpi = mons[primary_idx].fact.dpi;
-    t.primary = mons[primary_idx].fact.primary != 0;
+    t.hmon = mons[chosen].hmon;
+    t.id = mons[chosen].fact.id;
+    t.left = mons[chosen].fact.left;
+    t.top = mons[chosen].fact.top;
+    t.width = mons[chosen].fact.width;
+    t.height = mons[chosen].fact.height;
+    t.dpi = mons[chosen].fact.dpi;
+    t.primary = mons[chosen].fact.primary != 0;
     t.picture_slot = -1;
     t.present = 1;
     g_targets[0] = t;

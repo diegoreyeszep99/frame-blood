@@ -18,6 +18,8 @@ extern service Desktop {
     fn test_mf_stale(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_mf_stale"
     fn test_mf_multi(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_mf_multi"
     fn test_callbacks(mut report: [u8], mut err: [u8]) -> i32 = "fb_test_callbacks"
+    fn test_two_mpv_sound(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_two_mpv_sound"
+    fn test_crash_report(mut report: [u8], mut err: [u8]) -> i32 = "fb_test_crash_report"
 }
 
 @c_fn("frame_blood_select_target")
@@ -336,6 +338,17 @@ fn monitor_select_cb(count: u64, facts: u64, kind: u64, index: u64, out: u64, ou
     let choice = match kind {
         1 => MonitorChoice.Primary,
         2 => MonitorChoice.Number(index.to_u32()),
+        3 => {
+            let mask = index.to_u32()
+            let nums: Vec<u32> = []
+            for b in 0..MAX_MONITORS {
+                let one: u32 = 1u32
+                if (mask & (one << b.to_u32())) != 0u32 {
+                    nums.push((b + 1u64).to_u32())
+                }
+            }
+            MonitorChoice.List(nums)
+        },
         _ => MonitorChoice.All,
     }
     let selected = match select_monitor_indices(monitors.view_of(), choice) {

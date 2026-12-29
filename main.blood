@@ -1,21 +1,64 @@
-﻿namespace frame_blood
+namespace frame_blood
 
 // Commands: manager (no arguments), set, library, version, help, image and video.
 
-priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path>      Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. Monitors are numbered from 1 left to right, then top to bottom.\n"
+priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path> [--monitor all|primary|N|list]\n                              Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N|list]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. A list like 1,2 selects several monitors. Monitors are numbered from 1 left to right, then top to bottom.\n"
 
-priv const USAGE: str = "Usage: frame-blood [--version | --help | set <path> | library | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+priv const USAGE: str = "Usage: frame-blood [--version | --help | set <path> [--monitor all|primary|N|list] | library | image <path> [--monitor all|primary|N|list] | video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+
+pub struct SetRequest {
+    pub path: str
+    pub monitor: MonitorChoice = .All
+}
 
 pub enum Command {
     Help
     Version
     Manager
-    Set(str)
+    Set(SetRequest)
     Library
     Image(ImageRequest)
     Video(VideoRequest)
     Invalid(str)
     Usage
+}
+
+priv fn set_usage() -> str {
+    "usage: frame-blood set <path> [--monitor all|primary|N|list]"
+}
+
+priv fn parse_set_args(args: [str]) -> Result<SetRequest, str> {
+    let path: Option<str> = .None
+    let monitor: MonitorChoice = .All
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--monitor" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --monitor (use all, primary, a number or a list like 1,2)")
+            }
+            let raw = args[i + 1].clone()
+            let .Some(choice) = parse_monitor_target(raw) else {
+                return .Err("invalid --monitor '$raw' (use all, primary, a number from 1 to 8 or a list like 1,2)")
+            }
+            if !monitor_numbers_valid(choice) {
+                return .Err("invalid --monitor '$raw' (use all, primary, a number from 1 to 8 or a list like 1,2)")
+            }
+            monitor = choice
+            i += 2
+        } else if arg.starts_with("--") {
+            return .Err("unknown set option '$arg'")
+        } else if path is .Some(_) {
+            return .Err(set_usage())
+        } else if arg.is_empty() {
+            return .Err("missing path for set")
+        } else {
+            path = .Some(arg.clone())
+            i += 1
+        }
+    }
+    let .Some(chosen) = path else { return .Err(set_usage()) }
+    .Ok(SetRequest { path: chosen, monitor })
 }
 
 pub fn parse(args: [str]) -> Command {
@@ -35,13 +78,10 @@ pub fn parse(args: [str]) -> Command {
         return .Usage
     }
     if args[0] == "set" {
-        if args.len() != 2 {
-            return .Invalid("usage: frame-blood set <path>")
+        match parse_set_args(args) {
+            .Ok(req) => return .Set(req),
+            .Err(msg) => return .Invalid(msg),
         }
-        if args[1].is_empty() {
-            return .Invalid("missing path for set")
-        }
-        return .Set(args[1].clone())
     }
     if args[0] == "library" {
         if args.len() == 1 {
@@ -116,7 +156,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             match parse(args) {
                 .Library => provide { ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive } { run_library_startup() },
                 .Manager => provide { Desktop, ManagerHost, ui.WindowHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive } { run_manager()? },
-                .Set(path) => provide { Desktop, ManagerHost, SettingsLock } { run_set(path)? },
+                .Set(req) => provide { Desktop, ManagerHost, SettingsLock } { run_set(req.path, req.monitor)? },
                 _ => provide { Desktop, ManagerHost } { run(args)? },
             }
         } catch {
@@ -127,4 +167,3 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         }
     }
 }
-

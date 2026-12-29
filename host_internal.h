@@ -132,7 +132,7 @@ void image_sizes_free(void);
 int image_size_get(uint32_t w, uint32_t h, FbImageSize **out,
                    uint8_t *err, size_t err_len);
 int enumerate_select_and_apply(int initial, uint8_t *err, size_t err_len);
-int fallback_to_mpv_primary(int requested_multi, uint8_t *err, size_t err_len);
+int fallback_to_mpv_first(int requested_multi, uint8_t *err, size_t err_len);
 void layout_update_tick(void);
 void layout_finish_pending_removals(void);
 void layout_discard_pending(void);

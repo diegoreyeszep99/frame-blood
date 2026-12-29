@@ -6,6 +6,11 @@ namespace frame_blood
 /// Fixed small target maximum shared with the C host.
 pub const MAX_MONITORS: u64 = 8
 
+/// Whether `n` is a 1-based stable-order monitor number within the limit.
+pub fn monitor_number_valid(n: u32) -> bool {
+    n >= 1u32 && n.to_u64() <= MAX_MONITORS
+}
+
 /// One display in virtual-screen physical pixels.
 @derive(Copy, Eq)
 pub struct Monitor {
@@ -18,22 +23,15 @@ pub struct Monitor {
     pub primary: bool
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum MonitorChoice {
     All
     Primary
     Number(u32)
+    List(Vec<u32>)
 }
 
-/// Parses `all`, `primary` or a decimal monitor number (including 0, which
-/// selection rejects while listing the monitors that exist).
-pub fn parse_monitor_choice(raw: str) -> Option<MonitorChoice> {
-    if raw == "all" {
-        return .Some(.All)
-    }
-    if raw == "primary" {
-        return .Some(.Primary)
-    }
+priv fn parse_decimal_number(raw: str) -> Option<u32> {
     if raw.is_empty() {
         return .None
     }
@@ -48,7 +46,94 @@ pub fn parse_monitor_choice(raw: str) -> Option<MonitorChoice> {
             return .None
         }
     }
-    .Some(.Number(value.to_u32()))
+    .Some(value.to_u32())
+}
+
+/// Parses `all`, `primary` or a decimal monitor number (including 0, which
+/// selection rejects while listing the monitors that exist). Lists are only
+/// accepted by `parse_monitor_target`.
+pub fn parse_monitor_choice(raw: str) -> Option<MonitorChoice> {
+    if raw == "all" {
+        return .Some(.All)
+    }
+    if raw == "primary" {
+        return .Some(.Primary)
+    }
+    match parse_decimal_number(raw) {
+        .Some(n) => .Some(.Number(n)),
+        .None => .None,
+    }
+}
+
+/// Parses `all`, `primary`, `N` or a comma-separated list `N,M,...` of 1-based
+/// monitor numbers (each 1..MAX_MONITORS).
+pub fn parse_monitor_target(raw: str) -> Option<MonitorChoice> {
+    if !raw.contains(",") {
+        return parse_monitor_choice(raw)
+    }
+    let nums: Vec<u32> = []
+    for part in raw.split(",") {
+        let .Some(n) = parse_decimal_number(part) else { return .None }
+        if !monitor_number_valid(n) {
+            return .None
+        }
+        nums.push(n)
+    }
+    if nums.len() == 0u64 {
+        return .None
+    }
+    .Some(.List(nums))
+}
+
+pub fn monitor_numbers_valid(choice: MonitorChoice) -> bool {
+    match choice {
+        .All => true,
+        .Primary => true,
+        .Number(n) => monitor_number_valid(n),
+        .List(nums) => {
+            if nums.len() == 0u64 {
+                return false
+            }
+            for i in 0..nums.len() {
+                if !monitor_number_valid(nums[i]) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+pub fn format_monitor_numbers(numbers: [u32]) -> str {
+    let out: str = ""
+    for i in 0..numbers.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        std.text.push_u64(mut out, numbers[i].to_u64())
+    }
+    out
+}
+
+/// Maps a monitor choice to the C host pair: 0 all, 1 primary, 2 number,
+/// 3 explicit list as an 8-bit mask in the second value.
+pub fn monitor_choice_c(choice: MonitorChoice) -> (u32, u32) {
+    match choice {
+        .All => (0u32, 0u32),
+        .Primary => (1u32, 0u32),
+        .Number(n) => (2u32, n),
+        .List(nums) => {
+            let mask: u32 = 0u32
+            for i in 0..nums.len() {
+                let n = nums[i]
+                if monitor_number_valid(n) {
+                    let one: u32 = 1u32
+                    mask = mask | (one << (n - 1u32))
+                }
+            }
+            (3u32, mask)
+        },
+    }
 }
 
 pub fn monitor_before(a: Monitor, b: Monitor) -> bool {
@@ -156,6 +241,32 @@ pub fn select_monitor_indices(monitors: [Monitor], choice: MonitorChoice) -> Res
             out.push(order[n.to_u64() - 1])
             .Ok(out)
         },
+        .List(nums) => {
+            if nums.len() == 0u64 {
+                return .Err(.NoMonitors)
+            }
+            for i in 0..nums.len() {
+                let n = nums[i]
+                if n < 1u32 || n.to_u64() > order.len() {
+                    return .Err(.InvalidNumber { requested: n })
+                }
+            }
+            let out: Vec<u64> = []
+            for k in 0..order.len() {
+                let num = (k + 1u64).to_u32()
+                let wanted = for i in 0..nums.len() {
+                    if nums[i] == num {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if wanted {
+                    out.push(order[k])
+                }
+            }
+            .Ok(out)
+        },
     }
 }
 
@@ -261,4 +372,76 @@ pub fn layout_diff(old: [Monitor], new: [Monitor]) -> LayoutDiff {
         }
     }
     LayoutDiff { removed, changed, added }
+}
+
+/// Effective wallpaper of monitor `number` (1-based stable order): its numeric
+/// entry, else the `"primary"` entry when it is the primary monitor, else default.
+pub fn settings_effective_wallpaper(settings: Settings, number: u32, primary: bool) -> str {
+    let key = "${number}"
+    if settings.wallpapers.lookup(key) is .Some(p) {
+        return p.clone()
+    }
+    if primary {
+        if settings.wallpapers.lookup("primary") is .Some(p) {
+            return p.clone()
+        }
+    }
+    settings.default.clone()
+}
+
+/// Monitors grouped by effective wallpaper path, empty paths dropped, ordered
+/// by each group's first monitor number. Monitor numbers are 1-based in the
+/// stable order.
+@derive(Eq)
+pub struct MonitorGroup {
+    pub path: str
+    pub monitors: Vec<u32>
+}
+
+pub fn effective_groups(monitors: [Monitor], settings: Settings) -> Vec<MonitorGroup> {
+    let sorted = sort_monitors(monitors)
+    let out: Vec<MonitorGroup> = []
+    for i in 0..sorted.len() {
+        let number = (i + 1u64).to_u32()
+        let path = settings_effective_wallpaper(settings, number, sorted[i].primary)
+        if path.is_empty() {
+            continue
+        }
+        let found: Option<u64> = .None
+        for j in 0..out.len() {
+            if same_path(out[j].path, path) {
+                found = .Some(j)
+                break
+            }
+        }
+        if found is .Some(j) {
+            out[j].monitors.push(number)
+        } else {
+            let numbers: Vec<u32> = []
+            numbers.push(number)
+            out.push(MonitorGroup { path, monitors: numbers })
+        }
+    }
+    out
+}
+
+/// Decodes the 10-int32-per-monitor packed facts shared with the C host.
+pub fn monitors_from_packed(packed: [i32]) -> Vec<Monitor> {
+    let out: Vec<Monitor> = []
+    let count = packed.len() / 10u64
+    for i in 0..count {
+        let base = i * 10u64
+        let id = packed[base].to_u32().to_u64()
+            | (packed[base + 1u64].to_u32().to_u64() << 16)
+            | (packed[base + 2u64].to_u32().to_u64() << 32)
+            | (packed[base + 3u64].to_u32().to_u64() << 48)
+        let left = packed[base + 4u64]
+        let top = packed[base + 5u64]
+        let width = packed[base + 6u64].to_u32()
+        let height = packed[base + 7u64].to_u32()
+        let dpi = packed[base + 8u64].to_u32()
+        let primary = packed[base + 9u64] != 0
+        out.push(Monitor { id, left, top, width, height, dpi, primary })
+    }
+    out
 }
