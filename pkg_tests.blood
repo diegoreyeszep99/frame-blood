@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/pkg/src/pkg.rs tests, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+test "round trips synthetic PKGV0002 archive" {
+    let files: [(str, [u8])] = [
+        ("scene.json", b"{\"objects\":[]}"),
+        ("materials\\bg.tex", b"TEXV0005\0dummy"),
+    ]
+    let pkg_bytes = build_synthetic_pkg("PKGV0002", files)
+    let archive = pkg_result(pkg_bytes)?
+
+    assert archive.version == 2u32
+    assert archive.magic == "PKGV0002"
+    assert archive.entries.len() == 2u64
+
+    let scene = pkg_get_bytes(archive, "scene.json")
+    match scene {
+        .Some(bytes) => assert std.bytes.eq(bytes, b"{\"objects\":[]}"),
+        .None => assert false,
+    }
+
+    let tex = pkg_get_bytes(archive, "materials/bg.tex")
+    match tex {
+        .Some(bytes) => assert std.bytes.eq(bytes, b"TEXV0005\0dummy"),
+        .None => assert false,
+    }
+}
+
+test "rejects unsupported pkg versions and path traversal" {
+    let empty: [(str, [u8])] = []
+    assert pkg_result(build_synthetic_pkg("NOTAPKG!", empty)) is .Err(.UnsupportedPkgVersion)
+    assert pkg_result(build_synthetic_pkg("PKGV0000", empty)) is .Err(.UnsupportedPkgVersion)
+
+    let newer = pkg_result(build_synthetic_pkg("PKGV0020", empty))
+    match newer {
+        .Ok(archive) => assert archive.version == 20u32,
+        .Err(_) => assert false,
+    }
+
+    assert validate_safe_relative_path("../escape.txt") is .Err(.UnsafeEntryPath)
+    assert validate_safe_relative_path("C:/windows/win.ini") is .Err(.UnsafeEntryPath)
+    assert validate_safe_relative_path("C:relative.txt") is .Err(.UnsafeEntryPath)
+    let nul_path = std.text.from_utf8_slice([97u8, 0u8, 98u8])?
+    assert validate_safe_relative_path(nul_path) is .Err(.UnsafeEntryPath)
+    assert validate_safe_relative_path("materials/normal.tex") is .Ok(_)
+    let clean = validate_safe_relative_path("materials/normal.tex")?
+    assert clean == "materials/normal.tex"
+}
+
+test "unsafe archive entries are rejected before extraction" {
+    let parse_rejected: [str] = [
+        "../escape.txt",
+        "..\\escape.txt",
+        "C:/escape.txt",
+        "C:escape.txt",
+        "a/../b.txt",
+    ]
+    for path in parse_rejected {
+        let files: [(str, [u8])] = [(path.clone(), b"unsafe")]
+        assert pkg_result(build_synthetic_pkg("PKGV0002", files)) is .Err(.UnsafeEntryPath)
+    }
+    let nul_path = std.text.from_utf8_slice([97u8, 0u8, 98u8])?
+    let nul_files: [(str, [u8])] = [(nul_path, b"unsafe")]
+    assert pkg_result(build_synthetic_pkg("PKGV0002", nul_files)) is .Err(.UnsafeEntryPath)
+
+    // Leading separators normalize to a relative virtual path; extraction still rejects raw ones.
+    let raw_rooted: [str] = ["/escape.txt", "\\server\\share\\escape.txt"]
+    for path in raw_rooted {
+        let files: [(str, [u8])] = [(path.clone(), b"unsafe")]
+        let archive = pkg_result(build_synthetic_pkg("PKGV0002", files))?
+        assert pkg_safe_relative_path(archive.entries[0]) is .Err(.UnsafeEntryPath)
+    }
+    let safe_files: [(str, [u8])] = [("materials\\Mixed Case.tex", b"safe")]
+    let archive = pkg_result(build_synthetic_pkg("PKGV0002", safe_files))?
+    assert pkg_safe_relative_path(archive.entries[0]) == .Ok("materials/Mixed Case.tex")
+    match pkg_get_bytes(archive, "materials/Mixed Case.tex") {
+        .Some(bytes) => assert std.bytes.eq(bytes, b"safe"),
+        .None => assert false,
+    }
+}
+
+priv fn test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0u8; 16])
+}
+
+priv fn pkg_result(bytes: [u8]) -> Result<PkgArchive, PkgError> {
+    try { .Ok(parse_pkg(bytes.to_vec(), test_key())?) } catch { err => .Err(err) }
+}
+
+test "normalizes virtual paths and later duplicate entries win" {
+    assert normalize_virtual_path("\\materials\\sub\\a.tex") == "materials/sub/a.tex"
+    assert normalize_virtual_path("././x") == "x"
+    assert normalize_virtual_path("/./x") == "./x"
+    assert normalize_virtual_path("materials\\\\a.tex") == "materials//a.tex"
+
+    let files: [(str, [u8])] = [("dup.txt", b"first"), ("dup.txt", b"second")]
+    let archive = pkg_result(build_synthetic_pkg("PKGV0002", files))?
+    assert archive.entries.len() == 2u64
+    match pkg_get_bytes(archive, "dup.txt") {
+        .Some(bytes) => assert std.bytes.eq(bytes, b"second"),
+        .None => assert false,
+    }
+}
+
+test "indexes many attacker-controlled path keys securely" {
+    let files: Vec<(str, [u8])> = []
+    for i in 0..1024u64 {
+        let path = "dir/file_${i}.tex"
+        files.push((path, b"x"))
+    }
+    let archive = pkg_result(build_synthetic_pkg("PKGV0002", files))?
+    assert archive.entries.len() == 1024u64
+    match pkg_get_bytes(archive, "dir/file_0.tex") {
+        .Some(bytes) => assert std.bytes.eq(bytes, b"x"),
+        .None => assert false,
+    }
+    match pkg_get_bytes(archive, "dir/file_1023.tex") {
+        .Some(bytes) => assert std.bytes.eq(bytes, b"x"),
+        .None => assert false,
+    }
+    assert pkg_get_bytes(archive, "dir/file_1024.tex") is .None
+}
+
+test "pkg path and version boundaries" {
+    let rejected_paths: [str] = ["c:/escape.txt", "z:foo", "A:foo", "Z:foo"]
+    for path in rejected_paths {
+        assert validate_safe_relative_path(path) is .Err(.UnsafeEntryPath)
+        let files: [(str, [u8])] = [(path.clone(), b"x")]
+        assert pkg_result(build_synthetic_pkg("PKGV0002", files)) is .Err(.UnsafeEntryPath)
+    }
+
+    let empty: [(str, [u8])] = []
+    assert pkg_result(build_synthetic_pkg("PKGV000A", empty)) is .Err(.UnsupportedPkgVersion)
+    assert pkg_result(build_synthetic_pkg("PKGV000", empty)) is .Err(.UnsupportedPkgVersion)
+    assert pkg_result(build_synthetic_pkg("PKGV00020", empty)) is .Err(.UnsupportedPkgVersion)
+    match pkg_result(build_synthetic_pkg("PKGV0001", empty)) {
+        .Ok(archive) => assert archive.version == 1u32,
+        .Err(_) => assert false,
+    }
+}
+
+test "malformed pkg input fails with typed errors and never traps" {
+    assert pkg_result([]) is .Err(.Eof)
+    assert pkg_result([8, 0, 0, 0, 80, 75, 71, 86]) is .Err(.Eof)
+
+    // Magic longer than 32 bytes.
+    let long_magic = std.bytes.Bytes.new()
+    long_magic.push_u32_le(33u32)
+    long_magic.push_bytes([65u8; 33])
+    assert pkg_result(long_magic.into_vec()) is .Err(.OutOfBounds)
+
+    // Entry count above the 250,000 cap.
+    let many = std.bytes.Bytes.new()
+    many.push_u32_le(8u32)
+    many.push_str("PKGV0002")
+    many.push_u32_le(250001u32)
+    assert pkg_result(many.into_vec()) is .Err(.OutOfBounds)
+
+    // Entry path longer than 4096 bytes.
+    let long_path = std.bytes.Bytes.new()
+    long_path.push_u32_le(8u32)
+    long_path.push_str("PKGV0002")
+    long_path.push_u32_le(1u32)
+    long_path.push_u32_le(4097u32)
+    long_path.push_bytes([97u8; 4097])
+    assert pkg_result(long_path.into_vec()) is .Err(.OutOfBounds)
+
+    // Entry offset far past the end of the archive.
+    let bad_offset = std.bytes.Bytes.new()
+    bad_offset.push_u32_le(8u32)
+    bad_offset.push_str("PKGV0002")
+    bad_offset.push_u32_le(1u32)
+    bad_offset.push_u32_le(5u32)
+    bad_offset.push_str("a.txt")
+    bad_offset.push_u32_le(0xFFFF_FFFFu32)
+    bad_offset.push_u32_le(1u32)
+    assert pkg_result(bad_offset.into_vec()) is .Err(.OutOfBounds)
+
+    // Entry range that runs past the payload section.
+    let bad_length = std.bytes.Bytes.new()
+    bad_length.push_u32_le(8u32)
+    bad_length.push_str("PKGV0002")
+    bad_length.push_u32_le(1u32)
+    bad_length.push_u32_le(5u32)
+    bad_length.push_str("a.txt")
+    bad_length.push_u32_le(0u32)
+    bad_length.push_u32_le(100u32)
+    bad_length.push_byte(1u8)
+    assert pkg_result(bad_length.into_vec()) is .Err(.OutOfBounds)
+
+    // Invalid UTF-8 in the magic string.
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_u32_le(8u32)
+    bad_utf8.push_bytes([0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    assert pkg_result(bad_utf8.into_vec()) is .Err(.InvalidUtf8)
+}
+
+test "every prefix of a valid pkg is rejected cleanly" {
+    let files: [(str, [u8])] = [
+        ("scene.json", b"{}"),
+        ("a.tex", b"TEXV0005\0x"),
+    ]
+    let full = build_synthetic_pkg("PKGV0002", files)
+    for cut in 0..full.len() {
+        let prefix = full.view_of()[0..cut].to_vec()
+        assert pkg_result(prefix) is .Err(_)
+    }
+}

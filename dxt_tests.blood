@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/pkg/src/dxt.rs tests, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+test "decodes a solid DXT1 block accurately" {
+    // Pure red RGB565 (0xF800) in c0, pure blue (0x001F) in c1, all pixels selecting c0 (0).
+    let block: [u8; 8] = [0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00]
+    let rgba = decode_dxt1(block, 4, 4)?
+    assert rgba.len() == 64
+    for px in 0..16u64 {
+        assert rgba[px * 4] == 255u8 && rgba[px * 4 + 1] == 0u8
+        assert rgba[px * 4 + 2] == 0u8 && rgba[px * 4 + 3] == 255u8
+    }
+}
+
+test "decodes a DXT5 interpolated alpha block" {
+    // a0 = 200, a1 = 100, all 3-bit indices = 0 (selects a0 = 200); color c0 = white (0xFFFF).
+    let block: [u8; 16] = [
+        200, 100, 0, 0, 0, 0, 0, 0,
+        0xFF, 0xFF, 0x00, 0x00, 0, 0, 0, 0,
+    ]
+    let rgba = decode_dxt5(block, 4, 4)?
+    for px in 0..16u64 {
+        assert rgba[px * 4] == 255u8 && rgba[px * 4 + 1] == 255u8
+        assert rgba[px * 4 + 2] == 255u8 && rgba[px * 4 + 3] == 200u8
+    }
+}
+
+test "decodes a DXT3 explicit alpha block" {
+    // Explicit 4-bit alpha = 0x8 -> expanded to 0x88 (136) for all 16 pixels.
+    let block: [u8; 16] = [
+        0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88,
+        0xE0, 0x07, 0x00, 0x00, 0, 0, 0, 0,
+    ]
+    let rgba = decode_dxt3(block, 4, 4)?
+    for px in 0..16u64 {
+        assert rgba[px * 4] == 0u8 && rgba[px * 4 + 1] == 255u8
+        assert rgba[px * 4 + 2] == 0u8 && rgba[px * 4 + 3] == 0x88u8
+    }
+}
+
+test "dxt1 punchthrough palette uses midpoint and transparent index" {
+    // c0 = black, c1 = white, c0 <= c1; pixel codes 2, 3, 1, 0.
+    let block: [u8; 8] = [0x00, 0x00, 0xFF, 0xFF, 0x1E, 0x00, 0x00, 0x00]
+    let rgba = decode_dxt1(block, 4, 4)?
+    assert std.bytes.eq(rgba.view_of()[0..4], [127u8, 127u8, 127u8, 255u8])
+    assert std.bytes.eq(rgba.view_of()[4..8], [0u8, 0u8, 0u8, 0u8])
+    assert std.bytes.eq(rgba.view_of()[8..12], [255u8, 255u8, 255u8, 255u8])
+    assert std.bytes.eq(rgba.view_of()[12..16], [0u8, 0u8, 0u8, 255u8])
+}
+
+test "dxt5 eight alpha mode uses the documented interpolation" {
+    // a0 = 100 <= a1 = 200; pixel 0 uses index 0 (a0), pixel 1 uses index 2.
+    let block: [u8; 16] = [
+        100, 200, 16, 0, 0, 0, 0, 0,
+        0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0,
+    ]
+    let rgba = decode_dxt5(block, 4, 4)?
+    assert std.bytes.eq(rgba.view_of()[0..4], [255u8, 255u8, 255u8, 100u8])
+    assert std.bytes.eq(rgba.view_of()[4..8], [255u8, 255u8, 255u8, 120u8])
+}
+
+test "dxt1 four color mode blends codes 1, 2 and 3" {
+    // c0 = red (0xF800), c1 = blue (0x001F), c0 > c1; pixel codes 1, 2, 3, 0.
+    let block: [u8; 8] = [0x00, 0xF8, 0x1F, 0x00, 0x39, 0x00, 0x00, 0x00]
+    let rgba = decode_dxt1(block, 4, 4)?
+    assert std.bytes.eq(rgba.view_of()[0..4], [0u8, 0u8, 255u8, 255u8])
+    assert std.bytes.eq(rgba.view_of()[4..8], [170u8, 0u8, 85u8, 255u8])
+    assert std.bytes.eq(rgba.view_of()[8..12], [85u8, 0u8, 170u8, 255u8])
+    assert std.bytes.eq(rgba.view_of()[12..16], [255u8, 0u8, 0u8, 255u8])
+}
+
+test "dxt5 four color mode ignores punchthrough when c0 <= c1" {
+    // c0 = black, c1 = white, c0 <= c1; BC3 still uses the 4-color blend with opaque alpha.
+    let block: [u8; 16] = [
+        255, 0, 0, 0, 0, 0, 0, 0,
+        0x00, 0x00, 0xFF, 0xFF, 0x39, 0, 0, 0,
+    ]
+    let rgba = decode_dxt5(block, 4, 4)?
+    assert std.bytes.eq(rgba.view_of()[0..4], [255u8, 255u8, 255u8, 255u8])
+    assert std.bytes.eq(rgba.view_of()[4..8], [85u8, 85u8, 85u8, 255u8])
+    assert std.bytes.eq(rgba.view_of()[8..12], [170u8, 170u8, 170u8, 255u8])
+    assert std.bytes.eq(rgba.view_of()[12..16], [0u8, 0u8, 0u8, 255u8])
+}
+
+test "bc3 eight alpha palette selects tail indices and rounding" {
+    // a0 = 5 <= a1 = 6; palette is [5, 6, 5, 5, 6, 6, 0, 255].
+    // Pixels select alpha indices 1, 4, 5, 6, 7.
+    let block: [u8; 16] = [
+        5, 6, 0x61, 0x7D, 0, 0, 0, 0,
+        0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0,
+    ]
+    let rgba = decode_dxt5(block, 4, 4)?
+    assert std.bytes.eq(rgba.view_of()[0..4], [255u8, 255u8, 255u8, 6u8])
+    assert std.bytes.eq(rgba.view_of()[4..8], [255u8, 255u8, 255u8, 6u8])
+    assert std.bytes.eq(rgba.view_of()[8..12], [255u8, 255u8, 255u8, 6u8])
+    assert std.bytes.eq(rgba.view_of()[12..16], [255u8, 255u8, 255u8, 0u8])
+    assert std.bytes.eq(rgba.view_of()[16..20], [255u8, 255u8, 255u8, 255u8])
+}
+
+test "bc3 six alpha palette interpolates indices 1 through 7" {
+    // a0 = 10 > a1 = 0; palette is [10, 0, 9, 7, 6, 4, 3, 1].
+    // Pixels select alpha indices 1..=7.
+    let block: [u8; 16] = [
+        10, 0, 0xD1, 0x58, 0x1F, 0, 0, 0,
+        0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0,
+    ]
+    let rgba = decode_dxt5(block, 4, 4)?
+    assert std.bytes.eq(rgba.view_of()[0..4], [255u8, 255u8, 255u8, 0u8])
+    assert std.bytes.eq(rgba.view_of()[4..8], [255u8, 255u8, 255u8, 9u8])
+    assert std.bytes.eq(rgba.view_of()[8..12], [255u8, 255u8, 255u8, 7u8])
+    assert std.bytes.eq(rgba.view_of()[12..16], [255u8, 255u8, 255u8, 6u8])
+    assert std.bytes.eq(rgba.view_of()[16..20], [255u8, 255u8, 255u8, 4u8])
+    assert std.bytes.eq(rgba.view_of()[20..24], [255u8, 255u8, 255u8, 3u8])
+    assert std.bytes.eq(rgba.view_of()[24..28], [255u8, 255u8, 255u8, 1u8])
+}
+
+test "dxt rejects short buffers and overflowing dimensions" {
+    let short1: [u8; 8] = [0u8; 8]
+    let short5: Result<Vec<u8>, PkgError> = try {
+        .Ok(decode_dxt1(short1, 5u32, 5u32)?)
+    } catch { err => .Err(err) }
+    assert short5 is .Err(.OutOfBounds)
+
+    let short5_dxt5: Result<Vec<u8>, PkgError> = try {
+        .Ok(decode_dxt5(short1, 4u32, 5u32)?)
+    } catch { err => .Err(err) }
+    assert short5_dxt5 is .Err(.OutOfBounds)
+
+    let huge: Result<Vec<u8>, PkgError> = try {
+        .Ok(decode_dxt3(short1, std.u32.MAX, std.u32.MAX)?)
+    } catch { err => .Err(err) }
+    assert huge is .Err(.OutOfBounds)
+
+    // A 4x4 block still decodes from an exact-size buffer.
+    let exact: [u8; 8] = [0u8; 8]
+    let ok = decode_dxt1(exact, 4u32, 4u32)?
+    assert ok.len() == 64u64
+}

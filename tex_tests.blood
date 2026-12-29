@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/pkg/src/tex.rs tests, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+test "decodes lz4 compressed dxt5 tex with padding crop" {
+    // 8x8 padded texture (4 BC3 blocks) representing a 6x5 visible image.
+    let block: [u8; 16] = [
+        255, 0, 0, 0, 0, 0, 0, 0,
+        0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0,
+    ]
+    let raw_dxt5: Vec<u8> = []
+    for _ in 0..4u64 {
+        raw_dxt5.push_bytes(block)
+    }
+    let tex_bytes = build_synthetic_tex_v3(
+        4u32, TEX_FLAG_SRGB, 8u32, 8u32, 6u32, 5u32, -1i32, true, raw_dxt5,
+    )?
+    let tex = parse_tex(tex_bytes)?
+
+    assert tex.header.format == .Dxt5
+    assert tex_header_unknown_flag_bits(tex.header) == 0u32
+    assert tex.images[0].mipmaps[0].was_lz4_compressed
+
+    let decoded = tex_decode_rgba(tex, 0u64)?
+    assert decoded.width == 6u32 && decoded.height == 5u32
+    assert decoded.pixels.len() == 6u64 * 5u64 * 4u64
+    assert std.bytes.eq(decoded.pixels.view_of()[0..4], [255u8, 0, 0, 255])
+}
+
+test "explicitly reports unsupported tex format id" {
+    let raw: [u8; 16] = [0u8; 16]
+    let tex_bytes = build_synthetic_tex_v3(
+        99u32, 0u32, 4u32, 4u32, 4u32, 4u32, -1i32, false, raw,
+    )?
+    let tex = parse_tex(tex_bytes)?
+    assert tex.header.format == .Unsupported(99u32)
+
+    let result: Result<DecodedRgbaImage, PkgError> = try {
+        .Ok(tex_decode_rgba(tex, 0u64)?)
+    } catch { err => .Err(err) }
+    match result {
+        .Err(.UnsupportedTexFormat { id }) => assert id == 99u32,
+        .Ok(_) => assert false,
+        .Err(_) => assert false,
+    }
+}
+
+test "decodes r8 and rg88 tex" {
+    // R8 2x2
+    let r8_raw: [u8; 4] = [10u8, 20u8, 30u8, 40u8]
+    let r8_tex = build_synthetic_tex_v3(
+        9u32, 0u32, 2u32, 2u32, 2u32, 2u32, -1i32, false, r8_raw,
+    )?
+    let decoded_r8 = tex_decode_rgba(parse_tex(r8_tex)?, 0u64)?
+    assert std.bytes.eq(decoded_r8.pixels.view_of()[0..4], [10u8, 10u8, 10u8, 255u8])
+
+    // RG88 2x1
+    let rg_raw: [u8; 4] = [11u8, 22u8, 33u8, 44u8]
+    let rg_tex = build_synthetic_tex_v3(
+        8u32, 0u32, 2u32, 1u32, 2u32, 1u32, -1i32, false, rg_raw,
+    )?
+    let decoded_rg = tex_decode_rgba(parse_tex(rg_tex)?, 0u64)?
+    assert std.bytes.eq(decoded_rg.pixels.view_of()[0..4], [11u8, 22u8, 0u8, 255u8])
+}
+
+test "exposes embedded mp4 payload from texb0004 video texture" {
+    let fake_mp4: [u8; 28] = [
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+        0x6D, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00,
+        0x6D, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6F, 0x6D,
+        0x00, 0x00, 0x00, 0x00,
+    ]
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(b"TEXV0005\0")
+    buf.push_bytes(b"TEXI0001\0")
+    buf.push_u32_le(0u32) // Rgba8888
+    buf.push_u32_le(TEX_FLAG_IS_VIDEO_TEXTURE)
+    buf.push_u32_le(640u32)
+    buf.push_u32_le(360u32)
+    buf.push_u32_le(640u32)
+    buf.push_u32_le(360u32)
+    buf.push_u32_le(0u32)
+    buf.push_bytes(b"TEXB0004\0")
+    buf.push_u32_le(1u32) // 1 image
+    buf.push_u32_le((-1i32).to_u32()) // free_image_format
+    buf.push_u32_le(1u32) // is_video_mp4 = 1
+    buf.push_u32_le(1u32) // 1 mipmap
+    buf.push_u32_le(0u32) // param1
+    buf.push_u32_le(0u32) // param2
+    buf.push_byte(0u8) // empty condition_json
+    buf.push_u32_le(0u32) // param3
+    buf.push_u32_le(640u32)
+    buf.push_u32_le(360u32)
+    buf.push_u32_le(0u32) // not lz4
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(fake_mp4.len().to_u32())
+    buf.push_bytes(fake_mp4)
+
+    let parsed = parse_tex(buf.into_vec())?
+    assert parsed.is_video_mp4
+    match tex_video_mp4_bytes(parsed) {
+        .Some(bytes) => assert std.bytes.eq(bytes, fake_mp4),
+        .None => assert false,
+    }
+
+    // Embedded MP4 stored inside TEXB0003 without `is_video_mp4` or video flag must still
+    // be recognized as video and never reinterpreted as raw RGBA8888 noise.
+    let unflagged_mp4_tex = build_synthetic_tex_v3(
+        0u32, 0u32, 2u32, 2u32, 2u32, 2u32, -1i32, false, fake_mp4,
+    )?
+    let parsed_unflagged = parse_tex(unflagged_mp4_tex)?
+    assert !parsed_unflagged.is_video_mp4
+    match tex_video_mp4_bytes(parsed_unflagged) {
+        .Some(bytes) => assert std.bytes.eq(bytes, fake_mp4),
+        .None => assert false,
+    }
+    let video_result: Result<DecodedRgbaImage, PkgError> = try {
+        .Ok(tex_decode_rgba(parsed_unflagged, 0u64)?)
+    } catch { err => .Err(err) }
+    assert video_result is .Err(.EmbeddedVideoTexture)
+}
+
+priv fn tex_result(bytes: [u8], max_unpacked: u64) -> Result<TexFile, PkgError> {
+    try { .Ok(parse_tex_capped(bytes, max_unpacked)?) } catch { err => .Err(err) }
+}
+
+test "a row size beyond 32 bits never traps" {
+    // 2^30 pixels wide and 0 high: no pixels, but the row size does not fit 32 bits.
+    let empty: [u8; 0] = []
+    let huge = 1u32 << 30u32
+    let bytes = build_synthetic_tex_v3(
+        0u32, 0u32, huge, 0u32, huge, 1u32, -1i32, false, empty,
+    )?
+    let tex = parse_tex(bytes)?
+    let _ = tex_decode_rgba(tex, 0u64)?
+
+    let bytes2 = build_synthetic_tex_v3(
+        0u32, 0u32, huge, 0u32, 5u32, 1u32, -1i32, false, empty,
+    )?
+    let tex2 = parse_tex(bytes2)?
+    let _ = tex_decode_rgba(tex2, 0u64)?
+}
+
+priv fn put_u32_le(mut bytes: Vec<u8>, at: u64, value: u32) {
+    bytes[at] = (value & 0xFFu32).to_u8()
+    bytes[at + 1u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+    bytes[at + 2u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+    bytes[at + 3u64] = ((value >> 24u32) & 0xFFu32).to_u8()
+}
+
+/// A file of `images` images with one mipmap each that promises to unpack to `promised` bytes.
+priv fn lz4_tex_of(
+    format_id: u32, images: u32, size: u32, promised: u32,
+) -> Vec<u8> fails { lz4.Error } {
+    let raw: [u8; 64] = [0u8; 64]
+    let bytes = build_synthetic_tex_v3(
+        format_id, 0u32, size, size, size, size, -1i32, true, raw,
+    )?
+    put_u32_le(mut bytes, TEX_SYNTH_IMAGE_COUNT_AT, images)
+    put_u32_le(mut bytes, TEX_SYNTH_FIRST_MIP_PROMISED_AT, promised)
+    let one = bytes.view_of()[TEX_SYNTH_FIRST_IMAGE_AT..].to_vec()
+    for _ in 1..images {
+        bytes.push_bytes(one)
+    }
+    bytes
+}
+
+priv fn lz4_tex(images: u32, size: u32, promised: u32) -> Vec<u8> fails { lz4.Error } {
+    lz4_tex_of(0u32, images, size, promised)?
+}
+
+test "a mipmap cannot unpack to more than its pixels" {
+    let ok_bytes = lz4_tex(1u32, 8u32, 8u32 * 8u32 * 4u32)?
+    assert tex_result(ok_bytes, std.u64.MAX) is .Ok(_)
+
+    let big_bytes = lz4_tex(1u32, 8u32, 200u32 << 20u32)?
+    let result = tex_result(big_bytes, std.u64.MAX)
+    assert result is .Err(.MipmapTooLarge)
+}
+
+test "the images of one file have a total limit" {
+    // 4096x4096 RGBA pages, 64 MiB each.
+    let page = 4096u32 * 4096u32 * 4u32
+    let ok_bytes = lz4_tex(16u32, 4096u32, page)?
+    assert tex_result(ok_bytes, std.u64.MAX) is .Ok(_)
+
+    let too_many = lz4_tex(17u32, 4096u32, page)?
+    let result = tex_result(too_many, std.u64.MAX)
+    assert result is .Err(.TotalTooLarge)
+
+    let two = lz4_tex(2u32, 4096u32, page)?
+    let cap: u64 = 128u64 << 20u32
+    assert tex_result(two, cap) is .Ok(_)
+    assert tex_result(two, cap - 1u64) is .Err(.TotalTooLarge)
+}
+
+test "parses a texs frame table after the image data" {
+    let raw: [u8; 64] = [255u8; 64]
+    let bytes = build_synthetic_tex_v3(
+        0u32, 0u32, 4u32, 4u32, 4u32, 4u32, -1i32, false, raw,
+    )?
+    bytes.push_bytes(b"TEXS0002\0")
+    bytes.push_u32_le(1u32)
+    bytes.push_u32_le(0u32)
+    bytes.push_u32_le(0.1f32.to_bits())
+    bytes.push_u32_le(0.0f32.to_bits())
+    bytes.push_u32_le(0.0f32.to_bits())
+    bytes.push_u32_le(4.0f32.to_bits())
+    bytes.push_u32_le(0.0f32.to_bits())
+    bytes.push_u32_le(0.0f32.to_bits())
+    bytes.push_u32_le(4.0f32.to_bits())
+
+    let tex = parse_tex(bytes)?
+    assert tex.trailing_bytes == 0u64
+    match tex.spritesheet {
+        .Some(sheet) => {
+            assert sheet.magic == "TEXS0002"
+            assert sheet.gif_width is .None
+            assert sheet.frames.len() == 1u64
+            let frame = sheet.frames[0]
+            assert frame.image_id == 0u32
+            assert frame.frame_time > 0.09f32 && frame.frame_time < 0.11f32
+            assert frame.width == 4.0f32 && frame.height == 4.0f32
+        },
+        .None => assert false,
+    }
+}
+
+priv fn tex_header_into(mut out: std.bytes.Bytes) {
+    out.push_bytes(b"TEXV0005\0")
+    out.push_bytes(b"TEXI0001\0")
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(0u32)
+}
+
+test "parses texb0001, texb0002 and texb0004 non-video layouts" {
+    let pixels: [u8; 16] = [
+        1, 2, 3, 4, 5, 6, 7, 8,
+        9, 10, 11, 12, 13, 14, 15, 16,
+    ]
+
+    // TEXB0001: no free_image_format and no lz4 fields.
+    let v1 = std.bytes.Bytes.new()
+    tex_header_into(mut v1)
+    v1.push_bytes(b"TEXB0001\0")
+    v1.push_u32_le(1u32)
+    v1.push_u32_le(1u32)
+    v1.push_u32_le(2u32)
+    v1.push_u32_le(2u32)
+    v1.push_u32_le(16u32)
+    v1.push_bytes(pixels)
+    let tex1 = parse_tex(v1.into_vec())?
+    assert tex1.container_version == .V1
+    assert tex1.free_image_format == -1i32
+    let decoded1 = tex_decode_rgba(tex1, 0u64)?
+    assert std.bytes.eq(decoded1.pixels.view_of()[0..4], [1u8, 2u8, 3u8, 4u8])
+
+    // TEXB0002: lz4 fields, no free_image_format.
+    let v2 = std.bytes.Bytes.new()
+    tex_header_into(mut v2)
+    v2.push_bytes(b"TEXB0002\0")
+    v2.push_u32_le(1u32)
+    v2.push_u32_le(1u32)
+    v2.push_u32_le(2u32)
+    v2.push_u32_le(2u32)
+    v2.push_u32_le(0u32)
+    v2.push_u32_le(0u32)
+    v2.push_u32_le(16u32)
+    v2.push_bytes(pixels)
+    let tex2 = parse_tex(v2.into_vec())?
+    assert tex2.container_version == .V2
+    assert tex2.free_image_format == -1i32
+    let decoded2 = tex_decode_rgba(tex2, 0u64)?
+    assert std.bytes.eq(decoded2.pixels.view_of()[0..4], [1u8, 2u8, 3u8, 4u8])
+
+    // TEXB0004 without is_video_mp4 uses the TEXB0003 mipmap layout (no condition prefix).
+    let v4 = std.bytes.Bytes.new()
+    tex_header_into(mut v4)
+    v4.push_bytes(b"TEXB0004\0")
+    v4.push_u32_le(1u32)
+    v4.push_u32_le((-1i32).to_u32())
+    v4.push_u32_le(0u32)
+    v4.push_u32_le(1u32)
+    v4.push_u32_le(2u32)
+    v4.push_u32_le(2u32)
+    v4.push_u32_le(0u32)
+    v4.push_u32_le(0u32)
+    v4.push_u32_le(16u32)
+    v4.push_bytes(pixels)
+    let tex4 = parse_tex(v4.into_vec())?
+    assert tex4.container_version == .V4
+    assert !tex4.is_video_mp4
+    let decoded4 = tex_decode_rgba(tex4, 0u64)?
+    assert std.bytes.eq(decoded4.pixels.view_of()[0..4], [1u8, 2u8, 3u8, 4u8])
+}
+
+test "texb0004 video condition json is retained" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(b"TEXV0005\0")
+    buf.push_bytes(b"TEXI0001\0")
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(TEX_FLAG_IS_VIDEO_TEXTURE)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(0u32)
+    buf.push_bytes(b"TEXB0004\0")
+    buf.push_u32_le(1u32)
+    buf.push_u32_le((-1i32).to_u32())
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(2u32)
+    buf.push_bytes(b"cond\0")
+    buf.push_u32_le(3u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(0u32)
+    let tex = parse_tex(buf.into_vec())?
+    assert tex.is_video_mp4
+    match tex.images[0].mipmaps[0].condition_json {
+        .Some(cond) => assert cond == "cond",
+        .None => assert false,
+    }
+}
+
+test "unknown trailing bytes are counted, not rejected" {
+    let raw: [u8; 16] = [0u8; 16]
+    let bytes = build_synthetic_tex_v3(
+        0u32, 0u32, 4u32, 4u32, 4u32, 4u32, -1i32, false, raw,
+    )?
+    bytes.push_bytes(b"junk")
+    let tex = parse_tex(bytes)?
+    assert tex.trailing_bytes == 4u64
+}
+
+test "malformed tex input fails with typed errors and never traps" {
+    assert tex_result([], std.u64.MAX) is .Err(.Eof)
+
+    // Wrong version magic and wrong section magics.
+    let bad_version = std.bytes.Bytes.new()
+    bad_version.push_bytes(b"BADV0005\0")
+    assert tex_result(bad_version.into_vec(), std.u64.MAX) is .Err(.UnsupportedTexMagic)
+
+    let bad_info = std.bytes.Bytes.new()
+    bad_info.push_bytes(b"TEXV0005\0")
+    bad_info.push_bytes(b"TEXI0002\0")
+    assert tex_result(bad_info.into_vec(), std.u64.MAX) is .Err(.UnsupportedTexMagic)
+
+    let bad_container = std.bytes.Bytes.new()
+    bad_container.push_bytes(b"TEXV0005\0")
+    bad_container.push_bytes(b"TEXI0001\0")
+    for _ in 0..7u64 {
+        bad_container.push_u32_le(0u32)
+    }
+    bad_container.push_bytes(b"TEXB0009\0")
+    assert tex_result(bad_container.into_vec(), std.u64.MAX) is .Err(.UnsupportedTexMagic)
+
+    // Image count above the 4096 cap.
+    let too_many_images = std.bytes.Bytes.new()
+    too_many_images.push_bytes(b"TEXV0005\0")
+    too_many_images.push_bytes(b"TEXI0001\0")
+    for _ in 0..7u64 {
+        too_many_images.push_u32_le(0u32)
+    }
+    too_many_images.push_bytes(b"TEXB0003\0")
+    too_many_images.push_u32_le(4097u32)
+    too_many_images.push_u32_le((-1i32).to_u32())
+    assert tex_result(too_many_images.into_vec(), std.u64.MAX) is .Err(.OutOfBounds)
+
+    // Mipmap count above the 32 cap.
+    let too_many_mips = std.bytes.Bytes.new()
+    too_many_mips.push_bytes(b"TEXV0005\0")
+    too_many_mips.push_bytes(b"TEXI0001\0")
+    for _ in 0..7u64 {
+        too_many_mips.push_u32_le(0u32)
+    }
+    too_many_mips.push_bytes(b"TEXB0003\0")
+    too_many_mips.push_u32_le(1u32)
+    too_many_mips.push_u32_le((-1i32).to_u32())
+    too_many_mips.push_u32_le(33u32)
+    assert tex_result(too_many_mips.into_vec(), std.u64.MAX) is .Err(.OutOfBounds)
+
+    // LZ4 declared output above the 256 MiB safety cap.
+    let huge_decompress = lz4_tex(1u32, 8u32, 268435457u32)?
+    assert tex_result(huge_decompress, std.u64.MAX) is .Err(.DecompressedTooLarge)
+
+    // Corrupt LZ4 block: token claims 15 literals but the payload ends.
+    let bad_lz4 = std.bytes.Bytes.new()
+    bad_lz4.push_bytes(b"TEXV0005\0")
+    bad_lz4.push_bytes(b"TEXI0001\0")
+    bad_lz4.push_u32_le(0u32)
+    bad_lz4.push_u32_le(0u32)
+    bad_lz4.push_u32_le(4u32)
+    bad_lz4.push_u32_le(4u32)
+    bad_lz4.push_u32_le(4u32)
+    bad_lz4.push_u32_le(4u32)
+    bad_lz4.push_u32_le(0u32)
+    bad_lz4.push_bytes(b"TEXB0003\0")
+    bad_lz4.push_u32_le(1u32)
+    bad_lz4.push_u32_le((-1i32).to_u32())
+    bad_lz4.push_u32_le(1u32)
+    bad_lz4.push_u32_le(4u32)
+    bad_lz4.push_u32_le(4u32)
+    bad_lz4.push_u32_le(1u32)
+    bad_lz4.push_u32_le(16u32)
+    bad_lz4.push_u32_le(2u32)
+    bad_lz4.push_byte(0xF0u8)
+    bad_lz4.push_byte(0x00u8)
+    match tex_result(bad_lz4.into_vec(), std.u64.MAX) {
+        .Err(.Lz4Decompress(_)) => {},
+        _ => assert false,
+    }
+}
+
+test "every prefix of a valid tex is rejected cleanly" {
+    let block: [u8; 16] = [
+        255, 0, 0, 0, 0, 0, 0, 0,
+        0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0,
+    ]
+    let raw: Vec<u8> = []
+    for _ in 0..4u64 {
+        raw.push_bytes(block)
+    }
+    let full = build_synthetic_tex_v3(
+        4u32, TEX_FLAG_SRGB, 8u32, 8u32, 6u32, 5u32, -1i32, true, raw,
+    )?
+    for cut in 0..full.len() {
+        let prefix = full.view_of()[0..cut].to_vec()
+        assert tex_result(prefix, std.u64.MAX) is .Err(_)
+    }
+}
+
+test "crops padded rgba rows with the right stride" {
+    let raw: Vec<u8> = []
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            raw.push((x * 10u64).to_u8())
+            raw.push((y * 10u64).to_u8())
+            raw.push(7u8)
+            raw.push(255u8)
+        }
+    }
+    let tex = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 8u32, 8u32, 6u32, 5u32, -1i32, false, raw,
+    )?)?
+    let decoded = tex_decode_rgba(tex, 0u64)?
+    assert decoded.width == 6u32 && decoded.height == 5u32
+    assert decoded.pixels.len() == 6u64 * 5u64 * 4u64
+    let px = decoded.pixels.view_of()
+    assert std.bytes.eq(px[0..4], [0u8, 0u8, 7u8, 255u8])
+    // Row 1 starts at 24: check its first and last kept columns.
+    assert std.bytes.eq(px[24..28], [0u8, 10u8, 7u8, 255u8])
+    assert std.bytes.eq(px[44..48], [50u8, 10u8, 7u8, 255u8])
+    // Last kept row (row 4), last kept pixel (column 5).
+    assert std.bytes.eq(px[96..100], [0u8, 40u8, 7u8, 255u8])
+    assert std.bytes.eq(px[116..120], [50u8, 40u8, 7u8, 255u8])
+}
+
+test "public tex flag constants and raw flag bits round trip" {
+    assert TEX_FLAG_NO_INTERPOLATION == 1u32
+    assert TEX_FLAG_CLAMP_UVS == 2u32
+    assert TEX_FLAG_IS_GIF == 4u32
+    assert TEX_FLAG_PLACEHOLDER == 8u32
+    assert TEX_FLAG_NO_MIP == 16u32
+    assert TEX_FLAG_IS_VIDEO_TEXTURE == 32u32
+    assert TEX_FLAG_SRGB == 64u32
+    assert TEX_FLAG_IS_3D == 128u32
+
+    let raw: [u8; 16] = [0u8; 16]
+    let known = parse_tex(build_synthetic_tex_v3(
+        0u32, 0x45u32, 4u32, 4u32, 4u32, 4u32, -1i32, false, raw,
+    )?)?
+    assert known.header.flags_raw == 0x45u32
+    assert tex_header_unknown_flag_bits(known.header) == 0u32
+
+    let unknown = parse_tex(build_synthetic_tex_v3(
+        0u32, 0x145u32, 4u32, 4u32, 4u32, 4u32, -1i32, false, raw,
+    )?)?
+    assert unknown.header.flags_raw == 0x145u32
+    assert tex_header_unknown_flag_bits(unknown.header) == 0x100u32
+}
+
+test "texs0001 and texs0003 frame tables parse integer frames and gif dimensions" {
+    let raw: [u8; 64] = [200u8; 64]
+    let base = build_synthetic_tex_v3(
+        0u32, 0u32, 4u32, 4u32, 4u32, 4u32, -1i32, false, raw,
+    )?
+
+    // TEXS0001: integer frame rectangle fields.
+    let b1 = base.clone()
+    b1.push_bytes(b"TEXS0001\0")
+    b1.push_u32_le(1u32)
+    b1.push_u32_le(7u32) // image_id
+    b1.push_u32_le(0.5f32.to_bits())
+    b1.push_u32_le((-5i32).to_u32()) // x
+    b1.push_u32_le(7u32) // y
+    b1.push_u32_le(10u32) // width
+    b1.push_u32_le(0u32) // width_y
+    b1.push_u32_le(0u32) // height_x
+    b1.push_u32_le(12u32) // height
+    let tex1 = parse_tex(b1)?
+    match tex1.spritesheet {
+        .Some(sheet) => {
+            assert sheet.magic == "TEXS0001"
+            assert sheet.gif_width is .None
+            assert sheet.gif_height is .None
+            assert sheet.frames.len() == 1u64
+            let f = sheet.frames[0]
+            assert f.image_id == 7u32
+            assert f.frame_time == 0.5f32
+            assert f.x == -5.0f32 && f.y == 7.0f32
+            assert f.width == 10.0f32 && f.width_y == 0.0f32
+            assert f.height_x == 0.0f32 && f.height == 12.0f32
+        },
+        .None => assert false,
+    }
+
+    // TEXS0003: gif dimensions followed by float frame fields.
+    let b3 = base.clone()
+    b3.push_bytes(b"TEXS0003\0")
+    b3.push_u32_le(1u32)
+    b3.push_u32_le(320u32) // gif_width
+    b3.push_u32_le(180u32) // gif_height
+    b3.push_u32_le(1u32) // image_id
+    b3.push_u32_le(0.25f32.to_bits())
+    b3.push_u32_le(1.5f32.to_bits())
+    b3.push_u32_le(2.5f32.to_bits())
+    b3.push_u32_le(3.5f32.to_bits())
+    b3.push_u32_le(0.5f32.to_bits())
+    b3.push_u32_le(0.25f32.to_bits())
+    b3.push_u32_le(4.5f32.to_bits())
+    let tex3 = parse_tex(b3)?
+    match tex3.spritesheet {
+        .Some(sheet) => {
+            assert sheet.magic == "TEXS0003"
+            match sheet.gif_width {
+                .Some(w) => assert w == 320u32,
+                .None => assert false,
+            }
+            match sheet.gif_height {
+                .Some(h) => assert h == 180u32,
+                .None => assert false,
+            }
+            assert sheet.frames.len() == 1u64
+            let f = sheet.frames[0]
+            assert f.image_id == 1u32
+            assert f.frame_time == 0.25f32
+            assert f.x == 1.5f32 && f.y == 2.5f32 && f.width == 3.5f32
+            assert f.width_y == 0.5f32 && f.height_x == 0.25f32 && f.height == 4.5f32
+        },
+        .None => assert false,
+    }
+}
+
+test "texv0001 header fixture parses" {
+    let pixels: [u8; 16] = [
+        1, 2, 3, 4, 5, 6, 7, 8,
+        9, 10, 11, 12, 13, 14, 15, 16,
+    ]
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(b"TEXV0001\0")
+    buf.push_bytes(b"TEXI0001\0")
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(0u32)
+    buf.push_bytes(b"TEXB0001\0")
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(16u32)
+    buf.push_bytes(pixels)
+    let tex = parse_tex(buf.into_vec())?
+    assert tex.header.version_magic == "TEXV0001"
+    assert tex.container_version == .V1
+    let decoded = tex_decode_rgba(tex, 0u64)?
+    assert std.bytes.eq(decoded.pixels.view_of()[0..4], [1u8, 2u8, 3u8, 4u8])
+}
+
+test "texb0003 and texb0004 free image formats are read and not decoded" {
+    let raw: [u8; 16] = [0u8; 16]
+    let tex3 = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 4u32, 4u32, 4u32, 4u32, 13i32, false, raw,
+    )?)?
+    assert tex3.free_image_format == 13i32
+    let result3: Result<DecodedRgbaImage, PkgError> = try {
+        .Ok(tex_decode_rgba(tex3, 0u64)?)
+    } catch { err => .Err(err) }
+    assert result3 is .Err(.ImageCodec)
+
+    let v4 = std.bytes.Bytes.new()
+    tex_header_into(mut v4)
+    v4.push_bytes(b"TEXB0004\0")
+    v4.push_u32_le(1u32)
+    v4.push_u32_le(35u32) // free_image_format = 35 (WebP)
+    v4.push_u32_le(0u32) // not a video
+    v4.push_u32_le(1u32)
+    v4.push_u32_le(2u32)
+    v4.push_u32_le(2u32)
+    v4.push_u32_le(0u32)
+    v4.push_u32_le(0u32)
+    v4.push_u32_le(4u32)
+    v4.push_bytes([1u8, 2u8, 3u8, 4u8])
+    let tex4 = parse_tex(v4.into_vec())?
+    assert tex4.free_image_format == 35i32
+    let result4: Result<DecodedRgbaImage, PkgError> = try {
+        .Ok(tex_decode_rgba(tex4, 0u64)?)
+    } catch { err => .Err(err) }
+    assert result4 is .Err(.ImageCodec)
+}
+
+test "lz4 mip sanity check is skipped for unsupported formats and ftyp payloads" {
+    // Unsupported format 99 on 8x8 would exceed the 4352-byte pixel bound, but is not plain pixels.
+    let unsupported = lz4_tex_of(99u32, 1u32, 8u32, 5000u32)?
+    match tex_result(unsupported, std.u64.MAX) {
+        .Ok(tex) => assert tex.header.format == .Unsupported(99u32),
+        .Err(_) => assert false,
+    }
+
+    // A compressed payload that starts with an ftyp signature is skipped by the pixel bound too.
+    let ftyp_tex = std.bytes.Bytes.new()
+    ftyp_tex.push_bytes(b"TEXV0005\0")
+    ftyp_tex.push_bytes(b"TEXI0001\0")
+    ftyp_tex.push_u32_le(0u32)
+    ftyp_tex.push_u32_le(0u32)
+    ftyp_tex.push_u32_le(8u32)
+    ftyp_tex.push_u32_le(8u32)
+    ftyp_tex.push_u32_le(8u32)
+    ftyp_tex.push_u32_le(8u32)
+    ftyp_tex.push_u32_le(0u32)
+    ftyp_tex.push_bytes(b"TEXB0003\0")
+    ftyp_tex.push_u32_le(1u32)
+    ftyp_tex.push_u32_le((-1i32).to_u32())
+    ftyp_tex.push_u32_le(1u32)
+    ftyp_tex.push_u32_le(8u32)
+    ftyp_tex.push_u32_le(8u32)
+    ftyp_tex.push_u32_le(1u32) // lz4
+    ftyp_tex.push_u32_le(5000u32) // exceeds 8x8 pixel bound
+    ftyp_tex.push_u32_le(5u32)
+    ftyp_tex.push_bytes([0x40u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8])
+    match tex_result(ftyp_tex.into_vec(), std.u64.MAX) {
+        .Ok(tex) => assert std.bytes.eq(tex.images[0].mipmaps[0].data.view_of(), b"ftyp"),
+        .Err(_) => assert false,
+    }
+}
+
+test "five pixel mipmap bound includes rounding and slack" {
+    let exact = lz4_tex(1u32, 5u32, 4352u32)?
+    assert tex_result(exact, std.u64.MAX) is .Ok(_)
+    let too_big = lz4_tex(1u32, 5u32, 4353u32)?
+    assert tex_result(too_big, std.u64.MAX) is .Err(.MipmapTooLarge)
+}
+
+priv fn mutate_bytes(move bytes: Vec<u8>, mut t: std.Tape) -> Vec<u8> {
+    let mutations = t.pick(6u64)
+    for _ in 0..mutations {
+        if bytes.len() == 0u64 {
+            break
+        }
+        let at = t.pick(bytes.len())
+        bytes[at] ^= t.pick(256u64).to_u8() | 1u8
+    }
+    if t.pick(3u64) == 0u64 {
+        let cut = t.uint_span(0u64, bytes.len())
+        bytes.truncate(cut)
+    }
+    bytes
+}
+
+priv fn inspect_pkg(bytes: [u8]) {
+    match pkg_result(bytes) {
+        .Ok(archive) => {
+            for i in 0..archive.entries.len() {
+                let _ = pkg_safe_relative_path(archive.entries[i])
+                let _ = pkg_entry_bytes(archive, archive.entries[i])
+            }
+            let _ = pkg_get_bytes(archive, "scene.json")
+        },
+        .Err(_) => {},
+    }
+}
+
+priv fn inspect_tex(bytes: [u8]) {
+    match tex_result(bytes, 1048576u64) {
+        .Ok(tex) => {
+            match tex_video_mp4_bytes(tex) {
+                .Some(_) => {},
+                .None => {},
+            }
+            let result: Result<DecodedRgbaImage, PkgError> = try {
+                .Ok(tex_decode_rgba(tex, 0u64)?)
+            } catch { err => .Err(err) }
+            match result {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+test "arbitrary pkg and tex buffers never trap" (seed: u64, mut t: std.Tape) {
+    let arbitrary: Vec<u8> = t.bytes(256u64)
+    inspect_pkg(arbitrary)
+    inspect_tex(arbitrary)
+
+    let files: [(str, [u8])] = [
+        ("scene.json", b"{\"objects\":[]}"),
+        ("materials\\bg.tex", b"TEXV0005\0dummy"),
+    ]
+    let pkg_seed = build_synthetic_pkg("PKGV0002", files)
+    inspect_pkg(mutate_bytes(move pkg_seed, mut t))
+
+    let dxt: [u8; 16] = [
+        255, 0, 0, 0, 0, 0, 0, 0,
+        0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0,
+    ]
+    let raw: Vec<u8> = []
+    for _ in 0..4u64 {
+        raw.push_bytes(dxt)
+    }
+    let tex_seed = build_synthetic_tex_v3(
+        4u32, TEX_FLAG_SRGB, 8u32, 8u32, 6u32, 5u32, -1i32, true, raw,
+    )?
+    inspect_tex(mutate_bytes(move tex_seed, mut t))
+
+    let empty_tex = build_synthetic_tex_v3(
+        0u32, 0u32, 4u32, 4u32, 4u32, 4u32, -1i32, false, [1u8, 2, 3, 4],
+    )?
+    inspect_tex(mutate_bytes(move empty_tex, mut t))
+}
