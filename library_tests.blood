@@ -9,6 +9,13 @@ priv fn lib_temp_text(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
+priv layer FailLibrarySaveFs: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: 5i32 }, to.to_str_lossy())
+    }
+    ..
+}
+
 priv fn lib_test_settings(wallpaper: str) -> Settings {
     Settings {
         version: 1u64
@@ -72,9 +79,7 @@ test "library save, load, corrupt backup and oversized file" {
         let path = td.join("library.json")?
         assert load_library_at(path).status == .MissingFile
         assert load_library_at(path).library.items.len() == 0u64
-        let lib = Library { items: [] }
-        assert library_add(mut lib, "C:\\pics\\a.png")
-        assert library_add(mut lib, "C:\\vids\\b.mp4")
+        let lib = Library { items: ["C:\\pics\\a.png", "C:\\vids\\b.mp4"] }
         assert save_library_at(path, lib).is_ok()
         let loaded = load_library_at(path)
         assert loaded.status == .Loaded
@@ -97,25 +102,50 @@ test "library save, load, corrupt backup and oversized file" {
     }
 }
 
-test "library add dedupes case-insensitively, caps at 500 and removes" {
-    let lib = Library { items: [] }
-    assert !library_add(mut lib, "")
-    assert !library_add(mut lib, "https://example.com/a.png")
-    assert !library_add(mut lib, "\\\\server\\share\\a.png")
-    assert library_add(mut lib, "C:\\Pics\\A.png")
-    assert !library_add(mut lib, "c:\\pics\\a.PNG")
-    let i = 1u64
-    while lib.items.len() < LIBRARY_MAX_ITEMS {
-        assert library_add(mut lib, "C:\\pics\\${i}.png")
-        i += 1u64
+test "removal whose library save fails shows the notice" {
+    provide { std.sys.MemFs, FailLibrarySaveFs } {
+        let lib = Library { items: ["C:\\pics\\gone.png"] }
+        std.sys.Fs.write("library.json", std.bytes.of_str(serialize_library(lib)))?
+        let app = library_app(LibraryState {})
+        assert remove_library_item(mut app, "C:\\pics\\gone.png", "library.json")
+        assert app.state.notice == "Could not save library."
     }
-    assert lib.items.len() == LIBRARY_MAX_ITEMS
-    assert !library_add(mut lib, "C:\\pics\\overflow.png")
-    assert library_remove(mut lib, "c:\\pics\\a.png")
-    assert lib.items.len() == LIBRARY_MAX_ITEMS - 1u64
-    assert !library_remove(mut lib, "c:\\pics\\a.png")
-    assert library_contains(lib.items, "C:\\pics\\1.png")
-    assert !library_contains(lib.items, "C:\\Pics\\A.png")
+}
+
+test "add files dedupes case-insensitively, caps at 500 and removes" {
+    provide { std.sys.MemFs } {
+        let lib = Library { items: [] }
+        let invalid = add_files_to_library(mut lib, ["", "https://example.com/a.png", "\\\\server\\share\\a.png"])
+        assert invalid.summary.rejected == 3u64 && invalid.summary.accepted == 0u64
+        assert lib.items.len() == 0u64
+        let mp4: Vec<u8> = [
+            0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0,
+            105, 115, 111, 109, 105, 115, 111, 50, 97, 118, 99, 49,
+        ]
+        std.sys.Fs.write("a.mp4", mp4)?
+        let first = add_files_to_library(mut lib, ["a.mp4"])
+        assert first.summary.accepted == 1u64 && lib.items.len() == 1u64
+        let dup = add_files_to_library(mut lib, ["A.MP4"])
+        assert dup.summary.duplicates == 1u64 && dup.summary.accepted == 0u64
+        let i = 1u64
+        while lib.items.len() < LIBRARY_MAX_ITEMS {
+            let name = "p${i}.mp4"
+            std.sys.Fs.write(name, mp4)?
+            let out = add_files_to_library(mut lib, [name])
+            assert out.summary.accepted == 1u64
+            i += 1u64
+        }
+        assert lib.items.len() == LIBRARY_MAX_ITEMS
+        let overflow = "p${i}.mp4"
+        std.sys.Fs.write(overflow, mp4)?
+        let full = add_files_to_library(mut lib, [overflow])
+        assert full.summary.accepted == 0u64 && full.summary.full == 1u64
+        assert library_remove(mut lib, "A.MP4")
+        assert lib.items.len() == LIBRARY_MAX_ITEMS - 1u64
+        assert !library_remove(mut lib, "a.mp4")
+        assert library_contains(lib.items, "p1.mp4")
+        assert !library_contains(lib.items, "a.mp4")
+    }
 }
 
 test "media kinds, names, filters and titles" {
@@ -177,8 +207,8 @@ test "missing file, current wallpaper injection and item labels" {
         std.sys.write_text(photo, "x")?
         // gone is never created.
         let lib = Library { items: [] }
-        assert library_add(mut lib, gone)
-        assert library_add(mut lib, photo)
+        lib.items.push(gone.clone())
+        lib.items.push(photo.clone())
         let settings = lib_test_settings(clip)
         let s = library_state_from(lib, settings, 2u64)
         assert s.items.len() == 3u64
@@ -238,7 +268,7 @@ test "library listing current item already present is not duplicated" {
         let photo = td.join("red_dusk.jpg")?
         std.sys.write_text(photo, "x")?
         let lib = Library { items: [] }
-        assert library_add(mut lib, photo)
+        lib.items.push(photo.clone())
         let s = library_state_from(lib, lib_test_settings(photo), 2u64)
         assert s.items.len() == 1u64
         assert same_path(s.items[0].path, photo)
@@ -397,7 +427,7 @@ test "add files summary reports accepted, duplicate, rejected and cap once" {
         std.sys.Fs.write("clip.mp4", mp4)?
         std.sys.Fs.write("clip2.mp4", mp4)?
         std.sys.Fs.write("bad.png", [1, 2, 3, 4])?
-        assert library_add(mut lib, "C:\\already.mp4")
+        lib.items.push("C:\\already.mp4")
         let outcome = add_files_to_library(mut lib, ["clip.mp4", "clip2.mp4", "c:\\ALREADY.MP4", "bad.png", "missing.mp4"])
         assert outcome.summary.accepted == 2u64
         assert outcome.summary.duplicates == 1u64
@@ -412,7 +442,7 @@ test "add files summary reports accepted, duplicate, rejected and cap once" {
         // At the cap further valid files are counted as full in one summary.
         let full_lib = Library { items: [] }
         for i in 0..LIBRARY_MAX_ITEMS {
-            let _ = library_add(mut full_lib, "C:\\pics\\p${i}.mp4")
+            full_lib.items.push("C:\\pics\\p${i}.mp4".clone())
         }
         let capped = add_files_to_library(mut full_lib, ["clip.mp4"])
         assert capped.summary.accepted == 0u64 && capped.summary.full == 1u64
@@ -530,7 +560,7 @@ test "initial state uses the detected monitor count and falls back when saved mo
         std.sys.write_text(pic, "x")?
         std.sys.write_text(photo, "x")?
         let lib = Library { items: [] }
-        assert library_add(mut lib, photo)
+        lib.items.push(photo.clone())
         let missing = lib_test_settings(pic)
         missing.monitor = .Number(5)
         let s = library_state_from(lib, missing, 2u64)
@@ -553,6 +583,44 @@ test "initial state uses the detected monitor count and falls back when saved mo
     }
 }
 
+test "picked pictures are validated in the worker before their items appear" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        assert LibraryHost.thumb_worker_start() == 1
+        defer LibraryHost.thumb_worker_stop()
+        let td = std.r#test.TempDir.with_prefix("fb-picked-async")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let lib_path = td.join("library.json")?
+        let png_path = td.join("photo.png")?
+        let bad_path = td.join("bad.png")?
+        let source = image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255] }
+        let png = image.png_encode(source)?
+        std.sys.Fs.write(png_path, png)?
+        std.sys.Fs.write(bad_path, [1, 2, 3, 4])?
+        let paths: Vec<str> = [png_path.clone(), bad_path.clone(), png_path.clone()]
+        let app = library_app(LibraryState {})
+        assert apply_picked_files(mut app, paths, lib_path)
+        let _ = step_pending_add(mut app)
+        assert app.state.items.len() == 0u64
+        let done = false
+        let end = now_ms() + 5000u64
+        while now_ms() < end {
+            let _ = poll_pending_validation(mut app)
+            let _ = step_pending_add(mut app)
+            if !app.state.pending_active {
+                done = true
+                break
+            }
+        }
+        assert done
+        assert app.state.items.len() == 1u64
+        assert same_path(app.state.items[0].path, png_path)
+        assert app.state.notice == "Added 1 file. 1 already in library. 1 rejected."
+        let loaded = load_library_at(lib_path)
+        assert loaded.library.items.len() == 1u64
+        assert same_path(loaded.library.items[0], png_path)
+    }
+}
+
 test "add files is disabled while a picker is open" {
     let s = lib_state_with_items()
     s.picking = true
@@ -561,6 +629,34 @@ test "add files is disabled while a picker is open" {
     s.picking = false
     assert add_files_enabled(s)
     assert library_update(mut s, .AddFiles) is .Some(.AddFiles)
+    s.pending_active = true
+    assert !add_files_enabled(s)
+    assert library_update(mut s, .AddFiles) is .None
+    s.pending_active = false
+    assert add_files_enabled(s)
+}
+
+test "removing an item while an add batch is pending keeps it out of the saved library" {
+    provide { std.sys.MemFs } {
+        let old = "C:\\pics\\old.png"
+        let fresh = "C:\\pics\\fresh.png"
+        let lib = Library { items: [old.clone(), fresh.clone()] }
+        std.sys.Fs.write("library.json", std.bytes.of_str(serialize_library(lib)))?
+        let app = library_app(LibraryState {})
+        app.state.pending_active = true
+        app.pending_lib = Library { items: [old.clone(), fresh.clone()] }
+        app.pending_added.push(old.clone())
+        app.pending_added.push(fresh.clone())
+        app.pending_lib_path = "library.json"
+        let _ = remove_library_item(mut app, old, "library.json")
+        let _ = finish_pending_add(mut app)
+        let saved = load_library_at("library.json").library
+        assert saved.items.len() == 1u64
+        assert same_path(saved.items[0], fresh)
+        assert !library_contains(saved.items, old)
+        assert app.state.items.len() == 1u64
+        assert same_path(app.state.items[0].path, fresh)
+    }
 }
 
 test "drop raster has smooth constant-colour alpha and no seam edges" {

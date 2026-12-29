@@ -25,6 +25,7 @@ extern service LibraryHost {
     fn test_library_mutex_name(name: [u8]) -> i32 = "fb_test_library_mutex_name"
     fn thumb_worker_start() -> i32 = "fb_thumb_worker_start"
     fn thumb_worker_submit(id: u64, path: [u8], w: u32, h: u32) -> i32 = "fb_thumb_worker_submit"
+    fn thumb_worker_validate_submit(id: u64, path: [u8]) -> i32 = "fb_thumb_worker_validate_submit"
     fn thumb_worker_poll(mut id: u64, mut w: u32, mut h: u32, mut ok: i32) -> i32 = "fb_thumb_worker_poll"
     fn thumb_worker_copy(mut pixels: [u8]) -> i32 = "fb_thumb_worker_copy"
     fn thumb_worker_clear() = "fb_thumb_worker_clear"
@@ -79,6 +80,15 @@ priv fn picker_error_text(raw: str) -> str {
     raw.clone()
 }
 
+/// Turns the host picker error buffer into the user-facing picker message.
+priv fn picker_failed(err: [u8]) -> str {
+    let text = c_error_text(err)
+    if text.is_empty() {
+        return "Could not open the file dialog."
+    }
+    picker_error_text(text)
+}
+
 priv fn image_add_error(err: ImageError) -> str {
     match err {
         .Empty => "file is empty",
@@ -88,15 +98,15 @@ priv fn image_add_error(err: ImageError) -> str {
     }
 }
 
-/// Checks a candidate library file with the existing media and image guards.
-/// Returns the accepted kind and a short user-facing reason on failure.
-priv fn validate_added_file(path: str) -> Result<AddedFileKind, str> needs { std.sys.Fs } {
+/// Cheap checks for a candidate library file: path shape, media header, and the
+/// file size guards. A picture candidate answers `.Ok(.None)` for the worker to decode.
+priv fn validate_added_meta(path: str) -> Result<Option<AddedFileKind>, str> needs { std.sys.Fs } {
     match validate_media_path(path) {
         .Ok(_) => {
             match validate_media_content(path) {
-                .Ok(.Gif) => return .Ok(.Gif),
-                .Ok(.Video) => return .Ok(.Video),
-                .Ok(.Picture) => return .Ok(.Picture),
+                .Ok(.Gif) => return .Ok(.Some(.Gif)),
+                .Ok(.Video) => return .Ok(.Some(.Video)),
+                .Ok(.Picture) => return .Ok(.Some(.Picture)),
                 .Err(.Missing) => return .Err("file not found"),
                 .Err(.NotRegular) => return .Err("not a regular file"),
                 .Err(_) => {},
@@ -124,6 +134,12 @@ priv fn validate_added_file(path: str) -> Result<AddedFileKind, str> needs { std
     if !file_size_ok(stat.len) {
         return .Err("file is too large")
     }
+    .Ok(.None)
+}
+
+/// Decodes a picture file on the calling thread. Used for the formats the native
+/// worker does not decode (QOI, PPM and WebP) and by the checks in tests.
+priv fn validate_picture_file(path: str) -> Result<(), str> needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read(path) catch {
         std.sys.IoError { .. } => {
             return .Err("file not found")
@@ -135,7 +151,51 @@ priv fn validate_added_file(path: str) -> Result<AddedFileKind, str> needs { std
         }
     }
     let _ = decoded
-    .Ok(.Picture)
+    .Ok(())
+}
+
+/// Checks a candidate library file synchronously, including the picture decode.
+priv fn validate_added_file(path: str) -> Result<AddedFileKind, str> needs { std.sys.Fs } {
+    match validate_added_meta(path) {
+        .Ok(.Some(kind)) => .Ok(kind),
+        .Ok(.None) => {
+            match validate_picture_file(path) {
+                .Ok(_) => .Ok(.Picture),
+                .Err(reason) => .Err(reason.clone()),
+            }
+        },
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+/// QOI, PPM and WebP are only decoded by the Blood image package, not the Windows worker.
+priv fn picture_decoded_in_process(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let n = if stat.len < 12u64 { stat.len } else { 12u64 }
+    if n == 0u64 {
+        return false
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let header = std.sys.Fs.read_exact_at(fd, 0, n) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return false
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if n >= 4u64 && header[0] == 'q' && header[1] == 'o' && header[2] == 'i' && header[3] == 'f' {
+        return true
+    }
+    if n >= 12u64 && header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F' &&
+        header[8] == 'W' && header[9] == 'E' && header[10] == 'B' && header[11] == 'P'
+    {
+        return true
+    }
+    n >= 2u64 && header[0] == 'P' && header[1] >= '1' && header[1] <= '6'
 }
 
 /// Splits the NUL-separated path buffer produced by the file dialog host.
@@ -158,7 +218,7 @@ priv fn parse_pick_list(bytes: [u8], count: u32) -> Result<Vec<str>, str> {
                 return .Err("a selected path is not valid text")
             }
         }
-        paths.push(text.clone())
+        paths.push(text)
         at += 1
     }
     if at != bytes.len() {
@@ -168,14 +228,7 @@ priv fn parse_pick_list(bytes: [u8], count: u32) -> Result<Vec<str>, str> {
 }
 
 /// Maps a host picker result: zero with no paths is a cancel, other codes are errors.
-priv fn map_pick_result(rc: i32, count: u32, bytes: [u8], err: [u8]) -> Result<Vec<str>, str> {
-    if rc != 0 {
-        let text = c_error_text(err)
-        if text.is_empty() {
-            return .Err("Could not open the file dialog.")
-        }
-        return .Err(picker_error_text(text))
-    }
+priv fn map_pick_result(count: u32, bytes: [u8]) -> Result<Vec<str>, str> {
     if count == 0 {
         if bytes.len() != 0 {
             return .Err("the selected file list is malformed")
@@ -205,11 +258,7 @@ pub fn pick_start() -> Result<(), str> needs { LibraryHost } {
         mut err_buf.view_of_mut(),
     )
     if rc == 0 {
-        let text = c_error_text(err_buf.view_of())
-        if text.is_empty() {
-            return .Err("Could not open the file dialog.")
-        }
-        return .Err(picker_error_text(text))
+        return .Err(picker_failed(err_buf.view_of()))
     }
     .Ok(())
 }
@@ -234,11 +283,7 @@ pub fn pick_finish() -> Result<Vec<str>, str> needs { LibraryHost } {
         mut err_buf.view_of_mut(),
     )
     if handle == 0 {
-        let text = c_error_text(err_buf.view_of())
-        if text.is_empty() {
-            return .Err("Could not open the file dialog.")
-        }
-        return .Err(picker_error_text(text))
+        return .Err(picker_failed(err_buf.view_of()))
     }
     if out_bytes > max_bytes {
         LibraryHost.free_result(handle)
@@ -254,7 +299,7 @@ pub fn pick_finish() -> Result<Vec<str>, str> needs { LibraryHost } {
     } else {
         LibraryHost.free_result(handle)
     }
-    map_pick_result(0, out_count, bytes.view_of(), err_buf.view_of())
+    map_pick_result(out_count, bytes.view_of())
 }
 
 /// Closes an open picker (used when the window closes).

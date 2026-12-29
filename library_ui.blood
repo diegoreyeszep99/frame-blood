@@ -81,9 +81,17 @@ pub struct LibraryApp {
     pub worker_active: bool = false
     pub worker_id: u64 = 0u64
     pub worker_target: Option<ImageJob> = .None
+    pub worker_validate: bool = false
     pub worker_path: str = ""
     pub next_worker_id: u64 = 1u64
     pub poll_needed: bool = true
+    pub pending_paths: Vec<str> = []
+    pub pending_next: u64 = 0u64
+    pub pending_lib: Library = Library {}
+    pub pending_added: Vec<str> = []
+    pub pending_summary: AddFilesSummary = AddFilesSummary {}
+    pub pending_lib_path: str = ""
+    pub pending_checking: str = ""
 }
 
 fn same_target(a: str, b: str) -> bool {
@@ -147,7 +155,7 @@ fn next_job(app: LibraryApp) -> Option<ImageJob> {
 }
 
 fn app_has_pending(app: LibraryApp) -> bool {
-    app.worker_active || next_job(app) is .Some(_)
+    app.worker_active || app.state.pending_active || next_job(app) is .Some(_)
 }
 
 // ---------------------------------------------------------------------------
@@ -474,6 +482,9 @@ fn poll_worker(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryAp
     if !app.worker_active {
         return false
     }
+    if app.worker_validate {
+        return poll_pending_validation(mut app)
+    }
     let id: u64 = 0u64
     let w: u32 = 0u32
     let h: u32 = 0u32
@@ -482,18 +493,17 @@ fn poll_worker(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryAp
         return false
     }
     let target = app.worker_target
-    let path = app.worker_path.clone()
-    let valid = target is .Some(t) && id == app.worker_id && worker_target_valid(app, t, path, w, h)
     defer {
         LibraryHost.thumb_worker_clear()
         app.worker_active = false
         app.worker_target = .None
         app.worker_path = ""
     }
-    if !(target is .Some(t)) || !valid {
+    let .Some(job) = target else { return false }
+    let path = app.worker_path.clone()
+    if id != app.worker_id || !worker_target_valid(app, job, path, w, h) {
         return false
     }
-    let job = match target { .Some(t) => t, .None => return false }
     if ok == 0 {
         mark_job_failed(mut app, job)
         return true
@@ -583,7 +593,7 @@ fn handle_add_files(mut app: LibraryApp) -> bool needs { LibraryHost } {
     }
 }
 
-fn apply_picked_files(mut app: LibraryApp, paths: Vec<str>, lib_path: str) -> bool needs { std.sys.Fs } {
+fn apply_picked_files(mut app: LibraryApp, paths: Vec<str>, lib_path: str) -> bool {
     if paths.len() == 0u64 {
         return false
     }
@@ -591,21 +601,46 @@ fn apply_picked_files(mut app: LibraryApp, paths: Vec<str>, lib_path: str) -> bo
     for i in 0..app.state.items.len() {
         lib.items.push(app.state.items[i].path.clone())
     }
-    let outcome = add_files_to_library(mut lib, paths.view_of())
-    let summary = outcome.summary
-    let added = move outcome.added
-    if !lib_path.is_empty() {
-        match save_library_at(lib_path, lib) {
+    app.pending_paths = paths.clone()
+    app.pending_next = 0u64
+    app.pending_lib = lib
+    app.pending_added = []
+    app.pending_summary = AddFilesSummary {}
+    app.pending_lib_path = lib_path.clone()
+    app.pending_checking = ""
+    app.state.pending_active = true
+    true
+}
+
+fn clear_pending_add(mut app: LibraryApp) {
+    app.state.pending_active = false
+    app.pending_paths.clear()
+    app.pending_next = 0u64
+    app.pending_lib = Library { items: [] }
+    app.pending_added.clear()
+    app.pending_summary = AddFilesSummary {}
+    app.pending_lib_path = ""
+    app.pending_checking = ""
+}
+
+fn accept_pending_add(mut app: LibraryApp, path: str) {
+    add_files_accept(mut app.pending_lib, mut app.pending_summary, mut app.pending_added, path)
+}
+
+fn finish_pending_add(mut app: LibraryApp) -> bool needs { std.sys.Fs } {
+    if !app.pending_lib_path.is_empty() {
+        match save_library_at(app.pending_lib_path, app.pending_lib) {
             .Ok(_) => {},
             .Err(_) => {
                 set_notice(mut app.state, "Could not save library.")
+                clear_pending_add(mut app)
                 return true
             },
         }
     }
     let first_ix: Option<u64> = .None
-    for i in 0..added.len() {
-        let item = new_library_item(added[i])
+    for i in 0..app.pending_added.len() {
+        let item = new_library_item(app.pending_added[i])
         app.state.items.push(move item)
         if first_ix is .None {
             first_ix = .Some(app.state.items.len() - 1u64)
@@ -615,16 +650,146 @@ fn apply_picked_files(mut app: LibraryApp, paths: Vec<str>, lib_path: str) -> bo
         app.state.selected = ix
         app.state.click_ix = .None
     }
+    let summary = app.pending_summary
     let issue = summary.duplicates > 0u64 || summary.rejected > 0u64 || summary.full > 0u64 || summary.accepted == 0u64
     if issue {
         set_notice(mut app.state, add_files_summary_text(summary))
     } else {
         clear_notice(mut app.state)
     }
+    clear_pending_add(mut app)
     true
 }
 
-fn poll_picker(mut app: LibraryApp, lib_path: str) -> bool needs { std.sys.Fs, LibraryHost } {
+fn submit_pending_validation(mut app: LibraryApp, path: str) -> bool needs { LibraryHost } {
+    let wid = app.next_worker_id
+    app.next_worker_id += 1u64
+    let path_bytes = std.bytes.of_str(path)
+    if LibraryHost.thumb_worker_validate_submit(wid, path_bytes.view_of()) == 0 {
+        return false
+    }
+    app.worker_active = true
+    app.worker_id = wid
+    app.worker_target = .None
+    app.worker_validate = true
+    app.worker_path = path.clone()
+    app.pending_checking = path.clone()
+    true
+}
+
+fn step_pending_add(mut app: LibraryApp) -> bool needs { std.sys.Fs, LibraryHost } {
+    if !app.state.pending_active || app.worker_active {
+        return false
+    }
+    let changed = false
+    while app.pending_next < app.pending_paths.len() {
+        let path = app.pending_paths[app.pending_next].clone()
+        app.pending_next += 1u64
+        if library_contains(app.pending_lib.items, path) {
+            add_files_note_duplicate(mut app.pending_summary)
+            changed = true
+            continue
+        }
+        match validate_added_meta(path) {
+            .Ok(.Some(_)) => {
+                accept_pending_add(mut app, path)
+                changed = true
+            },
+            .Ok(.None) => {
+                if picture_decoded_in_process(path) {
+                    match validate_picture_file(path) {
+                        .Ok(_) => accept_pending_add(mut app, path),
+                        .Err(_) => add_files_note_rejected(mut app.pending_summary),
+                    }
+                    return true
+                } else {
+                    if submit_pending_validation(mut app, path) {
+                        return changed
+                    }
+                    match validate_picture_file(path) {
+                        .Ok(_) => accept_pending_add(mut app, path),
+                        .Err(_) => add_files_note_rejected(mut app.pending_summary),
+                    }
+                    changed = true
+                }
+            },
+            .Err(_) => {
+                add_files_note_rejected(mut app.pending_summary)
+                changed = true
+            },
+        }
+    }
+    let _ = finish_pending_add(mut app)
+    true
+}
+
+fn poll_pending_validation(mut app: LibraryApp) -> bool needs { LibraryHost } {
+    if !app.worker_active || !app.worker_validate {
+        return false
+    }
+    let id: u64 = 0u64
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let ok: i32 = 0i32
+    if LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 0 {
+        return false
+    }
+    let path = app.worker_path.clone()
+    defer {
+        LibraryHost.thumb_worker_clear()
+        app.worker_active = false
+        app.worker_target = .None
+        app.worker_validate = false
+        app.worker_path = ""
+    }
+    if id != app.worker_id || !app.state.pending_active || !same_path(app.pending_checking, path) {
+        return false
+    }
+    app.pending_checking = ""
+    if ok == 0 {
+        add_files_note_rejected(mut app.pending_summary)
+    } else {
+        accept_pending_add(mut app, path)
+    }
+    true
+}
+
+fn remove_library_item(mut app: LibraryApp, path: str, lib_path: str) -> bool needs { std.sys.Fs } {
+    if app.state.pending_active {
+        let _ = library_remove(mut app.pending_lib, path)
+        let found: Option<u64> = .None
+        for i in 0..app.pending_added.len() {
+            if same_path(app.pending_added[i], path) {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(ix) {
+            let dropped = app.pending_added.remove(ix) catch {
+                std.NotFound {} => return false
+            }
+            let _ = dropped
+        }
+    }
+    if lib_path.is_empty() {
+        return false
+    }
+    let loaded = load_library_at(lib_path)
+    let lib = loaded.library
+    let removed = library_remove(mut lib, path)
+    if !removed {
+        return false
+    }
+    match save_library_at(lib_path, lib) {
+        .Ok(_) => false,
+        .Err(_) => {
+            set_notice(mut app.state, "Could not save library.")
+            true
+        },
+    }
+}
+
+fn poll_picker(mut app: LibraryApp, lib_path: str) -> bool needs { LibraryHost } {
     if !app.state.picking {
         return false
     }
@@ -686,17 +851,7 @@ fn apply_autostart_change(mut app: LibraryApp, on: bool) -> bool needs { Autosta
 
 fn handle_action(mut app: LibraryApp, mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, move act: LibraryAction, lib_path: str, settings_path: str) -> bool needs { std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, Autostart } {
     match move act {
-        .RemoveItem { path } => {
-            if !lib_path.is_empty() {
-                let loaded = load_library_at(lib_path)
-                let lib = loaded.library
-                let removed = library_remove(mut lib, path)
-                if removed {
-                    let _ = save_library_at(lib_path, lib)
-                }
-            }
-            false
-        },
+        .RemoveItem { path } => remove_library_item(mut app, path, lib_path),
         .AddFiles => handle_add_files(mut app),
         .SetPaused { paused } => {
             let hwnd = ManagerHost.find_window()
@@ -758,6 +913,9 @@ fn library_after_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: Li
         changed = true
     }
     if poll_worker(mut r, mut app) {
+        changed = true
+    }
+    if step_pending_add(mut app) {
         changed = true
     }
     if step_images(mut r, mut app) {
