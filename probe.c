@@ -2682,3 +2682,111 @@ int32_t fb_test_manager_killed(const uint8_t *pidfile, size_t pidfile_len) {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Library tests: a hidden window on a thread that does not pump messages (hung
+// target for SendMessageTimeout), and a hidden library window for single-window focus.
+static HANDLE g_hung_thread;
+static HANDLE g_hung_ready;
+static HANDLE g_hung_stop;
+static HWND g_hung_hwnd;
+
+static LRESULT CALLBACK fb_hung_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static DWORD WINAPI fb_hung_thread_proc(LPVOID arg) {
+    (void)arg;
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = fb_hung_wnd_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"FrameBloodHungTestWnd";
+    (void)RegisterClassExW(&wc);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"frame-blood hung test", WS_OVERLAPPED,
+                                0, 0, 10, 10, NULL, NULL, wc.hInstance, NULL);
+    g_hung_hwnd = hwnd;
+    SetEvent(g_hung_ready);
+    WaitForSingleObject(g_hung_stop, INFINITE);
+    if (hwnd) {
+        DestroyWindow(hwnd);
+    }
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    return 0;
+}
+
+uint64_t fb_test_hung_window(void) {
+    if (g_hung_hwnd) {
+        return (uint64_t)(uintptr_t)g_hung_hwnd;
+    }
+    g_hung_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_hung_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_hung_ready || !g_hung_stop) {
+        return 0;
+    }
+    g_hung_thread = CreateThread(NULL, 0, fb_hung_thread_proc, NULL, 0, NULL);
+    if (!g_hung_thread) {
+        return 0;
+    }
+    (void)WaitForSingleObject(g_hung_ready, 2000u);
+    return (uint64_t)(uintptr_t)g_hung_hwnd;
+}
+
+void fb_test_hung_window_close(void) {
+    if (g_hung_thread) {
+        SetEvent(g_hung_stop);
+        (void)WaitForSingleObject(g_hung_thread, 2000u);
+        CloseHandle(g_hung_thread);
+        g_hung_thread = NULL;
+    }
+    if (g_hung_ready) {
+        CloseHandle(g_hung_ready);
+        g_hung_ready = NULL;
+    }
+    if (g_hung_stop) {
+        CloseHandle(g_hung_stop);
+        g_hung_stop = NULL;
+    }
+    g_hung_hwnd = NULL;
+}
+
+static HWND g_test_lib_hwnd;
+static int g_test_lib_class;
+
+static LRESULT CALLBACK fb_test_lib_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+uint64_t fb_test_library_window(void) {
+    if (g_test_lib_hwnd) {
+        return (uint64_t)(uintptr_t)g_test_lib_hwnd;
+    }
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = fb_test_lib_wnd_proc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"BloodUiWindowClass";
+    ATOM a = RegisterClassExW(&wc);
+    if (a != 0) {
+        g_test_lib_class = 1;
+    } else if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return 0;
+    }
+    g_test_lib_hwnd = CreateWindowExW(0, wc.lpszClassName, L"frame-blood", WS_OVERLAPPED,
+                                      0, 0, 320, 200, NULL, NULL, inst, NULL);
+    return (uint64_t)(uintptr_t)g_test_lib_hwnd;
+}
+
+void fb_test_library_window_close(void) {
+    if (g_test_lib_hwnd) {
+        DestroyWindow(g_test_lib_hwnd);
+        g_test_lib_hwnd = NULL;
+    }
+    if (g_test_lib_class) {
+        UnregisterClassW(L"BloodUiWindowClass", GetModuleHandleW(NULL));
+        g_test_lib_class = 0;
+    }
+}

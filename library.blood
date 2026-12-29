@@ -129,6 +129,77 @@ pub fn library_remove(mut lib: Library, path: str) -> bool {
 }
 
 @derive(Copy, Eq, Show)
+pub struct AddFilesSummary {
+    pub accepted: u64 = 0u64
+    pub duplicates: u64 = 0u64
+    pub rejected: u64 = 0u64
+    pub full: u64 = 0u64
+}
+
+pub struct AddFilesOutcome {
+    pub summary: AddFilesSummary
+    pub added: Vec<str>
+}
+
+/// Validates picked files, adds good non-duplicate ones and stops at the 500 item cap.
+pub fn add_files_to_library(mut lib: Library, paths: [str]) -> AddFilesOutcome needs { std.sys.Fs } {
+    let summary = AddFilesSummary {}
+    let added: Vec<str> = []
+    for i in 0..paths.len() {
+        let path = paths[i]
+        if path.is_empty() || !wallpaper_path_syntax_ok(path) {
+            summary.rejected += 1u64
+            continue
+        }
+        if library_contains(lib.items, path) {
+            summary.duplicates += 1u64
+            continue
+        }
+        match validate_added_file(path) {
+            .Ok(kind) => {
+                let _ = kind
+                if lib.items.len() >= LIBRARY_MAX_ITEMS {
+                    summary.full += 1u64
+                } else if library_add(mut lib, path) {
+                    summary.accepted += 1u64
+                    added.push(path.clone())
+                } else {
+                    summary.rejected += 1u64
+                }
+            },
+            .Err(_) => summary.rejected += 1u64,
+        }
+    }
+    AddFilesOutcome { summary, added }
+}
+
+/// One short sentence group for a picker result, not one message per file.
+pub fn add_files_summary_text(s: AddFilesSummary) -> str {
+    let total = s.accepted + s.duplicates + s.rejected + s.full
+    if total == 0u64 {
+        return "No files selected."
+    }
+    let out: str = ""
+    if s.accepted > 0u64 {
+        let word = if s.accepted == 1u64 { "file" } else { "files" }
+        out.push("Added ${s.accepted} ${word}.")
+    }
+    if s.duplicates > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${s.duplicates} already in library.")
+    }
+    if s.rejected > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${s.rejected} rejected.")
+    }
+    if s.full > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("Library is full (500 items).")
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
 pub enum LibraryLoadStatus {
     Loaded
     MissingFile
@@ -198,6 +269,13 @@ pub fn item_name(path: str) -> str {
     file
 }
 
+@derive(Copy, Eq)
+pub enum ImageJob {
+    Hero(u64)
+    Preview(u64)
+    Thumb(u64)
+}
+
 @derive(Copy, Eq, Show)
 pub enum ThumbState {
     Pending
@@ -226,6 +304,7 @@ pub enum LibraryFilter {
 @derive(Copy, Eq, Show)
 pub enum LibraryMsg {
     Tick
+    Poll
     ClickItem { ix: u64, at_ms: u64 }
     SetFilter(LibraryFilter)
     ClickPause
@@ -244,8 +323,8 @@ pub enum LibraryAction {
     AddFiles
     SetPaused { paused: bool }
     SetWallpaper { path: str }
+    ChangeSettings { change: SettingsChange }
     RemoveItem { path: str }
-    SaveOptions
 }
 
 @derive(Eq)
@@ -255,6 +334,8 @@ pub struct LibraryState {
     pub selected: u64 = 0u64
     pub filter: LibraryFilter = .All
     pub paused: bool = false
+    pub manager_running: bool = false
+    pub notice: str = ""
     pub monitor_count: u64 = 0u64
     pub monitor: MonitorChoice = .All
     pub muted: bool = false
@@ -286,6 +367,19 @@ pub fn regular_file_exists(path: str) -> bool needs { std.sys.Fs } {
         std.sys.IoError { .. } => return false
     }
     stat.kind == .File
+}
+
+/// Item row for a path not yet in the window list.
+pub fn new_library_item(path: str) -> LibraryItem needs { std.sys.Fs } {
+    LibraryItem {
+        path: path.clone()
+        name: item_name(path)
+        kind: kind_for_path(path)
+        missing: !regular_file_exists(path)
+        thumb: .Pending
+        width: 0u32
+        height: 0u32
+    }
 }
 
 /// Builds window state from the library file and settings. The current wallpaper is added
@@ -386,6 +480,51 @@ pub fn pause_label(s: LibraryState) -> str {
     if s.paused { "Resume" } else { "Pause" }
 }
 
+/// Pause can only be requested from a running manager.
+pub fn pause_enabled(s: LibraryState) -> bool {
+    s.manager_running && s.items.len() > 0u64
+}
+
+/// The status dot is lit only when the wallpaper is actually playing.
+pub fn status_dot_on(s: LibraryState) -> bool {
+    s.manager_running && !s.paused
+}
+
+pub fn set_notice(mut s: LibraryState, text: str) {
+    s.notice = text.clone()
+}
+
+pub fn clear_notice(mut s: LibraryState) {
+    s.notice = ""
+}
+
+/// Reflects a manager reply (or no manager) in the window state; returns whether it changed.
+pub fn apply_manager_state(mut s: LibraryState, state: Option<ManagerState>) -> bool {
+    match state {
+        .Some(ms) => {
+            let changed = !s.manager_running || s.paused != ms.paused
+            s.manager_running = true
+            s.paused = ms.paused
+            changed
+        },
+        .None => {
+            let changed = s.manager_running || s.paused
+            s.manager_running = false
+            s.paused = false
+            changed
+        },
+    }
+}
+
+/// Copies saved settings into the window after a save, or after a failure to show the real values.
+pub fn sync_state_settings(mut s: LibraryState, settings: Settings) {
+    s.current = settings.wallpaper.clone()
+    s.monitor = settings.monitor
+    s.muted = settings.muted
+    s.volume = settings.volume
+    s.auto_pause = settings.auto_pause
+}
+
 pub fn volume_label(volume: u32) -> str {
     "${volume}%"
 }
@@ -401,6 +540,9 @@ pub fn active_monitor_button(choice: MonitorChoice, count: u64) -> u64 {
 }
 
 pub fn playing_status(s: LibraryState) -> str {
+    if !s.manager_running {
+        return "Not running"
+    }
     let base = if s.paused { "Paused" } else { "Playing" }
     match s.monitor {
         .All => {
@@ -466,12 +608,29 @@ pub fn double_click(prev_ix: Option<u64>, prev_at_ms: u64, ix: u64, at_ms: u64) 
     at_ms - prev_at_ms <= DOUBLE_CLICK_MS
 }
 
-/// Next item whose thumbnail should be decoded: present pictures and GIFs, never videos.
-pub fn next_thumbnail(s: LibraryState) -> Option<u64> {
+/// Next thumbnail job in priority order: hero and preview first, then visible grid items
+/// (matching the active filter), then hidden items. Missing and failed items are skipped.
+priv fn next_image_job(s: LibraryState, hero_pending: bool, preview_pending: bool) -> Option<ImageJob> {
+    if hero_pending && !s.current.is_empty() {
+        for i in 0..s.items.len() {
+            if same_path(s.items[i].path, s.current) && !s.items[i].missing {
+                return .Some(.Hero(i))
+            }
+        }
+    }
+    if preview_pending && s.selected < s.items.len() && !s.items[s.selected].missing {
+        return .Some(.Preview(s.selected))
+    }
     for i in 0..s.items.len() {
         let it = s.items[i]
-        if !it.missing && it.kind != .Video && it.thumb == .Pending {
-            return .Some(i)
+        if !it.missing && it.thumb == .Pending && filter_matches(s.filter, it.kind) {
+            return .Some(.Thumb(i))
+        }
+    }
+    for i in 0..s.items.len() {
+        let it = s.items[i]
+        if !it.missing && it.thumb == .Pending && !filter_matches(s.filter, it.kind) {
+            return .Some(.Thumb(i))
         }
     }
     .None
@@ -515,7 +674,6 @@ fn remove_index(mut s: LibraryState, ix: u64) -> str {
     }
     if same_path(removed, s.current) {
         s.current = ""
-        s.paused = false
     }
     s.click_ix = .None
     removed
@@ -525,7 +683,6 @@ fn apply_current(mut s: LibraryState, ix: u64) -> Option<LibraryAction> {
     let path: str = s.items[ix].path.clone()
     let changed = !same_path(path, s.current)
     s.current = path.clone()
-    s.paused = false
     if changed {
         .Some(.SetWallpaper { path })
     } else {
@@ -534,8 +691,10 @@ fn apply_current(mut s: LibraryState, ix: u64) -> Option<LibraryAction> {
 }
 
 /// Pure update: changes the window state and returns the side effect to request, if any.
-pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<LibraryAction> {    match move msg {
+pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<LibraryAction> {
+    match move msg {
         .Tick => .None,
+        .Poll => .None,
         .ClickItem { ix, at_ms } => {
             if ix >= s.items.len() {
                 return .None
@@ -558,7 +717,7 @@ pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<Libra
             .None
         },
         .ClickPause => {
-            if s.items.len() == 0u64 {
+            if !s.manager_running || s.items.len() == 0u64 {
                 return .None
             }
             s.paused = !s.paused
@@ -581,15 +740,15 @@ pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<Libra
         .AddFiles => .Some(.AddFiles),
         .SetMonitor(button) => {
             s.monitor = if button == 0u64 { .All } else { .Number(button.to_u32()) }
-            .Some(.SaveOptions)
+            .Some(.ChangeSettings { change: .Monitor(s.monitor) })
         },
         .ToggleSound => {
             s.muted = !s.muted
-            .Some(.SaveOptions)
+            .Some(.ChangeSettings { change: .Muted(s.muted) })
         },
         .ToggleAutoPause => {
             s.auto_pause = !s.auto_pause
-            .Some(.SaveOptions)
+            .Some(.ChangeSettings { change: .AutoPause(s.auto_pause) })
         },
         .Volume(v) => {
             s.volume = clamp_volume(v)
@@ -597,7 +756,7 @@ pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<Libra
         },
         .VolumeCommit(v) => {
             s.volume = clamp_volume(v)
-            .Some(.SaveOptions)
+            .Some(.ChangeSettings { change: .Volume(s.volume) })
         },
     }
 }

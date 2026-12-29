@@ -39,13 +39,15 @@ const GRID_MIN_CELL: f32 = 218.0
 const GRID_THUMB_RATIO: f32 = 104.0 / 203.0
 const HERO_RATIO: f32 = 236.0 / 684.0
 
-// Uploaded picture sizes in logical pixels; drawn boxes keep these aspects.
-const HERO_PX_W: u32 = 684u32
-const HERO_PX_H: u32 = 236u32
-const PREVIEW_PX_W: u32 = 252u32
-const PREVIEW_PX_H: u32 = 96u32
-const THUMB_PX_W: u32 = 203u32
-const THUMB_PX_H: u32 = 104u32
+// Uploaded picture logical dimensions; draw boxes keep these aspects except the hero,
+// which follows the capped box. Pixel sizes multiply by the window scale (capped).
+const HERO_MAX_H: f32 = 280.0
+const PREVIEW_LOGICAL_W: f32 = 252.0
+const PREVIEW_LOGICAL_H: f32 = 96.0
+const THUMB_LOGICAL_W: f32 = 203.0
+const THUMB_LOGICAL_H: f32 = 104.0
+const MAX_UPLOAD_SCALE: f32 = 3.0
+const MAX_UPLOAD_DIM: f32 = 1024.0
 
 priv fn pal(rgb: u32) -> ui.Color {
     ui.Color.from_rgb(rgb, 1.0)
@@ -55,14 +57,7 @@ priv fn pal_a(rgb: u32, alpha: f32) -> ui.Color {
     ui.Color.from_rgb(rgb, alpha)
 }
 
-@derive(Copy, Eq)
-enum ImageJob {
-    Hero(u64)
-    Preview(u64)
-    Thumb(u64)
-}
-
-/// Window state plus uploaded images and pending requested actions.
+/// Window state plus uploaded images, background work and pending requested actions.
 pub struct LibraryApp {
     pub state: LibraryState = LibraryState {}
     pub thumbs: Vec<ui.ImageId> = []
@@ -76,6 +71,16 @@ pub struct LibraryApp {
     pub actions: Vec<LibraryAction> = []
     pub window_w: f32 = WIN_W
     pub window_h: f32 = WIN_H
+    pub scale: f32 = 1.0
+    pub upload_scale: f32 = 0.0
+    pub hero_box_w: f32 = 0.0
+    pub hero_box_h: f32 = 0.0
+    pub worker_active: bool = false
+    pub worker_id: u64 = 0u64
+    pub worker_target: Option<ImageJob> = .None
+    pub worker_path: str = ""
+    pub next_worker_id: u64 = 1u64
+    pub poll_needed: bool = true
 }
 
 fn same_target(a: str, b: str) -> bool {
@@ -119,10 +124,7 @@ fn hero_job_pending(app: LibraryApp) -> bool {
         return false
     }
     match current_index(app) {
-        .Some(ix) => {
-            let it = app.state.items[ix]
-            !it.missing && it.kind != .Video
-        },
+        .Some(ix) => !app.state.items[ix].missing,
         .None => false,
     }
 }
@@ -131,27 +133,18 @@ fn preview_job_pending(app: LibraryApp) -> bool {
     if app.preview_state != .Pending || app.state.selected >= app.state.items.len() {
         return false
     }
-    let it = app.state.items[app.state.selected]
-    !it.missing && it.kind != .Video
+    !app.state.items[app.state.selected].missing
 }
 
 fn next_job(app: LibraryApp) -> Option<ImageJob> {
-    if hero_job_pending(app) {
-        if current_index(app) is .Some(ix) {
-            return .Some(.Hero(ix))
-        }
+    if app.worker_active {
+        return .None
     }
-    if preview_job_pending(app) {
-        return .Some(.Preview(app.state.selected))
-    }
-    match next_thumbnail(app.state) {
-        .Some(ix) => .Some(.Thumb(ix)),
-        .None => .None,
-    }
+    next_image_job(app.state, hero_job_pending(app), preview_job_pending(app))
 }
 
 fn app_has_pending(app: LibraryApp) -> bool {
-    next_job(app) is .Some(_)
+    app.worker_active || next_job(app) is .Some(_)
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +180,132 @@ priv fn load_scaled(path: str, dst_w: u32, dst_h: u32) -> Option<ScaledImage> ne
     })
 }
 
-fn reconcile_images(mut app: LibraryApp, mut sh: ui.Window) needs { ui.WindowHost } {
+pub fn main_width_for(win_w: f32) -> f32 {
+    let w = win_w - RAIL_W - PAD_L - PAD_R - PAGE_GAP - SIDE_W
+    if w > 80.0 { w } else { 80.0 }
+}
+
+/// Hero height follows the main width but is capped so a wide window shows more library.
+pub fn hero_height(main_w: f32) -> f32 {
+    let h = main_w * HERO_RATIO
+    if h > HERO_MAX_H { HERO_MAX_H } else if h < 0.0 { 0.0 } else { h }
+}
+
+/// Pixel target for an uploaded picture at the window's backing scale, capped by scale
+/// and by a 1024 px longest side so absurd DPI cannot allocate huge textures.
+pub fn scaled_size(logical_w: f32, logical_h: f32, scale: f32) -> (u32, u32) {
+    let sc = if !std.f32.is_finite(scale) || scale < 1.0 { 1.0 } else if scale > MAX_UPLOAD_SCALE { MAX_UPLOAD_SCALE } else { scale }
+    let lw = if std.f32.is_finite(logical_w) && logical_w > 0.0 { logical_w } else { 1.0 }
+    let lh = if std.f32.is_finite(logical_h) && logical_h > 0.0 { logical_h } else { 1.0 }
+    let w = std.f32.round(lw * sc)
+    let h = std.f32.round(lh * sc)
+    if w < 1.0 { w = 1.0 }
+    if h < 1.0 { h = 1.0 }
+    let mx = if w > h { w } else { h }
+    if mx > MAX_UPLOAD_DIM {
+        let k = MAX_UPLOAD_DIM / mx
+        w = std.f32.round(w * k)
+        h = std.f32.round(h * k)
+        if w < 1.0 { w = 1.0 }
+        if h < 1.0 { h = 1.0 }
+    }
+    (w.to_u32(), h.to_u32())
+}
+
+fn job_index(job: ImageJob) -> u64 {
+    match job {
+        .Hero(ix) => ix,
+        .Preview(ix) => ix,
+        .Thumb(ix) => ix,
+    }
+}
+
+fn job_logical_dims(app: LibraryApp, job: ImageJob) -> Option<(f32, f32)> {
+    match job {
+        .Hero(_) => {
+            if app.hero_box_w > 0.0 && app.hero_box_h > 0.0 { .Some((app.hero_box_w, app.hero_box_h)) } else { .None }
+        },
+        .Preview(_) => .Some((PREVIEW_LOGICAL_W, PREVIEW_LOGICAL_H)),
+        .Thumb(_) => .Some((THUMB_LOGICAL_W, THUMB_LOGICAL_H)),
+    }
+}
+
+fn job_scaled_dims(app: LibraryApp, job: ImageJob) -> Option<(u32, u32)> {
+    let (lw, lh) = match job_logical_dims(app, job) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    .Some(scaled_size(lw, lh, app.scale))
+}
+
+fn mark_job_failed(mut app: LibraryApp, job: ImageJob) {
+    match job {
+        .Hero(_) => app.hero_state = .Failed,
+        .Preview(_) => app.preview_state = .Failed,
+        .Thumb(ix) => set_item_thumb(mut app.state, ix, .Failed, 0u32, 0u32),
+    }
+}
+
+fn mark_job_loaded(mut app: LibraryApp, job: ImageJob, id: ui.ImageId, src_w: u32, src_h: u32) {
+    match job {
+        .Hero(_) => {
+            app.hero = id
+            app.hero_state = .Loaded
+        },
+        .Preview(_) => {
+            app.preview = id
+            app.preview_state = .Loaded
+        },
+        .Thumb(ix) => {
+            if ix < app.thumbs.len() {
+                app.thumbs[ix] = id
+            }
+            set_item_thumb(mut app.state, ix, .Loaded, src_w, src_h)
+        },
+    }
+}
+
+fn reconcile_images(mut app: LibraryApp, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let changed = false
+    let mw = main_width_for(app.window_w)
+    let hh = hero_height(mw)
+    if app.hero_box_w != mw || app.hero_box_h != hh {
+        if !app.hero.is_none() {
+            sh.release_image(app.hero)
+        }
+        app.hero = ui.ImageId.none()
+        app.hero_state = .Pending
+        app.hero_box_w = mw
+        app.hero_box_h = hh
+        changed = true
+    }
+    let sc = if app.scale > 0.0 && std.f32.is_finite(app.scale) { app.scale } else { 1.0 }
+    if app.upload_scale != sc {
+        for i in 0..app.thumbs.len() {
+            let id = app.thumbs[i]
+            if !id.is_none() {
+                sh.release_image(id)
+            }
+            app.thumbs[i] = ui.ImageId.none()
+        }
+        if !app.hero.is_none() {
+            sh.release_image(app.hero)
+        }
+        app.hero = ui.ImageId.none()
+        app.hero_state = .Pending
+        if !app.preview.is_none() {
+            sh.release_image(app.preview)
+        }
+        app.preview = ui.ImageId.none()
+        app.preview_state = .Pending
+        for i in 0..app.state.items.len() {
+            app.state.items[i].thumb = .Pending
+            app.state.items[i].width = 0u32
+            app.state.items[i].height = 0u32
+        }
+        app.upload_scale = sc
+        changed = true
+    }
     let n = app.state.items.len()
     if app.thumbs.len() != n || app.thumb_paths.len() != n {
         let new_ids: Vec<ui.ImageId> = []
@@ -215,6 +333,7 @@ fn reconcile_images(mut app: LibraryApp, mut sh: ui.Window) needs { ui.WindowHos
         }
         app.thumbs = move new_ids
         app.thumb_paths = move new_paths
+        changed = true
     }
     let cur = app.state.current.clone()
     if !same_target(cur, app.hero_path) {
@@ -224,6 +343,7 @@ fn reconcile_images(mut app: LibraryApp, mut sh: ui.Window) needs { ui.WindowHos
         app.hero = ui.ImageId.none()
         app.hero_path = cur
         app.hero_state = .Pending
+        changed = true
     }
     let sel = selected_path(app)
     if !same_target(sel, app.preview_path) {
@@ -233,101 +353,281 @@ fn reconcile_images(mut app: LibraryApp, mut sh: ui.Window) needs { ui.WindowHos
         app.preview = ui.ImageId.none()
         app.preview_path = sel
         app.preview_state = .Pending
+        changed = true
+    }
+    changed
+}
+
+fn sync_layout_metrics(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp) needs { ui.WindowHost } {
+    match r.window(ui.app.MAIN) {
+        .Some(info) => {
+            if info.w > 200.0 {
+                app.window_w = info.w
+            }
+            if info.h > 100.0 {
+                app.window_h = info.h
+            }
+            app.scale = if info.scale > 0.0 && std.f32.is_finite(info.scale) { info.scale } else { 1.0 }
+        },
+        .None => {},
     }
 }
 
-/// Decodes and uploads at most one pending image; returns whether anything changed.
-fn step_images(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp) -> bool needs { std.sys.Fs, ui.WindowHost } {
+/// Decodes and uploads at most one pending image, or submits a video job to the worker.
+fn step_images(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp) -> bool needs { std.sys.Fs, ui.WindowHost, LibraryHost } {
     let job = match next_job(app) {
         .Some(j) => j,
         .None => return false,
     }
-    match job {
-        .Hero(ix) => {
-            let path: str = app.state.items[ix].path.clone()
-            match load_scaled(path, HERO_PX_W, HERO_PX_H) {
-                .Some(sc) => {
-                    let id = ui.ImageId.none()
-                    r.with_window(ui.app.MAIN, |mut sh| {
-                        id = sh.upload_image(sc.pixels.view_of(), sc.dst_w.to_u64(), sc.dst_h.to_u64())
-                    })
-                    if id.is_none() {
-                        app.hero_state = .Failed
-                        return false
-                    }
-                    app.hero = id
-                    app.hero_state = .Loaded
-                    true
-                },
-                .None => {
-                    app.hero_state = .Failed
-                    false
-                },
+    let ix = job_index(job)
+    if ix >= app.state.items.len() {
+        return false
+    }
+    let path: str = app.state.items[ix].path.clone()
+    let kind = app.state.items[ix].kind
+    let dims = match job_scaled_dims(app, job) {
+        .Some(d) => d,
+        .None => return false,
+    }
+    if kind == .Video {
+        let wid = app.next_worker_id
+        app.next_worker_id += 1u64
+        let path_bytes = std.bytes.of_str(path)
+        let ok = LibraryHost.thumb_worker_submit(wid, path_bytes.view_of(), dims.0, dims.1) != 0
+        if !ok {
+            mark_job_failed(mut app, job)
+            return true
+        }
+        app.worker_active = true
+        app.worker_id = wid
+        app.worker_target = .Some(job)
+        app.worker_path = path
+        return false
+    }
+    match load_scaled(path, dims.0, dims.1) {
+        .Some(sc) => {
+            let id = ui.ImageId.none()
+            r.with_window(ui.app.MAIN, |mut sh| {
+                id = sh.upload_image(sc.pixels.view_of(), sc.dst_w.to_u64(), sc.dst_h.to_u64())
+            })
+            if id.is_none() {
+                mark_job_failed(mut app, job)
+                return true
             }
+            mark_job_loaded(mut app, job, id, sc.src_w, sc.src_h)
+            true
         },
-        .Preview(ix) => {
-            let path: str = app.state.items[ix].path.clone()
-            match load_scaled(path, PREVIEW_PX_W, PREVIEW_PX_H) {
-                .Some(sc) => {
-                    let id = ui.ImageId.none()
-                    r.with_window(ui.app.MAIN, |mut sh| {
-                        id = sh.upload_image(sc.pixels.view_of(), sc.dst_w.to_u64(), sc.dst_h.to_u64())
-                    })
-                    if id.is_none() {
-                        app.preview_state = .Failed
-                        return false
-                    }
-                    app.preview = id
-                    app.preview_state = .Loaded
-                    true
-                },
-                .None => {
-                    app.preview_state = .Failed
-                    false
-                },
-            }
-        },
-        .Thumb(ix) => {
-            let path: str = app.state.items[ix].path.clone()
-            match load_scaled(path, THUMB_PX_W, THUMB_PX_H) {
-                .Some(sc) => {
-                    let id = ui.ImageId.none()
-                    r.with_window(ui.app.MAIN, |mut sh| {
-                        id = sh.upload_image(sc.pixels.view_of(), sc.dst_w.to_u64(), sc.dst_h.to_u64())
-                    })
-                    if id.is_none() {
-                        set_item_thumb(mut app.state, ix, .Failed, 0u32, 0u32)
-                        return false
-                    }
-                    if ix < app.thumbs.len() {
-                        app.thumbs[ix] = id
-                    }
-                    set_item_thumb(mut app.state, ix, .Loaded, sc.src_w, sc.src_h)
-                    true
-                },
-                .None => {
-                    set_item_thumb(mut app.state, ix, .Failed, 0u32, 0u32)
-                    false
-                },
-            }
+        .None => {
+            mark_job_failed(mut app, job)
+            true
         },
     }
 }
 
-fn handle_action(act: LibraryAction, lib_path: str) needs { std.sys.Fs } {
-    match act {
-        .RemoveItem { path } => {
-            if lib_path.is_empty() {
-                return
-            }
-            let loaded = load_library_at(lib_path)
-            let lib = loaded.library
-            let removed = library_remove(mut lib, path)
-            if removed {
-                let _ = save_library_at(lib_path, lib)
-            }
+fn worker_target_valid(app: LibraryApp, target: ImageJob, path: str, rw: u32, rh: u32) -> bool {
+    let dims = match job_scaled_dims(app, target) {
+        .Some(d) => d,
+        .None => return false,
+    }
+    if dims.0 != rw || dims.1 != rh {
+        return false
+    }
+    match target {
+        .Thumb(ix) => {
+            ix < app.state.items.len() && same_path(app.state.items[ix].path, path) &&
+                !app.state.items[ix].missing && app.state.items[ix].thumb == .Pending
         },
-        _ => {},
+        .Hero(_) => {
+            same_target(app.state.current, app.hero_path) && app.hero_state == .Pending &&
+                match current_index(app) {
+                    .Some(cix) => same_path(app.state.items[cix].path, path),
+                    .None => false,
+                }
+        },
+        .Preview(_) => {
+            same_path(selected_path(app), path) && same_target(selected_path(app), app.preview_path) &&
+                app.preview_state == .Pending
+        },
+    }
+}
+
+fn poll_worker(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp) -> bool needs { ui.WindowHost, LibraryHost } {
+    if !app.worker_active {
+        return false
+    }
+    let id: u64 = 0u64
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let ok: i32 = 0i32
+    if LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 0 {
+        return false
+    }
+    let target = match app.worker_target {
+        .Some(t) => t,
+        .None => {
+            LibraryHost.thumb_worker_clear()
+            app.worker_active = false
+            return false
+        },
+    }
+    let path = app.worker_path.clone()
+    let valid = id == app.worker_id && worker_target_valid(app, target, path, w, h)
+    let changed = false
+    if valid {
+        if ok != 0 {
+            let need = w.to_u64() * h.to_u64() * 4u64
+            if need > 0u64 && need <= MAX_PIXELS {
+                let px: Vec<u8> = std.Vec.filled(need, 0u8)
+                if LibraryHost.thumb_worker_copy(mut px.view_of_mut()) == 0 {
+                    let img_id = ui.ImageId.none()
+                    r.with_window(ui.app.MAIN, |mut sh| {
+                        img_id = sh.upload_image(px.view_of(), w.to_u64(), h.to_u64())
+                    })
+                    if img_id.is_none() {
+                        mark_job_failed(mut app, target)
+                    } else {
+                        mark_job_loaded(mut app, target, img_id, 0u32, 0u32)
+                    }
+                    changed = true
+                } else {
+                    mark_job_failed(mut app, target)
+                    changed = true
+                }
+            } else {
+                mark_job_failed(mut app, target)
+                changed = true
+            }
+        } else {
+            mark_job_failed(mut app, target)
+            changed = true
+        }
+    }
+    LibraryHost.thumb_worker_clear()
+    app.worker_active = false
+    app.worker_target = .None
+    app.worker_path = ""
+    changed
+}
+
+fn refresh_manager_status(mut app: LibraryApp) -> bool needs { ManagerHost } {
+    let hwnd = ManagerHost.find_window()
+    let state_opt: Option<ManagerState> = .None
+    if hwnd != 0u64 {
+        let reply = ManagerHost.send_state(hwnd, manager_request_wparam(.Query), 500u32)
+        if reply >= 0i64 {
+            state_opt = parse_manager_state_reply(reply.to_u64())
+        }
+    }
+    apply_manager_state(mut app.state, state_opt)
+}
+
+fn sync_from_disk_settings(mut app: LibraryApp, settings_path: str) needs { std.sys.Fs } {
+    let loaded = load_settings_at(settings_path)
+    sync_state_settings(mut app.state, loaded.settings)
+}
+
+fn handle_settings_action(mut app: LibraryApp, move change: SettingsChange, settings_path: str) -> bool needs { std.sys.Fs, ManagerHost, SettingsLock } {
+    match settings_update_at(settings_path, move change) {
+        .Ok(out) => {
+            let changed = out.changed
+            sync_state_settings(mut app.state, out.settings)
+            clear_notice(mut app.state)
+            if changed {
+                let _ = ManagerHost.notify_running()
+            }
+            app.poll_needed = true
+            true
+        },
+        .Err(err) => {
+            set_notice(mut app.state, settings_update_error_text(err))
+            sync_from_disk_settings(mut app, settings_path)
+            app.poll_needed = true
+            true
+        },
+    }
+}
+
+fn handle_add_files(mut app: LibraryApp, mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, lib_path: str) -> bool needs { std.sys.Fs, ui.WindowHost, LibraryHost } {
+    let hwnd: u64 = 0u64
+    let _ = r.with_window(ui.app.MAIN, |mut sh| {
+        hwnd = sh.host_handle()
+    })
+    let picked = match pick_files(hwnd) {
+        .Ok(paths) => paths,
+        .Err(msg) => {
+            set_notice(mut app.state, msg)
+            return true
+        },
+    }
+    if picked.len() == 0u64 {
+        return false
+    }
+    let lib = Library { items: [] }
+    for i in 0..app.state.items.len() {
+        lib.items.push(app.state.items[i].path.clone())
+    }
+    let outcome = add_files_to_library(mut lib, picked.view_of())
+    let summary = outcome.summary
+    let added = move outcome.added
+    let first_ix: Option<u64> = .None
+    for i in 0..added.len() {
+        let item = new_library_item(added[i])
+        app.state.items.push(move item)
+        if first_ix is .None {
+            first_ix = .Some(app.state.items.len() - 1u64)
+        }
+    }
+    if first_ix is .Some(ix) {
+        app.state.selected = ix
+        app.state.click_ix = .None
+    }
+    if !lib_path.is_empty() {
+        let save_lib = Library { items: [] }
+        for i in 0..app.state.items.len() {
+            save_lib.items.push(app.state.items[i].path.clone())
+        }
+        match save_library_at(lib_path, save_lib) {
+            .Ok(_) => {},
+            .Err(_) => {
+                set_notice(mut app.state, "Could not save library.")
+                return true
+            },
+        }
+    }
+    let issue = summary.duplicates > 0u64 || summary.rejected > 0u64 || summary.full > 0u64 || summary.accepted == 0u64
+    if issue {
+        set_notice(mut app.state, add_files_summary_text(summary))
+    } else {
+        clear_notice(mut app.state)
+    }
+    true
+}
+
+fn handle_action(mut app: LibraryApp, mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, move act: LibraryAction, lib_path: str, settings_path: str) -> bool needs { std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } {
+    match move act {
+        .RemoveItem { path } => {
+            if !lib_path.is_empty() {
+                let loaded = load_library_at(lib_path)
+                let lib = loaded.library
+                let removed = library_remove(mut lib, path)
+                if removed {
+                    let _ = save_library_at(lib_path, lib)
+                }
+            }
+            false
+        },
+        .AddFiles => handle_add_files(mut app, mut r, lib_path),
+        .SetPaused { paused } => {
+            let hwnd = ManagerHost.find_window()
+            if hwnd != 0u64 {
+                let req: ManagerRequest = if paused { ManagerRequest.Pause } else { ManagerRequest.Resume }
+                let _ = ManagerHost.send_state(hwnd, manager_request_wparam(req), 500u32)
+            }
+            app.poll_needed = true
+            false
+        },
+        .SetWallpaper { path } => handle_settings_action(mut app, .Wallpaper(path), settings_path),
+        .ChangeSettings { change } => handle_settings_action(mut app, move change, settings_path),
     }
 }
 
@@ -339,34 +639,58 @@ pub fn library_shell(app: LibraryApp, mut sh: ui.app.Shell<ui.app.Main, LibraryM
         }
     }
     sh.window_with(ui.app.MAIN, "frame-blood", spec)
+    sh.every("poll", std.time.millis(1000), .Poll)
     if app_has_pending(app) {
         sh.every("thumb_tick", std.time.millis(16), .Tick)
     }
 }
 
 pub fn library_on(mut app: LibraryApp, move msg: LibraryMsg, mut _cmds: ui.Cmds<LibraryMsg>) {
+    if msg is .Poll {
+        app.poll_needed = true
+    }
     if library_update(mut app.state, move msg) is .Some(action) {
         app.actions.push(action)
     }
 }
 
-fn library_after_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp, lib_path: str) needs { std.sys.Fs, ui.WindowHost } {
+fn library_after_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp, lib_path: str, settings_path: str) needs { std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } {
+    sync_layout_metrics(mut r, mut app)
+    let changed = false
     while app.actions.len() > 0u64 {
         let act = app.actions.pop() catch {
             std.NotFound {} => break
         }
-        handle_action(act, lib_path)
+        if handle_action(mut app, mut r, move act, lib_path, settings_path) {
+            changed = true
+        }
     }
+    let reconciled = false
     r.with_window(ui.app.MAIN, |mut sh| {
-        reconcile_images(mut app, mut sh)
+        reconciled = reconcile_images(mut app, mut sh)
     })
+    if reconciled {
+        changed = true
+    }
+    if poll_worker(mut r, mut app) {
+        changed = true
+    }
     if step_images(mut r, mut app) {
+        changed = true
+    }
+    if app.poll_needed {
+        app.poll_needed = false
+        if refresh_manager_status(mut app) {
+            changed = true
+        }
+    }
+    if changed {
         r.invalidate(ui.app.MAIN)
     }
 }
 
-/// Runs one desktop turn plus pending image work. Returns false when the window closes.
-pub fn library_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp, lib_path: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
+/// Runs one desktop turn plus pending image and manager work. Returns false when closed.
+pub fn library_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp, lib_path: str, settings_path: str) -> bool needs { std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } {
     app.state.now_ms = std.perf.now_ns() / 1_000_000u64
     if !r.next(
         mut app,
@@ -376,18 +700,20 @@ pub fn library_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: Libr
     ) {
         return false
     }
-    library_after_turn(mut r, mut app, lib_path)
+    library_after_turn(mut r, mut app, lib_path, settings_path)
     true
 }
 
-pub fn run_library_loop(move app: LibraryApp, lib_path: str) -> u8 needs { ui.WindowHost, std.sys.Fs } {
+pub fn run_library_loop(move app: LibraryApp, lib_path: str, settings_path: str) -> u8 needs { ui.WindowHost, std.sys.Fs, ManagerHost, SettingsLock, LibraryHost } {
+    let _ = LibraryHost.thumb_worker_start()
+    defer LibraryHost.thumb_worker_stop()
     let r = ui.app.Runner.open<ui.app.Main, LibraryMsg>()
     defer r.close()
     r.font(ui.FACE_USER, "Segoe UI", 0u8)
     r.font(ui.FACE_USER + 1u8, "Segoe UI", 2u8)
     let run_app = move app
     let first = true
-    while library_turn(mut r, mut run_app, lib_path) {
+    while library_turn(mut r, mut run_app, lib_path, settings_path) {
         if first {
             first = false
             if !r.is_open(ui.app.MAIN) {
@@ -401,7 +727,10 @@ pub fn run_library_loop(move app: LibraryApp, lib_path: str) -> u8 needs { ui.Wi
     0u8
 }
 
-pub fn run_library() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ui.WindowHost } fails { std.sys.IoError } {
+pub fn run_library() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } fails { std.sys.IoError } {
+    if LibraryHost.focus_existing() != 0 {
+        return 0u8
+    }
     let settings_path = match settings_file_path() {
         .Some(p) => p,
         .None => {
@@ -420,9 +749,8 @@ pub fn run_library() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ui.Wi
     let loaded_lib = load_library_at(lib_path)
     let state = library_state_from(loaded_lib.library, loaded_settings.settings)
     let app = library_app(move state)
-    run_library_loop(move app, lib_path)
+    run_library_loop(move app, lib_path, settings_path)
 }
-
 // ---------------------------------------------------------------------------
 // Small drawing helpers
 
@@ -617,24 +945,52 @@ fn logo_mark<Msg>(mut v: ui.View<Msg>, size: f32, plate: ui.Color, drop: ui.Colo
     let s = size
     let k = size / 34.0
     let plate_st = v.style(ui.Style { bg: .Some(plate), radius: 11.0 * k })
+    // Unit circle samples for the rounded bottom of the approved drop path:
+    // M17 7 C20.9 11.5 23 14.5 23 17.6 A6 6 0 0 1 11 17.6 C11 14.5 13.1 11.5 17 7 Z
+    let cos_tab: [f32; 11] = [1.0, 0.9511, 0.8090, 0.5878, 0.3090, 0.0, -0.3090, -0.5878, -0.8090, -0.9511, -1.0]
+    let sin_tab: [f32; 11] = [0.0, 0.3090, 0.5878, 0.8090, 0.9511, 1.0, 0.9511, 0.8090, 0.5878, 0.3090, 0.0]
     v.stack("logo_mark", ui.Box { w: .Fixed { pt: s }, h: .Fixed { pt: s } }) { mut v =>
         v.col("logo_plate", ui.Box { w: .Fixed { pt: s }, h: .Fixed { pt: s }, style: plate_st }) { mut _v => }
-        v.canvas("logo_tip", ui.Size { w: s, h: s }) { mut c, _ =>
-            c.tri_solid(
-                ui.canvas.Pt.new(17.0 * k, 6.5 * k),
-                ui.canvas.Pt.new(9.6 * k, 20.4 * k),
-                ui.canvas.Pt.new(24.4 * k, 20.4 * k),
-                drop,
-                0u32,
-            )
+        v.canvas("logo_drop", ui.Size { w: s, h: s }) { mut c, _ =>
+            let pts: Vec<ui.canvas.Pt> = []
+            pts.push(ui.canvas.Pt.new(17.0 * k, 7.0 * k))
+            // Right cubic from the tip to the right side of the circle.
+            for i in 1..=8u64 {
+                let t = i.to_f32() / 8.0
+                let u = 1.0 - t
+                let w0 = u * u * u
+                let w1 = 3.0 * u * u * t
+                let w2 = 3.0 * u * t * t
+                let w3 = t * t * t
+                let x = (w0 * 17.0 + w1 * 20.9 + w2 * 23.0 + w3 * 23.0) * k
+                let y = (w0 * 7.0 + w1 * 11.5 + w2 * 14.5 + w3 * 17.6) * k
+                pts.push(ui.canvas.Pt.new(x, y))
+            }
+            // Bottom arc, right to left around the 6-radius circle.
+            for i in 1..=10u64 {
+                let x = (17.0 + 6.0 * cos_tab[i]) * k
+                let y = (17.6 + 6.0 * sin_tab[i]) * k
+                pts.push(ui.canvas.Pt.new(x, y))
+            }
+            // Left cubic back toward the tip (endpoint is already points[0]).
+            for i in 1..=7u64 {
+                let t = i.to_f32() / 8.0
+                let u = 1.0 - t
+                let w0 = u * u * u
+                let w1 = 3.0 * u * u * t
+                let w2 = 3.0 * u * t * t
+                let w3 = t * t * t
+                let x = (w0 * 11.0 + w1 * 11.0 + w2 * 13.1 + w3 * 17.0) * k
+                let y = (w0 * 17.6 + w1 * 14.5 + w2 * 11.5 + w3 * 7.0) * k
+                pts.push(ui.canvas.Pt.new(x, y))
+            }
+            let center = ui.canvas.Pt.new(17.0 * k, 15.8 * k)
+            for i in 0..pts.len() {
+                let a = pts[i]
+                let b = pts[(i + 1u64) % pts.len()]
+                c.tri_solid(center, a, b, drop, 0u32)
+            }
         }
-        v.row("logo_round", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style {
-            pad: ui.Insets { left: 10.5 * k, top: 15.0 * k, right: 10.5 * k, bottom: 5.5 * k }
-        }) }, |mut v| {
-            v.col("logo_drop", ui.Box { w: .Fixed { pt: 13.0 * k }, h: .Fixed { pt: 13.5 * k }, style: v.style(ui.Style {
-                corners: .Circle, bg: .Some(drop)
-            }) }) { mut _v => }
-        })
     }
 }
 
@@ -763,7 +1119,8 @@ fn volume_slider(mut v: ui.View<LibraryMsg>, key: str, value: u32, muted: bool) 
 
 fn draw_rail(s: LibraryState, mut v: ui.View<LibraryMsg>) {
     let rail_st = v.style(ui.Style { bg: .Some(pal(PAL_RED)) })
-    v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fill, gap: 10.0, align: .End, style: rail_st }) { mut v =>
+    let rail_pad = ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 18.0 }
+    v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fill, gap: 10.0, align: .End, pad: rail_pad, style: rail_st }) { mut v =>
         let logorow_st = v.style(ui.Style {
             pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 26.0 }
         })
@@ -829,7 +1186,7 @@ fn draw_hero(app: LibraryApp, main_w: f32, hero_h: f32, mut v: ui.View<LibraryMs
             v.image("hero_img", ui.Size { w: main_w, h: hero_h }, app.hero)
             // No color filter in ui: paused dims the wallpaper with a translucent ground overlay.
             if s.paused {
-                let dim_st = v.style(ui.Style { bg: .Some(pal_a(0x000000u32, 0.38)) })
+                let dim_st = v.style(ui.Style { bg: .Some(pal_a(0x000000u32, 0.5)) })
                 v.col("hero_dim", ui.Box { w: .Fill, h: .Fill, style: dim_st }, |mut _dv| {})
             }
         } else if has_cur && cur_missing {
@@ -861,7 +1218,7 @@ fn draw_hero(app: LibraryApp, main_w: f32, hero_h: f32, mut v: ui.View<LibraryMs
                         let shown = fit_text(mut v, cur_name, name_font, max_name)
                         v.text("hero_name", shown, v.style(ui.Style { color: .Some(pal(PAL_INK)), font: name_font }))
                         v.row("hero_state", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                            let dot_rgb = if s.paused { PAL_PAUSED_DOT } else { PAL_RED_LIGHT }
+                            let dot_rgb = if status_dot_on(s) { PAL_RED_LIGHT } else { PAL_PAUSED_DOT }
                             v.col("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style {
                                 corners: .Circle, bg: .Some(pal(dot_rgb))
                             }) }) { mut _v => }
@@ -871,24 +1228,30 @@ fn draw_hero(app: LibraryApp, main_w: f32, hero_h: f32, mut v: ui.View<LibraryMs
                         }
                     }
                 }
+                let pause_ok = pause_enabled(s)
+                let pause_bg = if pause_ok { PAL_RED } else { PAL_SOFT }
+                let pause_hover = if pause_ok { PAL_RAIL_HOVER } else { PAL_QUIET_HOVER }
                 let pause_st = v.style(ui.Style {
-                    bg: .Some(pal(PAL_RED))
-                    hover_bg: .Some(pal(PAL_RAIL_HOVER))
-                    pressed_bg: .Some(pal(PAL_RAIL_HOVER))
-                    color: .Some(pal(PAL_INK))
+                    bg: .Some(pal(pause_bg))
+                    hover_bg: .Some(pal(pause_hover))
+                    pressed_bg: .Some(pal(pause_hover))
+                    color: .Some(pal(if pause_ok { PAL_INK } else { PAL_MUTED }))
                     corners: .Capsule
                 })
                 let pause_pad = v.style(ui.Style {
                     pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: 0.0 }
                 })
-                click_row(mut v, "pause", pause_label(s), ui.Box { w: .Hug, h: .Fixed { pt: 42.0 }, align: .Center, gap: 9.0, style: pause_st }, 0u8, has_cur, .ClickPause, |mut v| {
+                let pause_ink = pal(if pause_ok { PAL_WHITE } else { PAL_MUTED })
+                click_row(mut v, "pause", pause_label(s), ui.Box { w: .Hug, h: .Fixed { pt: 42.0 }, align: .Center, gap: 9.0, style: pause_st }, 0u8, pause_ok, .ClickPause, |mut v| {
                     v.row("pause_pad", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 9.0, style: pause_pad }, |mut v| {
                         if s.paused {
-                            icon_play(mut v, pal(PAL_WHITE))
+                            icon_play(mut v, pause_ink)
                         } else {
-                            icon_pause(mut v, pal(PAL_WHITE))
+                            icon_pause(mut v, pause_ink)
                         }
-                        v.text("pause_txt", pause_label(s), v.style(ui.Style { color: .Some(pal(PAL_INK)), font: font_semi_pt(14.0) }))
+                        v.text("pause_txt", pause_label(s), v.style(ui.Style {
+                            color: .Some(pal(if pause_ok { PAL_INK } else { PAL_MUTED })), font: font_semi_pt(14.0)
+                        }))
                     })
                 })
             }
@@ -930,7 +1293,11 @@ fn draw_grid_item(app: LibraryApp, ix: u64, cell_w: f32, s: LibraryState, mut v:
                 v.image("thumb_img", ui.Size { w: thumb_w, h: thumb_h }, app.thumbs[ix])
             } else if it.thumb == .Failed {
                 v.row("ph_broken", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut rv| {
-                    icon_picture(mut rv, pal(PAL_RED_LIGHT))
+                    if it.kind == .Video {
+                        icon_play(mut rv, pal(PAL_RED_LIGHT))
+                    } else {
+                        icon_picture(mut rv, pal(PAL_RED_LIGHT))
+                    }
                 })
             } else {
                 v.row("ph_media", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut rv| {
@@ -1154,6 +1521,28 @@ fn draw_side(app: LibraryApp, mut v: ui.View<LibraryMsg>) {
     }
 }
 
+fn draw_notice(notice: str, main_w: f32, mut v: ui.View<LibraryMsg>) {
+    let wrap_pad = v.style(ui.Style {
+        pad: ui.Insets { left: PAD_L, top: 14.0, right: PAD_R, bottom: 0.0 }
+    })
+    v.col("notice_wrap", ui.Box { w: .Fill, h: .Hug, style: wrap_pad }) { mut v =>
+        let notice_st = v.style(ui.Style {
+            bg: .Some(pal(PAL_RED_DIM))
+            radius: 14.0
+            pad: ui.Insets { left: 14.0, top: 0.0, right: 16.0, bottom: 0.0 }
+        })
+        v.row("notice", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 10.0, style: notice_st }) { mut v =>
+            icon_warning(mut v, pal(PAL_RED_LIGHT))
+            let text_font = font_reg_pt(14.0)
+            let max_w = if main_w > 80.0 { main_w - 40.0 } else { 200.0 }
+            let shown = fit_text(mut v, notice, text_font, max_w)
+            v.text("notice_txt", shown, v.style(ui.Style {
+                color: .Some(pal(PAL_INK)), font: text_font
+            }))
+        }
+    }
+}
+
 fn draw_empty(mut v: ui.View<LibraryMsg>) {
     let page_st = v.style(ui.Style {
         pad: ui.Insets { left: PAD_L, top: PAD_T, right: PAD_R, bottom: PAD_B }
@@ -1162,14 +1551,24 @@ fn draw_empty(mut v: ui.View<LibraryMsg>) {
         let empty_st = v.style(ui.Style { bg: .Some(pal(PAL_CARD)), radius: 22.0 })
         v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0, style: empty_st }) { mut v =>
             logo_mark(mut v, 92.0, pal(PAL_RED_DIM), pal(PAL_RED_LIGHT))
-            v.text("empty_title", "Bring your desktop to life", v.style(ui.Style {
-                color: .Some(pal(PAL_INK))
-                font: ui.Font.aligned(22.0, ui.FACE_USER + 1u8, ui.TextAlign.Center)
-            }))
-            v.text_box("empty_p", "Add a video, a GIF or a picture to get started. Your files stay where they are.", .Fixed { pt: 330.0 }, .Hug, v.style(ui.Style {
-                color: .Some(pal(PAL_MUTED))
-                font: ui.Font.aligned(14.0, ui.FACE_USER, ui.TextAlign.Center)
-            }))
+            let title_pad = v.style(ui.Style {
+                pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 0.0 }
+            })
+            v.col("empty_title_wrap", ui.Box { w: .Hug, h: .Hug, style: title_pad }) { mut v =>
+                v.text("empty_title", "Bring your desktop to life", v.style(ui.Style {
+                    color: .Some(pal(PAL_INK))
+                    font: ui.Font.aligned(22.0, ui.FACE_USER + 1u8, ui.TextAlign.Center)
+                }))
+            }
+            let para_pad = v.style(ui.Style {
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0 }
+            })
+            v.col("empty_p_wrap", ui.Box { w: .Hug, h: .Hug, style: para_pad }) { mut v =>
+                v.text_box("empty_p", "Add a video, a GIF or a picture to get started. Your files stay where they are.", .Fixed { pt: 330.0 }, .Hug, v.style(ui.Style {
+                    color: .Some(pal(PAL_MUTED))
+                    font: ui.Font.aligned(14.0, ui.FACE_USER, ui.TextAlign.Center)
+                }))
+            }
             let add_st = v.style(ui.Style {
                 bg: .Some(pal(PAL_RED))
                 hover_bg: .Some(pal(PAL_RAIL_HOVER))
@@ -1192,9 +1591,8 @@ fn draw_empty(mut v: ui.View<LibraryMsg>) {
 pub fn library_draw(app: LibraryApp, mut v: ui.View<LibraryMsg>) {
     let vp = v.vp()
     let win_w = if vp.w > 200.0 { vp.w } else { WIN_W }
-    let main_w = win_w - RAIL_W - PAD_L - PAD_R - PAGE_GAP - SIDE_W
-    let main_ok = if main_w > 80.0 { main_w } else { 80.0 }
-    let hero_h = main_ok * HERO_RATIO
+    let main_ok = main_width_for(win_w)
+    let hero_h = hero_height(main_ok)
     let cols = grid_columns(main_ok)
     let cell_w = (main_ok - (cols - 1u64).to_f32() * GRID_GAP) / cols.to_f32()
     let s = app.state
@@ -1202,6 +1600,9 @@ pub fn library_draw(app: LibraryApp, mut v: ui.View<LibraryMsg>) {
     v.row("win", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         draw_rail(s, mut v)
         v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if !s.notice.is_empty() {
+                draw_notice(s.notice, main_ok, mut v)
+            }
             if s.items.len() == 0u64 {
                 draw_empty(mut v)
             } else {

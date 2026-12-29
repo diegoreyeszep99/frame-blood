@@ -497,3 +497,81 @@ test "thumbnail handles repeated calls without handle or private memory growth" 
         assert private_after <= private_before + 8192u64
     }
 }
+
+test "thumbnail worker runs one job at a time, reports failure and shuts down cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        assert LibraryHost.thumb_worker_start() == 1
+        defer LibraryHost.thumb_worker_stop()
+        let missing = std.bytes.of_str("C:\\missing-thumb-test.mp4")
+        assert LibraryHost.thumb_worker_submit(7u64, missing.view_of(), 40u32, 22u32) == 1
+        assert LibraryHost.thumb_worker_submit(8u64, missing.view_of(), 40u32, 22u32) == 0
+        let id: u64 = 0u64
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let ok: i32 = 0i32
+        let end = now_ms() + 3000u64
+        let got = false
+        while now_ms() < end {
+            if LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 1 {
+                got = true
+                break
+            }
+        }
+        assert got
+        assert id == 7u64 && ok == 0i32 && w == 40u32 && h == 22u32
+        LibraryHost.thumb_worker_clear()
+        assert LibraryHost.thumb_worker_busy() == 0
+
+        if ffmpeg_present() {
+            let td = std.r#test.TempDir.with_prefix("fbthumb-worker")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let clip = td.join("short.mp4")?
+            assert make_short_clip(clip)
+            let cpath = std.bytes.of_str(clip)
+            assert LibraryHost.thumb_worker_submit(10u64, cpath.view_of(), 80u32, 45u32) == 1
+            let end2 = now_ms() + 4000u64
+            let got2 = false
+            while now_ms() < end2 {
+                if LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 1 {
+                    got2 = true
+                    break
+                }
+            }
+            assert got2 && id == 10u64 && ok == 1i32 && w == 80u32 && h == 45u32
+            let pixels: Vec<u8> = std.Vec.filled(80u64 * 45u64 * 4u64, 0u8)
+            assert LibraryHost.thumb_worker_copy(mut pixels.view_of_mut()) == 0
+            assert pixels[3] == 255u8
+            LibraryHost.thumb_worker_clear()
+            // Stop during a decode discards the result and joins without leaking.
+            assert LibraryHost.thumb_worker_submit(11u64, cpath.view_of(), 80u32, 45u32) == 1
+            let t0 = now_ms()
+            LibraryHost.thumb_worker_stop()
+            assert now_ms() - t0 < 5000u64
+            assert LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 0
+            // Restart works after a stop.
+            assert LibraryHost.thumb_worker_start() == 1
+            assert LibraryHost.thumb_worker_submit(12u64, cpath.view_of(), 40u32, 22u32) == 1
+            let end3 = now_ms() + 4000u64
+            let got3 = false
+            while now_ms() < end3 {
+                if LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 1 {
+                    got3 = true
+                    break
+                }
+            }
+            assert got3 && id == 12u64 && ok == 1i32
+            LibraryHost.thumb_worker_clear()
+        }
+        let handles_before: u32 = 0
+        let private_before: u64 = 0
+        assert LibraryHost.process_stats(mut handles_before, mut private_before) == 0
+        for _ in 0..4u64 {
+            LibraryHost.thumb_worker_stop()
+            assert LibraryHost.thumb_worker_start() == 1
+        }
+        let handles_after: u32 = 0
+        let private_after: u64 = 0
+        assert LibraryHost.process_stats(mut handles_after, mut private_after) == 0
+        assert handles_after <= handles_before + 4u32
+    }
+}

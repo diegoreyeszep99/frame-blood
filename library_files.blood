@@ -11,6 +11,16 @@ extern service LibraryHost {
     fn pick_copy(handle: u64, mut out: [u8]) -> i32 = "fb_pick_copy"
     fn free_result(handle: u64) = "fb_library_free"
     fn process_stats(mut handles: u32, mut private_kb: u64) -> i32 = "fb_library_process_stats"
+    fn focus_existing() -> i32 = "fb_library_focus_existing"
+    fn thumb_worker_start() -> i32 = "fb_thumb_worker_start"
+    fn thumb_worker_submit(id: u64, path: [u8], w: u32, h: u32) -> i32 = "fb_thumb_worker_submit"
+    fn thumb_worker_poll(mut id: u64, mut w: u32, mut h: u32, mut ok: i32) -> i32 = "fb_thumb_worker_poll"
+    fn thumb_worker_copy(mut pixels: [u8]) -> i32 = "fb_thumb_worker_copy"
+    fn thumb_worker_clear() = "fb_thumb_worker_clear"
+    fn thumb_worker_busy() -> i32 = "fb_thumb_worker_busy"
+    fn thumb_worker_stop() = "fb_thumb_worker_stop"
+    fn test_library_window() -> u64 = "fb_test_library_window"
+    fn test_library_window_close() = "fb_test_library_window_close"
 }
 
 @derive(Copy, Eq, Show)
@@ -50,6 +60,7 @@ priv fn validate_added_file(path: str) -> Result<AddedFileKind, str> needs { std
             match validate_media_content(path) {
                 .Ok(.Gif) => return .Ok(.Gif),
                 .Ok(.Video) => return .Ok(.Video),
+                .Ok(.Picture) => return .Ok(.Picture),
                 .Err(.Missing) => return .Err("file not found"),
                 .Err(.NotRegular) => return .Err("not a regular file"),
                 .Err(_) => {},
@@ -139,9 +150,9 @@ priv fn map_pick_result(rc: i32, count: u32, bytes: [u8], err: [u8]) -> Result<V
 }
 
 /// Opens the native file picker. Returns an empty list on cancel.
-/// Synchronous and blocks until the dialog closes. The dialog needs a
-/// single-threaded apartment: call on an STA or UI thread (a caller already
-/// in an MTA is served by a dedicated STA thread inside the host).
+/// Synchronous and blocks until the dialog closes; the host always runs the dialog on
+/// its own single-threaded apartment thread, so the UI thread is not re-entered while
+/// the dialog is modal.
 pub fn pick_files(owner_hwnd: u64) -> Result<Vec<str>, str> needs { LibraryHost } {
     let max_bytes: u64 = PICK_MAX_FILES * (4u64 * 32768u64)
     let name_bytes = std.bytes.of_str(PICK_FILTER_NAME)

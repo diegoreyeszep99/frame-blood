@@ -112,9 +112,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     try {
         let args = std.os.args()
         match parse(args) {
-            .Library => provide { ui.WindowHost } { run_library()? },
+            .Library => provide { ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } { run_library()? },
             .Manager => provide { Desktop, ManagerHost } { run_manager()? },
-            .Set(path) => provide { Desktop, ManagerHost } { run_set(path)? },
+            .Set(path) => provide { Desktop, ManagerHost, SettingsLock } { run_set(path)? },
             _ => provide { Desktop, ManagerHost } { run(args)? },
         }
     } catch {

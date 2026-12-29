@@ -30,6 +30,7 @@ priv fn lib_state_with_items() -> LibraryState {
     s.selected = 1u64
     s.monitor_count = 2u64
     s.muted = true
+    s.manager_running = true
     s
 }
 
@@ -227,7 +228,6 @@ test "missing file, current wallpaper injection and item labels" {
             _ => assert false,
         }
         assert s.current == photo
-        assert !s.paused
     }
 }
 
@@ -300,21 +300,26 @@ test "click selection, double click, missing remove and options updates" {
     assert library_update(mut s, .SetFilter(.Videos)) is .None
     assert s.filter == .Videos
 
-    // Options: sound, auto pause, monitor and volume release.
+    // Options: sound, auto pause, monitor and volume release emit field changes.
     assert s.muted
-    assert library_update(mut s, .ToggleSound) is .Some(.SaveOptions)
+    let sound = library_update(mut s, .ToggleSound)
+    match sound { .Some(.ChangeSettings { change }) => assert change == .Muted(false), _ => assert false }
     assert !s.muted
     assert s.auto_pause
-    assert library_update(mut s, .ToggleAutoPause) is .Some(.SaveOptions)
+    let auto = library_update(mut s, .ToggleAutoPause)
+    match auto { .Some(.ChangeSettings { change }) => assert change == .AutoPause(false), _ => assert false }
     assert !s.auto_pause
-    assert library_update(mut s, .SetMonitor(2u64)) is .Some(.SaveOptions)
+    let mon2 = library_update(mut s, .SetMonitor(2u64))
+    match mon2 { .Some(.ChangeSettings { change }) => assert change == .Monitor(.Number(2)), _ => assert false }
     assert s.monitor == .Number(2)
-    assert library_update(mut s, .SetMonitor(0u64)) is .Some(.SaveOptions)
+    let mon0 = library_update(mut s, .SetMonitor(0u64))
+    match mon0 { .Some(.ChangeSettings { change }) => assert change == .Monitor(.All), _ => assert false }
     assert s.monitor == .All
     // Drag steps update the local value with no side effect; release commits.
     assert library_update(mut s, .Volume(37.4)) is .None
     assert s.volume == 37u32
-    assert library_update(mut s, .VolumeCommit(63.6)) is .Some(.SaveOptions)
+    let commit = library_update(mut s, .VolumeCommit(63.6))
+    match commit { .Some(.ChangeSettings { change }) => assert change == .Volume(64u32), _ => assert false }
     assert s.volume == 64u32
     assert library_update(mut s, .Volume(-5.0)) is .None
     assert s.volume == 0u32
@@ -326,13 +331,21 @@ test "click selection, double click, missing remove and options updates" {
 
 test "volume labels, apply labels, monitor buttons and playing status" {
     let s = lib_state_with_items()
+    assert s.manager_running && pause_enabled(s)
     assert volume_label(50u32) == "50%"
     assert pause_label(s) == "Pause"
     s.paused = true
     assert pause_label(s) == "Resume"
     assert playing_status(s) == "Paused on 2 monitors"
+    assert !status_dot_on(s)
     s.paused = false
     assert playing_status(s) == "Playing on 2 monitors"
+    assert status_dot_on(s)
+    s.manager_running = false
+    assert playing_status(s) == "Not running"
+    assert !pause_enabled(s)
+    assert !status_dot_on(s)
+    s.manager_running = true
     s.monitor = .Number(1)
     assert playing_status(s) == "Playing on monitor 1"
     s.monitor = .Primary
@@ -348,18 +361,87 @@ test "volume labels, apply labels, monitor buttons and playing status" {
     assert active_monitor_button(.Primary, 0u64) == 0u64
 }
 
-test "thumbnail job chooses pictures and GIFs, never videos or missing items" {
+test "image job queue prefers hero and preview, then visible items before hidden ones" {
     let s = lib_state_with_items()
-    assert next_thumbnail(s) is .Some(1u64)
-    set_item_thumb(mut s, 1u64, .Loaded, 3840u32, 2160u32)
-    assert s.items[1].width == 3840u32 && s.items[1].height == 2160u32
-    assert item_detail_label(s.items[1]) == "Picture · 3840 × 2160"
-    // Missing items and videos are skipped.
-    set_item_thumb(mut s, 3u64, .Failed, 0u32, 0u32)
-    assert next_thumbnail(s) is .None
-    // A GIF still needs a thumbnail.
-    s.items.push(LibraryItem { path: "C:\\x\\anim.gif", name: "anim", kind: .Gif, thumb: .Pending })
-    assert next_thumbnail(s) is .Some(4u64)
+    // Index 1 is the selected pending picture; current is index 0 (already loaded).
+    assert next_image_job(s, false, true) is .Some(.Preview(1u64))
+    assert next_image_job(s, true, true) is .Some(.Hero(0u64))
+    // Hero on current works even when its grid thumb is already loaded.
+    // Visible grid items first: index 1 picture, then index 2 video.
+    s.selected = 0u64
+    assert next_image_job(s, false, false) is .Some(.Thumb(1u64))
+    s.items[1].thumb = .Loaded
+    assert next_image_job(s, false, false) is .Some(.Thumb(2u64))
+    s.items[2].thumb = .Failed
+    // Missing item 3 is skipped.
+    assert next_image_job(s, false, false) is .None
+    // A hidden video item (filter Pictures) comes after visible pending items.
+    s.items.push(LibraryItem { path: "C:\\x\\hidden.mp4", name: "hidden", kind: .Video, thumb: .Pending })
+    s.filter = .Pictures
+    s.items[1].thumb = .Pending
+    assert next_image_job(s, false, false) is .Some(.Thumb(1u64))
+    s.items[1].thumb = .Loaded
+    assert next_image_job(s, false, false) is .Some(.Thumb(4u64))
+    // Removed item disappears from the queue.
+    s.items[4].thumb = .Pending
+    let removed = remove_index(mut s, 4u64)
+    assert removed == "C:\\x\\hidden.mp4"
+    assert next_image_job(s, false, false) is .None
+    let _ = removed
+}
+
+test "add files summary reports accepted, duplicate, rejected and cap once" {
+    provide { std.sys.MemFs } {
+        let lib = Library { items: [] }
+        let mp4: Vec<u8> = [0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0, 105, 115, 111, 109, 105, 115, 111, 50, 97, 118, 99, 49]
+        std.sys.Fs.write("clip.mp4", mp4)?
+        std.sys.Fs.write("clip2.mp4", mp4)?
+        std.sys.Fs.write("bad.png", [1, 2, 3, 4])?
+        assert library_add(mut lib, "C:\\already.mp4")
+        let outcome = add_files_to_library(mut lib, ["clip.mp4", "clip2.mp4", "c:\\ALREADY.MP4", "bad.png", "missing.mp4"])
+        assert outcome.summary.accepted == 2u64
+        assert outcome.summary.duplicates == 1u64
+        assert outcome.summary.rejected == 2u64
+        assert outcome.summary.full == 0u64
+        assert outcome.added.len() == 2u64
+        assert outcome.added[0] == "clip.mp4"
+        let text = add_files_summary_text(outcome.summary)
+        assert text == "Added 2 files. 1 already in library. 2 rejected."
+        assert add_files_summary_text(AddFilesSummary { accepted: 1u64 }) == "Added 1 file."
+        assert add_files_summary_text(AddFilesSummary {}) == "No files selected."
+        // At the cap further valid files are counted as full in one summary.
+        let full_lib = Library { items: [] }
+        for i in 0..LIBRARY_MAX_ITEMS {
+            let _ = library_add(mut full_lib, "C:\\pics\\p${i}.mp4")
+        }
+        let capped = add_files_to_library(mut full_lib, ["clip.mp4"])
+        assert capped.summary.accepted == 0u64 && capped.summary.full == 1u64
+        assert add_files_summary_text(capped.summary) == "Library is full (500 items)."
+    }
+}
+
+test "applying manager state updates running and paused; settings sync restores saved values" {
+    let s = LibraryState {}
+    assert playing_status(s) == "Not running"
+    assert apply_manager_state(mut s, .Some(ManagerState { paused: true, running: true }))
+    assert s.manager_running && s.paused
+    assert playing_status(s) == "Paused on 2 monitors" || playing_status(s) == "Paused"
+    assert !apply_manager_state(mut s, .Some(ManagerState { paused: true, running: true }))
+    assert apply_manager_state(mut s, .Some(ManagerState { paused: false, running: true }))
+    assert !s.paused
+    assert apply_manager_state(mut s, .None)
+    assert !s.manager_running && !s.paused
+    assert !apply_manager_state(mut s, .None)
+    // Option change can be reverted from saved settings.
+    s.muted = false
+    s.volume = 90u32
+    let saved = Settings { version: 1u64, wallpaper: "C:\\pics\\a.png", monitor: .Number(2), volume: 40u32, muted: true, auto_pause: false }
+    sync_state_settings(mut s, saved)
+    assert s.current == "C:\\pics\\a.png" && s.monitor == .Number(2) && s.volume == 40u32 && s.muted && !s.auto_pause
+    set_notice(mut s, "Could not save settings.")
+    assert s.notice == "Could not save settings."
+    clear_notice(mut s)
+    assert s.notice == ""
 }
 
 priv fn lib_test_on(mut app: LibraryApp, move msg: LibraryMsg, move cmds: ui.Cmds<LibraryMsg>) -> ui.Cmds<LibraryMsg> {
@@ -417,6 +499,52 @@ test "headless UI click and keyboard select and apply cards" {
     assert reached
     w.input_with(mut app, .Key { key: .Enter }, library_draw, lib_test_on)
     assert app.state.selected == 0u64
+}
+
+test "second library open focuses the existing window instead of making another" {
+    provide { LibraryHost } {
+        assert LibraryHost.focus_existing() == 0
+        let hwnd = LibraryHost.test_library_window()
+        defer LibraryHost.test_library_window_close()
+        assert hwnd != 0u64
+        assert LibraryHost.focus_existing() == 1
+    }
+}
+
+test "hero height is capped on wide windows and upload sizes follow capped scale" {
+    let base_main = main_width_for(1120.0)
+    assert base_main > 680.0 && base_main < 690.0
+    let base_h = hero_height(base_main)
+    assert base_h > 235.0 && base_h < 237.0
+    let wide_main = main_width_for(1500.0)
+    assert hero_height(wide_main) == HERO_MAX_H
+    assert main_width_for(500.0) == 80.0
+    let (w1, h1) = scaled_size(203.0, 104.0, 1.0)
+    assert w1 == 203u32 && h1 == 104u32
+    let (w2, h2) = scaled_size(203.0, 104.0, 1.5)
+    assert w2 == 305u32 || w2 == 304u32
+    assert h2 == 156u32
+    // Scale and longest side are capped.
+    let (w3, h3) = scaled_size(684.0, 236.0, 10.0)
+    assert w3 == 1024u32 && h3 < 400u32
+    let (w4, h4) = scaled_size(203.0, 104.0, 4.0)
+    assert w4 == 609u32 && h4 == 312u32
+    let (w5, h5) = scaled_size(0.0, -5.0, 0.0)
+    assert w5 == 1u32 && h5 == 1u32
+}
+
+test "pause is disabled without a manager and notices render headlessly" {
+    let s = lib_state_with_items()
+    s.manager_running = false
+    assert library_update(mut s, .ClickPause) is .None
+    assert s.notice == ""
+    set_notice(mut s, "Could not save settings.")
+    let app = library_app(move s)
+    let w = ui.Scene.open<LibraryMsg>(1024, 1120.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, library_draw)
+    assert w.node_count() > 100u64
 }
 
 test "drawing normal, paused and missing states headlessly does not trap" {

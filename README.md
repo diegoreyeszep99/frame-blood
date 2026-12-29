@@ -172,17 +172,11 @@ component of Windows; no additional codec binaries are distributed here.
   it; when a file needs libmpv and the DLL is missing, frame-blood prints a
   clear error naming libmpv-2.dll and this README.
 - The C shim includes `windows.h`, so Clang needs the Windows SDK and MSVC
-  headers and import libraries in the process environment. Run the commands
-  from an x64 Developer PowerShell for VS, or set `INCLUDE` and `LIB` for the
-  process, for example:
-
-```powershell
-$sdk = 'C:\Program Files (x86)\Windows Kits\10'
-$ver = '10.0.26100.0'
-$msvc = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207'
-$env:INCLUDE = "$sdk\Include\$ver\ucrt;$sdk\Include\$ver\shared;$sdk\Include\$ver\um;$msvc\include"
-$env:LIB = "$sdk\Lib\$ver\ucrt\x64;$sdk\Lib\$ver\um\x64;$msvc\lib\x64"
-```
+  headers and import libraries in the process environment; a plain shell does
+  not set them, so `blood build` fails to compile the C sources. Start an x64
+  Native Tools or Developer PowerShell for Visual Studio, or call the Visual
+  Studio (or Build Tools) installation's `VC\Auxiliary\Build\vcvars64.bat`, then
+  run `blood check`, `blood lint`, `blood test` and `blood build`.
 
 ## Build and test
 

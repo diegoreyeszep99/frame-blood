@@ -1,4 +1,4 @@
-﻿namespace frame_blood
+namespace frame_blood
 
 priv fn parse_ok(text: str) -> Settings {
     match parse_settings(text) {
@@ -352,7 +352,9 @@ test "manager switch keeps the old child until the new one is ready and keeps it
         assert pump_until_ready(mut m, cfg_ready, 3000u64)
         let old = match m.current { .Some(c) => c, .None => Child { token: 0u64, pid: 0u32, started_ms: 0u64, ready: false, failed: false, ready_deadline_ms: 0u64 } }
         assert old.pid != 0u32 && ManagerHost.process_alive(old.pid) == 1
-        // Reload starts a delayed child while the old one keeps running.
+        // Reload with a changed setting starts a delayed child while the old one keeps running.
+        let stored2 = Settings { version: 1u64, wallpaper: pic.clone(), monitor: .All, volume: 60u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored2).is_ok()
         manager_on_event(mut m, cfg_delay, EV_RELOAD, 0u64, 0u64, now_ms())
         assert m.pending is .Some(_)
         assert m.current is .Some(_)
@@ -373,6 +375,8 @@ test "manager switch keeps the old child until the new one is ready and keeps it
         pump_ms(mut m, cfg_delay, 400u64)
         assert ManagerHost.process_alive(old.pid) == 0
         // A failing new child leaves the current child running and shows the reason.
+        let stored3 = Settings { version: 1u64, wallpaper: pic.clone(), monitor: .All, volume: 70u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored3).is_ok()
         manager_on_event(mut m, cfg_fail, EV_RELOAD, 0u64, 0u64, now_ms())
         let endf = now_ms() + 3000u64
         while now_ms() < endf {
@@ -532,6 +536,8 @@ test "manager terminates a retired child that ignores quit after the retire time
         assert pump_until_ready(mut m, cfg_old, 3000u64)
         let old = match m.current { .Some(c) => c, .None => Child { token: 0u64, pid: 0u32, started_ms: 0u64, ready: false, failed: false, ready_deadline_ms: 0u64 } }
         assert old.pid != 0u32
+        let stored2 = Settings { version: 1u64, wallpaper: pic.clone(), monitor: .All, volume: 60u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored2).is_ok()
         manager_on_event(mut m, cfg_new, EV_RELOAD, 0u64, 0u64, now_ms())
         let end = now_ms() + 3000u64
         while now_ms() < end {
@@ -559,5 +565,358 @@ test "manager terminates a retired child that ignores quit after the retire time
         pump_ms(mut m, cfg_new, 100u64)
         assert ManagerHost.process_alive(newc.pid) == 0
         manager_force_cleanup(mut m)
+    }
+}
+
+priv fn m2_count(hay: str, needle: str) -> u64 {
+    let n: u64 = 0
+    if needle.is_empty() || hay.len() < needle.len() {
+        return 0
+    }
+    let at: u64 = 0
+    while at + needle.len() <= hay.len() {
+        let same = true
+        for j in 0..needle.len() {
+            if hay.byte(at + j) != needle.byte(j) {
+                same = false
+                break
+            }
+        }
+        if same {
+            n += 1u64
+            at += needle.len()
+        } else {
+            at += 1u64
+        }
+    }
+    n
+}
+
+priv fn m2_settings(wallpaper: str, volume: u32, muted: bool, auto_pause: bool) -> Settings {
+    Settings { version: 1u64, wallpaper: wallpaper.clone(), monitor: .All, volume, muted, auto_pause }
+}
+
+test "manager state requests encode, decode and reject unknown values" {
+    assert manager_request_wparam(.Query) == 0u32
+    assert manager_request_wparam(.Pause) == 1u32
+    assert manager_request_wparam(.Resume) == 2u32
+    assert manager_request_for(0u32) is .Some(.Query)
+    assert manager_request_for(1u32) is .Some(.Pause)
+    assert manager_request_for(2u32) is .Some(.Resume)
+    assert manager_request_for(3u32) is .None
+    assert manager_request_for(99u32) is .None
+
+    let on = manager_state_reply(true, true)
+    assert on != 0u64 && (on & 0xFFFF0000u64) == STATE_REPLY_TAG
+    match parse_manager_state_reply(on) {
+        .Some(st) => assert st.paused && st.running,
+        .None => assert false,
+    }
+    match parse_manager_state_reply(manager_state_reply(false, true)) {
+        .Some(st) => assert !st.paused && st.running,
+        .None => assert false,
+    }
+    match parse_manager_state_reply(manager_state_reply(true, false)) {
+        .Some(st) => assert st.paused && !st.running,
+        .None => assert false,
+    }
+    match parse_manager_state_reply(manager_state_reply(false, false)) {
+        .Some(st) => assert !st.paused && !st.running,
+        .None => assert false,
+    }
+    assert parse_manager_state_reply(0u64) is .None
+    assert parse_manager_state_reply(STATE_REPLY_TAG ^ 0x00010000u64) is .None
+    match parse_manager_state_reply(STATE_REPLY_TAG | 0x00000010u64) {
+        .Some(st) => assert !st.paused && !st.running,
+        .None => assert false,
+    }
+}
+
+test "settings change affects one field and preserves the fresh values" {
+    let base = Settings {
+        version: 1u64
+        wallpaper: "C:\\pics\\a.png"
+        monitor: .Number(2)
+        volume: 30u32
+        muted: true
+        auto_pause: false
+    }
+    let vol = apply_settings_change(base, .Volume(80u32))
+    assert vol.volume == 80u32
+    assert vol.wallpaper == base.wallpaper && vol.monitor == .Number(2) && vol.muted && !vol.auto_pause
+    assert !settings_equal(base, vol)
+    assert settings_equal(base, apply_settings_change(base, .Volume(30u32)))
+    let wall = apply_settings_change(base, .Wallpaper("D:\\b.mp4"))
+    assert wall.wallpaper == "D:\\b.mp4" && wall.volume == 30u32 && wall.monitor == .Number(2) && wall.muted && !wall.auto_pause
+    let mon = apply_settings_change(base, .Monitor(.Primary))
+    assert mon.monitor == .Primary && mon.wallpaper == base.wallpaper && mon.volume == 30u32
+    let muted_changed = apply_settings_change(base, .Muted(false))
+    assert !muted_changed.muted && muted_changed.auto_pause == false && muted_changed.volume == 30u32
+    let auto = apply_settings_change(base, .AutoPause(true))
+    assert auto.auto_pause && auto.muted && auto.monitor == .Number(2)
+}
+
+test "settings update locks, keeps concurrent values, skips unchanged writes and reports failures" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-settings-update")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("settings.json")?
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let first = m2_settings(pic, 20u32, true, true)
+        assert save_settings_at(path, first).is_ok()
+        // Another writer changed muted and auto_pause before this update.
+        let concurrent = Settings {
+            version: 1u64
+            wallpaper: pic.clone()
+            monitor: .Number(2)
+            volume: 20u32
+            muted: false
+            auto_pause: false
+        }
+        assert save_settings_at(path, concurrent).is_ok()
+        match settings_update_at(path, .Volume(70u32)) {
+            .Ok(out) => {
+                assert out.changed
+                assert out.settings.volume == 70u32
+                assert !out.settings.muted && !out.settings.auto_pause
+                assert out.settings.monitor == .Number(2)
+                assert out.settings.wallpaper == pic
+            },
+            .Err(_) => assert false,
+        }
+        match settings_update_at(path, .Volume(70u32)) {
+            .Ok(out) => assert !out.changed,
+            .Err(_) => assert false,
+        }
+        // Bounded wait when another holder keeps the named mutex.
+        assert SettingsLock.lock(100u32) == 1
+        match settings_update_at(path, .Muted(true)) {
+            .Err(err) => assert err == .LockTimeout,
+            .Ok(_) => assert false,
+        }
+        SettingsLock.unlock()
+        match settings_update_at(path, .Muted(true)) {
+            .Ok(out) => assert out.changed && out.settings.muted && out.settings.volume == 70u32,
+            .Err(_) => assert false,
+        }
+        assert settings_update_error_text(.LockTimeout) == "Settings are busy; try again."
+        assert settings_update_error_text(.InvalidSettings) == "Settings were invalid; saved defaults were kept."
+        assert settings_update_error_text(.SaveFailed) == "Could not save settings."
+
+        // Corrupt file: load backs it up and writes defaults; the update reports invalid.
+        std.sys.write_text(path, "{broken")?
+        match settings_update_at(path, .Volume(50u32)) {
+            .Err(err) => assert err == .InvalidSettings,
+            .Ok(_) => assert false,
+        }
+        assert temp_text("$path.bak") == "{broken"
+    }
+}
+
+test "pause and resume are explicit and idempotent through the same path as the tray" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-idem")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(pic, 50u32, true, true)).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        manager_start(mut m, cfg, now_ms())
+        assert pump_until_ready(mut m, cfg, 3000u64)
+        let hwnd = ManagerHost.hwnd()
+        let reply = ManagerHost.send_state(hwnd, manager_request_wparam(.Query), 500u32)
+        match parse_manager_state_reply(reply.to_u64()) {
+            .Some(st) => assert !st.paused && st.running,
+            .None => assert false,
+        }
+        manager_on_event(mut m, cfg, EV_REQUEST_PAUSE, 0u64, 0u64, now_ms())
+        assert m.paused
+        pump_ms(mut m, cfg, 150u64)
+        manager_on_event(mut m, cfg, EV_REQUEST_PAUSE, 0u64, 0u64, now_ms())
+        assert m.paused
+        pump_ms(mut m, cfg, 150u64)
+        let log1 = temp_text(log_path)
+        assert m2_count(log1, "stub paused") == 1u64
+        let reply2 = ManagerHost.send_state(hwnd, manager_request_wparam(.Query), 500u32)
+        match parse_manager_state_reply(reply2.to_u64()) {
+            .Some(st) => assert st.paused && st.running,
+            .None => assert false,
+        }
+        manager_on_event(mut m, cfg, EV_REQUEST_RESUME, 0u64, 0u64, now_ms())
+        assert !m.paused
+        pump_ms(mut m, cfg, 150u64)
+        manager_on_event(mut m, cfg, EV_REQUEST_RESUME, 0u64, 0u64, now_ms())
+        assert !m.paused
+        pump_ms(mut m, cfg, 150u64)
+        assert m2_count(temp_text(log_path), "stub resumed") == 1u64
+        // Tray toggle uses the same explicit path: paused now becomes paused.
+        manager_on_event(mut m, cfg, EV_MENU_PAUSE, 0u64, 0u64, now_ms())
+        assert m.paused
+        // A received state message queues the explicit request and is applied by the pump.
+        let queued = ManagerHost.send_state(hwnd, manager_request_wparam(.Resume), 500u32)
+        match parse_manager_state_reply(queued.to_u64()) {
+            .Some(st) => assert st.paused && st.running,
+            .None => assert false,
+        }
+        manager_pump(mut m, cfg, 0u32)
+        assert !m.paused
+        pump_ms(mut m, cfg, 100u64)
+        assert m2_count(temp_text(log_path), "stub resumed") == 2u64
+        let reply3 = ManagerHost.send_state(hwnd, manager_request_wparam(.Query), 500u32)
+        match parse_manager_state_reply(reply3.to_u64()) {
+            .Some(st) => assert !st.paused && st.running,
+            .None => assert false,
+        }
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 3000u64)
+        pump_ms(mut m, cfg, 100u64)
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "query with no manager window reports not running" {
+    provide { std.sys.SystemEnv, ManagerHost } {
+        assert ManagerHost.send_state(0u64, manager_request_wparam(.Query), 100u32) == -1i64
+        let s = LibraryState {}
+        assert playing_status(s) == "Not running"
+        assert !apply_manager_state(mut s, .None)
+        s.manager_running = true
+        s.paused = true
+        assert apply_manager_state(mut s, .None)
+        assert !s.manager_running && playing_status(s) == "Not running"
+    }
+}
+
+test "state message answers query, refuses unknown requests and times out on a hung window" {
+    provide { std.sys.SystemEnv, ManagerHost } {
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let hwnd = ManagerHost.hwnd()
+        ManagerHost.publish_state(manager_state_reply(true, false))
+        let reply = ManagerHost.send_state(hwnd, manager_request_wparam(.Query), 500u32)
+        assert reply > 0i64
+        match parse_manager_state_reply(reply.to_u64()) {
+            .Some(st) => assert st.paused && !st.running,
+            .None => assert false,
+        }
+        assert ManagerHost.send_state(hwnd, 77u32, 500u32) == 0i64
+        assert ManagerHost.send_state(hwnd, 0xFFFF_FFFFu32, 500u32) == 0i64
+        let code: u32 = 0u32
+        let a: u64 = 0u64
+        let b: u64 = 0u64
+        assert ManagerHost.pop_event(mut code, mut a, mut b) == 0
+        // Pause and resume requests queue events and return the last published state.
+        let r1 = ManagerHost.send_state(hwnd, manager_request_wparam(.Pause), 500u32)
+        match parse_manager_state_reply(r1.to_u64()) {
+            .Some(st) => assert st.paused && !st.running,
+            .None => assert false,
+        }
+        assert ManagerHost.pop_event(mut code, mut a, mut b) == 1 && code == EV_REQUEST_PAUSE
+        let r2 = ManagerHost.send_state(hwnd, manager_request_wparam(.Resume), 500u32)
+        match parse_manager_state_reply(r2.to_u64()) {
+            .Some(st) => assert st.paused && !st.running,
+            .None => assert false,
+        }
+        assert ManagerHost.pop_event(mut code, mut a, mut b) == 1 && code == EV_REQUEST_RESUME
+
+        assert ManagerHost.send_state(999_999u64, 0u32, 100u32) == -1i64
+        let hung = ManagerHost.test_hung_window()
+        defer ManagerHost.test_hung_close()
+        assert hung != 0u64
+        let t0 = now_ms()
+        let result = ManagerHost.send_state(hung, manager_request_wparam(.Query), 80u32)
+        let elapsed = now_ms() - t0
+        assert result == -1i64
+        assert elapsed < 2000u64
+    }
+}
+
+test "reload without changes does not restart and rapid switches coalesce" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-swift")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(pic, 50u32, true, true)).is_ok()
+        let cfg_ready = test_cfg(exe, settings_path, log_path, "ready")
+        let cfg_delay = test_cfg(exe, settings_path, log_path, "delay:400")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        manager_start(mut m, cfg_ready, now_ms())
+        assert pump_until_ready(mut m, cfg_ready, 3000u64)
+        let old = match m.current { .Some(c) => c, .None => Child { token: 0u64, pid: 0u32, started_ms: 0u64, ready: false, failed: false, ready_deadline_ms: 0u64 } }
+        // Same file: reload is ignored and no child is started.
+        manager_on_event(mut m, cfg_ready, EV_RELOAD, 0u64, 0u64, now_ms())
+        assert m.pending is .None
+        match m.current { .Some(c) => assert c.token == old.token, .None => assert false }
+        // First change starts one delayed switch; two quick changes while it is pending coalesce.
+        assert settings_update_at(settings_path, .Volume(70u32)).is_ok()
+        manager_on_event(mut m, cfg_delay, EV_RELOAD, 0u64, 0u64, now_ms())
+        let p1 = match m.pending { .Some(p) => p, .None => old }
+        assert p1.token != old.token && p1.pid != old.pid
+        assert !p1.ready
+        assert settings_update_at(settings_path, .Volume(60u32)).is_ok()
+        manager_on_event(mut m, cfg_delay, EV_RELOAD, 0u64, 0u64, now_ms())
+        match m.pending { .Some(p) => assert p.token == p1.token && p.pid == p1.pid, .None => assert false }
+        assert m.reload_wanted
+        assert settings_update_at(settings_path, .AutoPause(false)).is_ok()
+        manager_on_event(mut m, cfg_delay, EV_RELOAD, 0u64, 0u64, now_ms())
+        match m.pending { .Some(p) => assert p.token == p1.token, .None => assert false }
+        assert m.reload_wanted && m.settings.volume == 60u32 && !m.settings.auto_pause
+        // Pending becomes current; the coalesced reload starts exactly one more switch.
+        let end = now_ms() + 3000u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg_delay, 20u32)
+            if m.current is .Some(c) && c.token == p1.token && c.ready && m.pending is .Some(_) {
+                break
+            }
+        }
+        let p2 = match m.pending { .Some(p) => p, .None => p1 }
+        assert p2.token != p1.token && p2.token != old.token
+        assert m.reload_wanted == false
+        let end2 = now_ms() + 3000u64
+        while now_ms() < end2 {
+            manager_pump(mut m, cfg_delay, 20u32)
+            if m.current is .Some(c) && c.token == p2.token && c.ready {
+                break
+            }
+        }
+        match m.current { .Some(c) => assert c.token == p2.token && c.ready, .None => assert false }
+        manager_on_event(mut m, cfg_ready, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg_ready, 3000u64)
+        pump_ms(mut m, cfg_ready, 100u64)
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "manager library command line and spawn outside jobs leave no handles" {
+    provide { std.sys.SystemEnv, ManagerHost, LibraryHost } {
+        let cfg = test_cfg("C:\\Program Files\\frame_blood.exe", "", "", "")
+        assert library_command(cfg) == "\"C:\\Program Files\\frame_blood.exe\" library"
+        let comspec = std.sys.Env.var("ComSpec") ?? "C:\\Windows\\System32\\cmd.exe"
+        let line = "\"$comspec\" /c exit"
+        let handles_before: u32 = 0
+        let private_before: u64 = 0
+        assert LibraryHost.process_stats(mut handles_before, mut private_before) == 0
+        for _ in 0..8u64 {
+            assert ManagerHost.spawn_library(line) > 0i64
+        }
+        let handles_after: u32 = 0
+        let private_after: u64 = 0
+        assert LibraryHost.process_stats(mut handles_after, mut private_after) == 0
+        assert handles_after <= handles_before + 4u32
     }
 }

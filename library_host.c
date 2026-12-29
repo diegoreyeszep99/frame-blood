@@ -832,9 +832,9 @@ static DWORD WINAPI pick_thread_proc(LPVOID arg) {
     return 0;
 }
 
-// Synchronous: opens the file dialog on the calling STA thread, or on a
-// dedicated STA thread when the caller already lives in an MTA. Returns a
-// handle to the result list, or 0 with `err` set on failure.
+// Synchronous: always opens the file dialog on its own single-threaded apartment thread,
+// so the UI thread is never re-entered while the dialog is modal. Returns a handle to
+// the result list, or 0 with `err` set on failure.
 uint64_t fb_pick_files(uint64_t owner_hwnd, const uint8_t *filter_name, size_t name_len,
                        const uint8_t *filter_pattern, size_t pattern_len, uint32_t *out_count,
                        uint64_t *out_bytes, uint8_t *err, size_t err_len) {
@@ -845,42 +845,30 @@ uint64_t fb_pick_files(uint64_t owner_hwnd, const uint8_t *filter_name, size_t n
     }
     *out_count = 0;
     *out_bytes = 0;
-    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    if (SUCCEEDED(hr)) {
-        PickResult *r = pick_files_in_apartment(owner_hwnd, filter_name, name_len,
-                                                filter_pattern, pattern_len, out_count, out_bytes,
-                                                err, err_len);
-        CoUninitialize();
-        return (uint64_t)(uintptr_t)r;
+    PickThreadArgs args;
+    memset(&args, 0, sizeof(args));
+    args.owner_hwnd = owner_hwnd;
+    args.filter_name = filter_name;
+    args.name_len = name_len;
+    args.filter_pattern = filter_pattern;
+    args.pattern_len = pattern_len;
+    args.out_count = out_count;
+    args.out_bytes = out_bytes;
+    args.err = err;
+    args.err_len = err_len;
+    HANDLE thread = CreateThread(NULL, 0, pick_thread_proc, &args, 0, NULL);
+    if (!thread) {
+        fb_err_set_win32(err, err_len, "the file dialog thread could not start",
+                         (unsigned long)GetLastError());
+        return 0;
     }
-    if (hr == RPC_E_CHANGED_MODE) {
-        PickThreadArgs args;
-        memset(&args, 0, sizeof(args));
-        args.owner_hwnd = owner_hwnd;
-        args.filter_name = filter_name;
-        args.name_len = name_len;
-        args.filter_pattern = filter_pattern;
-        args.pattern_len = pattern_len;
-        args.out_count = out_count;
-        args.out_bytes = out_bytes;
-        args.err = err;
-        args.err_len = err_len;
-        HANDLE thread = CreateThread(NULL, 0, pick_thread_proc, &args, 0, NULL);
-        if (!thread) {
-            fb_err_set_win32(err, err_len, "the file dialog thread could not start",
-                             (unsigned long)GetLastError());
-            return 0;
-        }
-        DWORD waited = WaitForSingleObject(thread, INFINITE);
-        CloseHandle(thread);
-        if (waited != WAIT_OBJECT_0) {
-            fb_err_set(err, err_len, "the file dialog thread did not finish");
-            return 0;
-        }
-        return (uint64_t)(uintptr_t)args.result;
+    DWORD waited = WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    if (waited != WAIT_OBJECT_0) {
+        fb_err_set(err, err_len, "the file dialog thread did not finish");
+        return 0;
     }
-    lh_err_hr(err, err_len, "the file dialog could not start", hr);
-    return 0;
+    return (uint64_t)(uintptr_t)args.result;
 }
 
 int32_t fb_pick_copy(uint64_t handle, uint8_t *out, size_t out_cap) {
@@ -924,4 +912,257 @@ int32_t fb_library_process_stats(uint32_t *handles, uint64_t *private_kb) {
     *handles = (uint32_t)handle_count;
     *private_kb = (uint64_t)pmc.PrivateUsage / 1024u;
     return 0;
+}
+
+// Brings an already open library window to the front. Returns 1 when one existed.
+// A minimized window is restored; a hidden window stays hidden.
+int32_t fb_library_focus_existing(void) {
+    HWND hwnd = FindWindowW(L"BloodUiWindowClass", L"frame-blood");
+    if (!hwnd || !IsWindow(hwnd)) {
+        return 0;
+    }
+    if (IsIconic(hwnd)) {
+        (void)ShowWindow(hwnd, SW_RESTORE);
+    }
+    (void)BringWindowToTop(hwnd);
+    (void)SetForegroundWindow(hwnd);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Video thumbnail worker: one background thread, one job at a time.
+
+typedef struct ThumbWorker {
+    HANDLE thread;
+    HANDLE wake;
+    CRITICAL_SECTION lock;
+    int lock_ready;
+    int started;
+    int stop;
+    int has_job;
+    uint64_t job_id;
+    uint8_t *job_path;
+    size_t job_path_len;
+    uint32_t job_w;
+    uint32_t job_h;
+    int busy;
+    int has_result;
+    uint64_t res_id;
+    int res_ok;
+    uint32_t res_w;
+    uint32_t res_h;
+    uint8_t *res_pixels;
+    size_t res_bytes;
+} ThumbWorker;
+
+static ThumbWorker g_tw;
+
+static DWORD WINAPI thumb_worker_proc(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        (void)WaitForSingleObject(g_tw.wake, INFINITE);
+        EnterCriticalSection(&g_tw.lock);
+        int stop = g_tw.stop;
+        int has = g_tw.has_job;
+        uint64_t jid = 0;
+        uint8_t *jp = NULL;
+        size_t jpl = 0;
+        uint32_t jw = 0;
+        uint32_t jh = 0;
+        if (has) {
+            jid = g_tw.job_id;
+            jp = g_tw.job_path;
+            jpl = g_tw.job_path_len;
+            jw = g_tw.job_w;
+            jh = g_tw.job_h;
+            g_tw.job_path = NULL;
+            g_tw.job_path_len = 0;
+            g_tw.has_job = 0;
+            g_tw.busy = 1;
+        }
+        LeaveCriticalSection(&g_tw.lock);
+        if (!has) {
+            if (stop) {
+                break;
+            }
+            continue;
+        }
+        size_t need = (size_t)jw * (size_t)jh * 4u;
+        uint8_t *pix = (uint8_t *)malloc(need ? need : 1u);
+        uint8_t err[512];
+        int ok = 0;
+        if (pix && fb_thumb_frame(jp, jpl, jw, jh, pix, need, err, sizeof(err)) == 0) {
+            ok = 1;
+        }
+        free(jp);
+        EnterCriticalSection(&g_tw.lock);
+        int stopping = g_tw.stop;
+        if (!stopping) {
+            if (g_tw.res_pixels) {
+                free(g_tw.res_pixels);
+            }
+            g_tw.res_pixels = ok ? pix : NULL;
+            g_tw.res_bytes = ok ? need : 0;
+            g_tw.res_id = jid;
+            g_tw.res_ok = ok;
+            g_tw.res_w = jw;
+            g_tw.res_h = jh;
+            g_tw.has_result = 1;
+            pix = NULL;
+        }
+        g_tw.busy = 0;
+        LeaveCriticalSection(&g_tw.lock);
+        if (pix) {
+            free(pix);
+        }
+        if (stopping) {
+            break;
+        }
+    }
+    return 0;
+}
+
+int32_t fb_thumb_worker_start(void) {
+    if (g_tw.started) {
+        return 1;
+    }
+    memset(&g_tw, 0, sizeof(g_tw));
+    InitializeCriticalSection(&g_tw.lock);
+    g_tw.lock_ready = 1;
+    g_tw.wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_tw.wake) {
+        DeleteCriticalSection(&g_tw.lock);
+        g_tw.lock_ready = 0;
+        return 0;
+    }
+    g_tw.thread = CreateThread(NULL, 0, thumb_worker_proc, NULL, 0, NULL);
+    if (!g_tw.thread) {
+        CloseHandle(g_tw.wake);
+        g_tw.wake = NULL;
+        DeleteCriticalSection(&g_tw.lock);
+        g_tw.lock_ready = 0;
+        return 0;
+    }
+    g_tw.started = 1;
+    return 1;
+}
+
+int32_t fb_thumb_worker_submit(uint64_t id, const uint8_t *path, size_t path_len,
+                               uint32_t w, uint32_t h) {
+    if (!g_tw.started || !path || path_len == 0 || w == 0 || h == 0) {
+        return 0;
+    }
+    EnterCriticalSection(&g_tw.lock);
+    if (g_tw.stop || g_tw.has_job || g_tw.busy || g_tw.has_result) {
+        LeaveCriticalSection(&g_tw.lock);
+        return 0;
+    }
+    uint8_t *copy = (uint8_t *)malloc(path_len);
+    if (!copy) {
+        LeaveCriticalSection(&g_tw.lock);
+        return 0;
+    }
+    memcpy(copy, path, path_len);
+    g_tw.job_id = id;
+    g_tw.job_path = copy;
+    g_tw.job_path_len = path_len;
+    g_tw.job_w = w;
+    g_tw.job_h = h;
+    g_tw.has_job = 1;
+    LeaveCriticalSection(&g_tw.lock);
+    SetEvent(g_tw.wake);
+    return 1;
+}
+
+int32_t fb_thumb_worker_poll(uint64_t *out_id, uint32_t *out_w, uint32_t *out_h,
+                             int32_t *out_ok) {
+    if (!out_id || !out_w || !out_h || !out_ok || !g_tw.started) {
+        return 0;
+    }
+    EnterCriticalSection(&g_tw.lock);
+    int ready = g_tw.has_result;
+    if (ready) {
+        *out_id = g_tw.res_id;
+        *out_w = g_tw.res_w;
+        *out_h = g_tw.res_h;
+        *out_ok = g_tw.res_ok ? 1 : 0;
+    }
+    LeaveCriticalSection(&g_tw.lock);
+    return ready ? 1 : 0;
+}
+
+int32_t fb_thumb_worker_copy(uint8_t *out, size_t cap) {
+    if (!out || !g_tw.started) {
+        return 1;
+    }
+    EnterCriticalSection(&g_tw.lock);
+    int rc = 1;
+    if (g_tw.has_result && g_tw.res_ok && cap >= g_tw.res_bytes && g_tw.res_bytes > 0) {
+        memcpy(out, g_tw.res_pixels, g_tw.res_bytes);
+        rc = 0;
+    }
+    LeaveCriticalSection(&g_tw.lock);
+    return rc;
+}
+
+void fb_thumb_worker_clear(void) {
+    if (!g_tw.started) {
+        return;
+    }
+    EnterCriticalSection(&g_tw.lock);
+    if (g_tw.res_pixels) {
+        free(g_tw.res_pixels);
+        g_tw.res_pixels = NULL;
+    }
+    g_tw.res_bytes = 0;
+    g_tw.has_result = 0;
+    LeaveCriticalSection(&g_tw.lock);
+}
+
+int32_t fb_thumb_worker_busy(void) {
+    if (!g_tw.started) {
+        return 0;
+    }
+    EnterCriticalSection(&g_tw.lock);
+    int busy = g_tw.has_job || g_tw.busy;
+    LeaveCriticalSection(&g_tw.lock);
+    return busy;
+}
+
+// Signals stop, cancels queued/held work, discards an uncollected result and joins the
+// worker, so a decode running when the window closes finishes cleanly without leaks.
+void fb_thumb_worker_stop(void) {
+    if (!g_tw.started) {
+        return;
+    }
+    EnterCriticalSection(&g_tw.lock);
+    g_tw.stop = 1;
+    if (g_tw.job_path) {
+        free(g_tw.job_path);
+        g_tw.job_path = NULL;
+        g_tw.job_path_len = 0;
+    }
+    g_tw.has_job = 0;
+    if (g_tw.res_pixels) {
+        free(g_tw.res_pixels);
+        g_tw.res_pixels = NULL;
+    }
+    g_tw.res_bytes = 0;
+    g_tw.has_result = 0;
+    LeaveCriticalSection(&g_tw.lock);
+    SetEvent(g_tw.wake);
+    if (g_tw.thread) {
+        (void)WaitForSingleObject(g_tw.thread, INFINITE);
+        CloseHandle(g_tw.thread);
+        g_tw.thread = NULL;
+    }
+    if (g_tw.wake) {
+        CloseHandle(g_tw.wake);
+        g_tw.wake = NULL;
+    }
+    if (g_tw.lock_ready) {
+        DeleteCriticalSection(&g_tw.lock);
+        g_tw.lock_ready = 0;
+    }
+    memset(&g_tw, 0, sizeof(g_tw));
 }

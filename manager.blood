@@ -195,6 +195,110 @@ pub fn load_settings_at(path: str) -> LoadedSettings needs { std.sys.Fs } {
     }
 }
 
+/// One field changed by the window or `set`. Other fields come from the fresh file read
+/// under the settings mutex, so concurrent changes are kept.
+@derive(Eq, Show)
+pub enum SettingsChange {
+    Wallpaper(str)
+    Monitor(MonitorChoice)
+    Volume(u32)
+    Muted(bool)
+    AutoPause(bool)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsUpdateError {
+    LockTimeout
+    InvalidSettings
+    SaveFailed
+}
+
+pub struct SettingsUpdateResult {
+    pub settings: Settings
+    pub changed: bool
+}
+
+pub fn settings_equal(a: Settings, b: Settings) -> bool {
+    a.version == b.version && a.wallpaper == b.wallpaper && a.monitor == b.monitor &&
+        a.volume == b.volume && a.muted == b.muted && a.auto_pause == b.auto_pause
+}
+
+pub fn apply_settings_change(fresh: Settings, move change: SettingsChange) -> Settings {
+    match move change {
+        .Wallpaper(path) => Settings {
+            version: fresh.version
+            wallpaper: path.clone()
+            monitor: fresh.monitor
+            volume: fresh.volume
+            muted: fresh.muted
+            auto_pause: fresh.auto_pause
+        },
+        .Monitor(monitor) => Settings {
+            version: fresh.version
+            wallpaper: fresh.wallpaper.clone()
+            monitor
+            volume: fresh.volume
+            muted: fresh.muted
+            auto_pause: fresh.auto_pause
+        },
+        .Volume(volume) => Settings {
+            version: fresh.version
+            wallpaper: fresh.wallpaper.clone()
+            monitor: fresh.monitor
+            volume
+            muted: fresh.muted
+            auto_pause: fresh.auto_pause
+        },
+        .Muted(muted) => Settings {
+            version: fresh.version
+            wallpaper: fresh.wallpaper.clone()
+            monitor: fresh.monitor
+            volume: fresh.volume
+            muted
+            auto_pause: fresh.auto_pause
+        },
+        .AutoPause(auto_pause) => Settings {
+            version: fresh.version
+            wallpaper: fresh.wallpaper.clone()
+            monitor: fresh.monitor
+            volume: fresh.volume
+            muted: fresh.muted
+            auto_pause
+        },
+    }
+}
+
+pub fn settings_update_error_text(err: SettingsUpdateError) -> str {
+    match err {
+        .LockTimeout => "Settings are busy; try again.",
+        .InvalidSettings => "Settings were invalid; saved defaults were kept.",
+        .SaveFailed => "Could not save settings.",
+    }
+}
+
+/// Loads settings fresh under the named settings mutex, changes one field, saves atomically
+/// and reports whether anything changed. Callers notify the manager only when `changed`.
+pub fn settings_update_at(path: str, move change: SettingsChange) -> Result<SettingsUpdateResult, SettingsUpdateError> needs { std.sys.Fs, SettingsLock } {
+    if SettingsLock.lock(SETTINGS_LOCK_TIMEOUT_MS) != 1 {
+        return .Err(.LockTimeout)
+    }
+    defer { SettingsLock.unlock() }
+    let loaded = load_settings_at(path)
+    if loaded.status == .CorruptBackedUp {
+        return .Err(.InvalidSettings)
+    }
+    let before = loaded.settings.clone()
+    let next = apply_settings_change(loaded.settings, move change)
+    let changed = !settings_equal(before, next)
+    if changed {
+        match save_settings_at(path, next) {
+            .Ok(_) => {},
+            .Err(_) => return .Err(.SaveFailed),
+        }
+    }
+    .Ok(SettingsUpdateResult { settings: next, changed })
+}
+
 @derive(Copy, Eq)
 pub enum WallpaperState {
     None
@@ -379,9 +483,61 @@ pub const EV_CHILD_READY: u32 = 3u32
 pub const EV_CHILD_FAILED: u32 = 4u32
 pub const EV_CHILD_EXITED: u32 = 5u32
 pub const EV_RELOAD: u32 = 6u32
+pub const EV_MENU_OPEN_LIBRARY: u32 = 7u32
+pub const EV_REQUEST_PAUSE: u32 = 8u32
+pub const EV_REQUEST_RESUME: u32 = 9u32
 pub const CMD_PAUSE: u32 = 0u32
 pub const CMD_RESUME: u32 = 1u32
 pub const CMD_QUIT: u32 = 2u32
+pub const STATE_REPLY_TAG: u64 = 0xFB5A0000u64
+pub const SETTINGS_LOCK_TIMEOUT_MS: u32 = 500u32
+
+// Message requests and reply layout must match manager_protocol.h.
+@derive(Copy, Eq, Show)
+pub enum ManagerRequest {
+    Query
+    Pause
+    Resume
+}
+
+pub fn manager_request_wparam(req: ManagerRequest) -> u32 {
+    match req {
+        .Query => 0u32,
+        .Pause => 1u32,
+        .Resume => 2u32,
+    }
+}
+
+priv fn manager_request_for(wparam: u32) -> Option<ManagerRequest> {
+    match wparam {
+        0u32 => .Some(.Query),
+        1u32 => .Some(.Pause),
+        2u32 => .Some(.Resume),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ManagerState {
+    pub paused: bool = false
+    pub running: bool = false
+}
+
+priv fn manager_state_reply(paused: bool, running: bool) -> u64 {
+    STATE_REPLY_TAG | (if paused { 1u64 } else { 0u64 }) | (if running { 2u64 } else { 0u64 })
+}
+
+pub fn parse_manager_state_reply(reply: u64) -> Option<ManagerState> {
+    if (reply & 0xFFFF0000u64) != STATE_REPLY_TAG {
+        return .None
+    }
+    .Some(ManagerState { paused: (reply & 1u64) != 0u64, running: (reply & 2u64) != 0u64 })
+}
+
+extern service SettingsLock {
+    fn lock(timeout_ms: u32) -> i32 = "fb_settings_lock"
+    fn unlock() = "fb_settings_unlock"
+}
 
 extern service ManagerHost {
     fn init() -> i32 = "fb_mgr_init"
@@ -405,7 +561,13 @@ extern service ManagerHost {
     fn process_alive(pid: u32) -> i32 = "fb_mgr_process_alive"
     fn notify_running() -> i32 = "fb_mgr_notify_running"
     fn console_ctrl_install() -> i32 = "fb_mgr_console_ctrl_install"
+    fn find_window() -> u64 = "fb_mgr_find_window"
+    fn send_state(hwnd: u64, request: u32, timeout_ms: u32) -> i64 = "fb_mgr_send_state"
+    fn publish_state(reply: u64) = "fb_mgr_publish_state"
+    fn spawn_library(command_line: [u8]) -> i64 = "fb_mgr_spawn_library"
     fn test_killed(pidfile: [u8]) -> i32 = "fb_test_manager_killed"
+    fn test_hung_window() -> u64 = "fb_test_hung_window"
+    fn test_hung_close() = "fb_test_hung_window_close"
 }
 
 pub struct ManagerConfig {
@@ -474,6 +636,50 @@ pub fn tooltip_for(settings: Settings) -> str {
         "frame-blood"
     } else {
         "frame-blood - $name"
+    }
+}
+
+/// Whether the manager has a ready wallpaper child that is not failed or quitting.
+pub fn manager_running(m: Manager) -> bool {
+    match m.current {
+        .Some(c) => c.ready && !c.failed && !m.quitting,
+        .None => false,
+    }
+}
+
+pub fn manager_state_of(m: Manager) -> ManagerState {
+    ManagerState { paused: m.paused, running: manager_running(m) }
+}
+
+pub fn manager_publish(m: Manager) needs { ManagerHost } {
+    let st = manager_state_of(m)
+    ManagerHost.publish_state(manager_state_reply(st.paused, st.running))
+}
+
+pub fn library_command(cfg: ManagerConfig) -> str {
+    let args: Vec<str> = ["library"]
+    command_line(cfg.exe_path, args.view_of())
+}
+
+pub fn manager_open_library(cfg: ManagerConfig) needs { ManagerHost } {
+    let line = library_command(cfg)
+    let _ = ManagerHost.spawn_library(line)
+}
+
+/// Explicit pause or resume, idempotent and shared by the tray item and state requests.
+priv fn manager_apply_paused(mut m: Manager, want: bool) needs { ManagerHost } {
+    if m.quitting || m.paused == want {
+        return
+    }
+    m.paused = want
+    let _ = ManagerHost.set_paused(if want { 1u32 } else { 0u32 })
+    match m.current {
+        .Some(c) => {
+            if c.ready {
+                let _ = ManagerHost.control(c.token, if want { CMD_PAUSE } else { CMD_RESUME })
+            }
+        },
+        .None => {}
     }
 }
 
@@ -584,6 +790,7 @@ pub fn manager_start(mut m: Manager, cfg: ManagerConfig, now: u64) needs { Manag
             }
         }
     }
+    manager_publish(m)
 }
 
 priv fn stop_current(mut m: Manager, now: u64) needs { ManagerHost } {
@@ -605,6 +812,11 @@ priv fn stop_current(mut m: Manager, now: u64) needs { ManagerHost } {
 
 pub fn manager_request_switch(mut m: Manager, cfg: ManagerConfig, now: u64) needs { ManagerHost, std.sys.Fs } {
     if m.quitting {
+        return
+    }
+    // A switch already in progress coalesces newer requests instead of spawning another child.
+    if m.pending is .Some(_) {
+        m.reload_wanted = true
         return
     }
     match wallpaper_state(m.settings) {
@@ -642,21 +854,27 @@ pub fn manager_request_switch(mut m: Manager, cfg: ManagerConfig, now: u64) need
     }
 }
 
-pub fn manager_on_event(mut m: Manager, cfg: ManagerConfig, code: u32, a: u64, b: u64, now: u64) needs { ManagerHost, std.sys.Fs } {
+priv fn manager_on_event_inner(mut m: Manager, cfg: ManagerConfig, code: u32, a: u64, b: u64, now: u64) needs { ManagerHost, std.sys.Fs } {
+    if code == EV_REQUEST_PAUSE {
+        manager_apply_paused(mut m, true)
+        return
+    }
+    if code == EV_REQUEST_RESUME {
+        manager_apply_paused(mut m, false)
+        return
+    }
+    if code == EV_MENU_OPEN_LIBRARY {
+        if m.quitting {
+            return
+        }
+        manager_open_library(cfg)
+        return
+    }
     if code == EV_MENU_PAUSE {
         if m.quitting {
             return
         }
-        m.paused = !m.paused
-        let _ = ManagerHost.set_paused(if m.paused { 1u32 } else { 0u32 })
-        match m.current {
-            .Some(c) => {
-                if c.ready {
-                    let _ = ManagerHost.control(c.token, if m.paused { CMD_PAUSE } else { CMD_RESUME })
-                }
-            }
-            .None => {}
-        }
+        manager_apply_paused(mut m, !m.paused)
         return
     }
     if code == EV_MENU_QUIT {
@@ -703,6 +921,9 @@ pub fn manager_on_event(mut m: Manager, cfg: ManagerConfig, code: u32, a: u64, b
         let loaded = load_settings_at(cfg.settings_path)
         if loaded.status == .CorruptBackedUp {
             emit_notice(mut m, cfg, "frame-blood", "Settings were invalid; backed up to ${cfg.settings_path}.bak; keeping the current wallpaper")
+            return
+        }
+        if settings_equal(m.settings, loaded.settings) {
             return
         }
         m.settings = loaded.settings
@@ -840,6 +1061,11 @@ pub fn manager_on_event(mut m: Manager, cfg: ManagerConfig, code: u32, a: u64, b
         }
         return
     }
+}
+
+pub fn manager_on_event(mut m: Manager, cfg: ManagerConfig, code: u32, a: u64, b: u64, now: u64) needs { ManagerHost, std.sys.Fs } {
+    manager_on_event_inner(mut m, cfg, code, a, b, now)
+    manager_publish(m)
 }
 
 pub fn has_children(m: Manager) -> bool {
@@ -1018,6 +1244,7 @@ pub fn manager_pump(mut m: Manager, cfg: ManagerConfig, wait_ms: u32) needs { Ma
         manager_on_event(mut m, cfg, code, a, b, now_ms())
     }
     manager_tick(mut m, cfg, now_ms())
+    manager_publish(m)
 }
 
 /// Creates the folder of `path`. Accepts both separators, because
@@ -1127,7 +1354,7 @@ pub fn run_manager() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, Manag
     0u8
 }
 
-pub fn run_set(path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ManagerHost } fails { std.sys.IoError } {
+pub fn run_set(path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ManagerHost, SettingsLock } fails { std.sys.IoError } {
     if is_wallpaper_path_problem(path) {
         std.sys.Stdio.write_err_bytes("frame-blood: wallpaper must be a local file: '$path'\n")?
         return 1u8
@@ -1160,23 +1387,27 @@ pub fn run_set(path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, 
             return 1u8
         }
     }
-    let loaded = load_settings_at(settings_path)
-    let s = loaded.settings
-    s.wallpaper = full
-    match save_settings_at(settings_path, s) {
-        .Ok(_) => {}
-        .Err(msg) => {
-            std.sys.Stdio.write_err_bytes("frame-blood: $msg\n")?
+    match settings_update_at(settings_path, .Wallpaper(full.clone())) {
+        .Ok(out) => {
+            if out.changed {
+                let running = ManagerHost.notify_running()
+                let stored = out.settings.wallpaper
+                if running != 0 {
+                    let text = "frame-blood: wallpaper set to ${stored}\n"
+                    std.sys.Stdio.write_out(text)?
+                } else {
+                    let text = "frame-blood: wallpaper saved to ${stored} (no manager is running)\n"
+                    std.sys.Stdio.write_out(text)?
+                }
+            } else {
+                std.sys.Stdio.write_out("frame-blood: wallpaper unchanged\n")?
+            }
+        },
+        .Err(err) => {
+            let text = "frame-blood: ${settings_update_error_text(err)}\n"
+            std.sys.Stdio.write_err_bytes(text)?
             return 1u8
-        }
-    }
-    let running = ManagerHost.notify_running()
-    if running != 0 {
-        let text = "frame-blood: wallpaper set to ${s.wallpaper}\n"
-        std.sys.Stdio.write_out(text)?
-    } else {
-        let text = "frame-blood: wallpaper saved to ${s.wallpaper} (no manager is running)\n"
-        std.sys.Stdio.write_out(text)?
+        },
     }
     0u8
 }
