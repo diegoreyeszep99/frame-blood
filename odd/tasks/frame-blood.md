@@ -60,8 +60,9 @@ Linux, Live2D, application (`.exe`) wallpapers, playlists, YouTube/streams, self
 - [ ] **T5** (S1, S3, S5) Manager: tray icon, minimal `pkg/ui` window, library, start with Windows, worker supervision.
   **First usable release.** Steps, in order:
   - [x] T5.1 Settings file, manager with tray icon (pause, quit), supervised wallpaper process.
-  - [ ] T5.2 Window in the red and black palette with the library, thumbnails, options and adding files. Accept: matches the approved mockup (L52), including its paused, missing file and empty states.
+  - [x] T5.2 Window in the red and black palette with the library, thumbnails, options and adding files. Accept: matches the approved mockup (L52), including its paused, missing file and empty states.
   - [ ] T5.3 App icon, no console window, optional start with Windows.
+  - [ ] T5.4 A different wallpaper on each monitor, chosen from the library window (L60). After T5.3.
 - [ ] **T6** (S1, S3) Parsers: `.pkg`, `.tex` (LZ4, DXT1/3/5), `project.json`, `scene.json`.
   Accept: upstream's synthetic test cases ported, output compared with upstream on real files, fuzzed without crashes.
 - [ ] **T7** (S1) Scene gate: render one simple scene (image layers, one effect) with wgpu-native.
@@ -146,4 +147,5 @@ Risk review on T2, T3, T5 (autostart), T6 and T9.
   This settles the CPU doubt of L35 against frame-rust for this clip. Startup is warm (files already cached). The user confirmed Quit closes the manager and wallpaper; the `Not running` text with the window open was not reported.
 - **L59** Wallpaper Engine 2.9.0.74 repeated for L58: same 4K clip and monitor, seen playing in screenshots and with decoder use, 3 samples of 60 s in ONE run (not three), taken about 15 minutes after the others and with a Discord stream on the second monitor. `wallpaper64` only, its settings window closed. Averages: private 384 MB, working set 340 MB, VRAM 420 MB, CPU 4.1% of one core (3.9-4.3), GPU 3D 4.2%, decode 44%.
   Its RAM is likely inflated: that run had shown a scene wallpaper first. In L58 a fresh start with only this video, but paused, read 287 MB private, 240 MB working set and the same 420 MB of VRAM. Opening time not measured: its window covered the watched area in L58, and it did not close on a normal close request, so it was not restarted. Forced closes in the benchmark scripts probably triggered the safe mode prompt the user saw; do not force-close it again.
+- **L60** T5.2 closed: the user ran the live checks (pause, monitors 1/2/All, second double click, Quit with the window open) and answered "si funciono" for all of them together. New request, for later: "si presiono 1 y pongo un fondo que se ponga alli y si selecciono 2 y pogno otro fonod que sea individual, pero eso ya es como despues". Today one process and one decoder show the same file on every monitor (L34), and settings hold a single wallpaper, so this needs a settings change with migration (the version check resets unknown versions) and one decoder per distinct file. Memory with two different videos must be measured. The same file on all monitors must keep using one decoder.
 - **L12** T1 delivered, uncommitted. Reported by the worker: 4 tests pass, check and lint clean, exe exit codes correct.
