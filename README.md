@@ -12,12 +12,14 @@ or all monitors (`--monitor all|primary|N`, default all). Muted video uses one
 Windows Media Foundation reader and decoder shared by one Direct3D 11 video
 processor and two-buffer DirectComposition swapchain per monitor; libmpv is an
 optional fallback for GIF, formats Media Foundation cannot open and sound.
-Multi-monitor behavior is verified with hidden-window probes, not yet on a live
-multi-monitor desktop. The tray manager (T5.1) and the library window (T5.2)
+Multi-monitor playback, pause and Explorer-restart recovery were verified live
+on a two-monitor desktop; a display switch (unplug or Win+P), a fullscreen game,
+a locked session and battery saver are verified with hidden-window probes, not
+yet live. The tray manager and the library window
 with its own `library.json`, file picker, video thumbnails and manager link are
 in place. The app icon, the GUI-subsystem build without a console window and
-optional start with Windows (T5.3) are also in place; a different wallpaper per
-monitor (T5.4) comes later.
+optional start with Windows are also in place; a different wallpaper per
+monitor comes later.
 
 ## Usage
 
@@ -36,7 +38,7 @@ to that console, and started without one it creates no console window.
 PowerShell does not wait for it on plain redirection; use
 `.\frame_blood.exe --version | Out-Host` to wait and read `$LASTEXITCODE`.
 
-### Manager (T5.1)
+### Manager
 
 With no arguments, `frame_blood.exe` runs a manager with one hidden window and
 a tray icon: no other window is created. It is single instance through the
@@ -134,8 +136,8 @@ or delete the `frame-blood` value from
 
 `--monitor` applies to both commands and defaults to `all`. Monitors are
 numbered from 1 in a stable order: left to right, then top to bottom, then size
-and device id (on the two-monitor layout here, 1 is the left monitor at
--2560,0 and 2 is the primary at 0,0). An invalid number prints an error listing
+and device id (on a two-monitor layout with the primary at 0,0, the left
+monitor at -2560,0 is 1 and the primary is 2). An invalid number prints an error listing
 the monitors that exist with their size and position.
 
 `image` decodes the picture once and scales it once per distinct selected
