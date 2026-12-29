@@ -61,7 +61,7 @@ Linux, Live2D, application (`.exe`) wallpapers, playlists, YouTube/streams, self
   **First usable release.** Steps, in order:
   - [x] T5.1 Settings file, manager with tray icon (pause, quit), supervised wallpaper process.
   - [x] T5.2 Window in the red and black palette with the library, thumbnails, options and adding files. Accept: matches the approved mockup (L52), including its paused, missing file and empty states.
-  - [ ] T5.3 App icon, no console window, optional start with Windows.
+  - [x] T5.3 App icon, no console window, optional start with Windows. Live: no black window, tray drop, second double click opens the library, the switch, and a full sign-out sign-in at 12:02 started it from `Run` by itself.
   - [ ] T5.4 A different wallpaper on each monitor, chosen from the library window (L60). After T5.3.
 - [ ] **T6** (S1, S3) Parsers: `.pkg`, `.tex` (LZ4, DXT1/3/5), `project.json`, `scene.json`.
   Accept: upstream's synthetic test cases ported, output compared with upstream on real files, fuzzed without crashes.
@@ -161,4 +161,5 @@ Risk review on T2, T3, T5 (autostart), T6 and T9.
   Observed: `| Out-Host` waits and returns the exit code in Windows PowerShell; plain `>` of this executable in Windows PowerShell 5.1 gives an empty file, `cmd` works. No antivirus event in any build. A test command with broken quoting left an empty `cmd` window open and stalled the worker for half an hour; it was not the antivirus.
   Not run live yet: tray and window icons, double click, the switch, a real logon, Ctrl+C on a live wallpaper.
 - **L66** T5.3 merged (`596c799`) and run live. The user was given five steps (no black window and tray drop, second double click, switch, switch kept after reopening, sign out and in) and answered "si funciono" for all of them together. Checked right after: the `Run` value holds the quoted path of this executable, and the manager, wallpaper and library processes were running. The Windows session was still the one from 08:25, so the start at logon has NOT been seen yet; T5.3 stays open only for that.
+- **L67** T5.3 is closed: the user signed out and back in (boot 12:02, Explorer 12:03) and frame-blood started by itself from the `Run` entry, with the wallpaper up. The user approved the library fixes from L63 before T5.4: silent save failure, pictures decoded on the UI thread, and the code cleanup.
 - **L12** T1 delivered, uncommitted. Reported by the worker: 4 tests pass, check and lint clean, exe exit codes correct.
