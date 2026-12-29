@@ -52,7 +52,7 @@ Linux, Live2D, application (`.exe`) wallpapers, playlists, YouTube/streams, self
 
 - [ ] **T0** (S1) Probe Blood on Windows: callbacks, COM vtables, C shim, GUI executable, build times. Throwaway code.
 - [x] **T1** (S1, S2) Repo skeleton: git, `LICENSE` (GPL-3.0-only), README with attribution and "modified port" notice, `package.blood`, passing `blood test`.
-- [ ] **T2** (S1, S3) `frame-blood image.png`: static image behind the desktop icons on one monitor.
+- [x] **T2** (S1, S3) `frame-blood image.png`: static image behind the desktop icons on one monitor.
   Accept: icons stay on top and clickable; survives an Explorer restart; clean exit restores the desktop.
 - [x] **T3** (S1, S3) `frame-blood video.mp4`: looping video and GIF through libmpv.
   Accept: runs one hour without memory growth; RAM, CPU and GPU measured against upstream on the same file and machine.
@@ -118,4 +118,6 @@ Risk review on T2, T3, T5 (autostart), T6 and T9.
 - **L38** Improvement over upstream (S3, S7): coverage must add windows up. Seen live: two windows side by side hid the whole left monitor, but no single one covered it, so the video kept decoding.
 - **L39** probe.c (about 2200 lines of test code) ships inside the executable, because Blood 0.0.25 has no test-only C sources. Known, accepted for now.
 - **L40** Live Explorer restart, build 26300: the program survived and reattached both windows, but the video stayed hidden. The new `Progman` had no child `WorkerW`, and one created later with `0x052C` appeared in front of our windows. Fix in progress: request the layer before attaching, at first start as well (a fresh boot has the same state), and add upstream's Z-order guard. Requesting the layer and moving our windows back behind the icons by hand made the video visible again, confirmed by the user. This settles L16. T2 stays open until the restart is repeated.
+- **L41** Merged (`a7f1d02`), 101 tests pass: the desktop layer is requested before attaching, a Z-order guard runs every second, and coverage adds windows up. Live Explorer restart at 18:11:29 with `frame_blood` running since 18:11:17: both windows came back by themselves in the right order (icons, ours, `WorkerW`). T2 is closed.
+- **L42** T4 still needs live confirmation of a display switch (Win+P), a fullscreen game, a locked session and battery saver. T5 starts with a probe of `pkg/ui` on Windows with Blood 0.0.25.
 - **L12** T1 delivered, uncommitted. Reported by the worker: 4 tests pass, check and lint clean, exe exit codes correct.
