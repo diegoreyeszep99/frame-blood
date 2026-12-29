@@ -60,8 +60,12 @@ static int g_console_handler_installed;
 static int g_tray_added;
 static int g_tray_wanted;
 static int g_tray_paused;
+static int g_tray_test_fail_remaining;
+static int g_tray_test_bypass_shell;
+static int g_tray_test_add_calls;
 static NOTIFYICONDATAW g_tray_nid;
 static HICON g_tray_icon;
+static int g_tray_icon_owned;
 static FbMgrEvent g_events[FB_MGR_EVENT_CAP];
 static int g_event_head;
 static int g_event_count;
@@ -184,15 +188,40 @@ static FbMgrChild *find_child_by_pid(DWORD pid) {
     return NULL;
 }
 
+static void tray_icon_release(void) {
+    if (g_tray_icon && g_tray_icon_owned) {
+        DestroyIcon(g_tray_icon);
+    }
+    g_tray_icon = NULL;
+    g_tray_icon_owned = 0;
+}
+
+static void tray_icon_load(void) {
+    tray_icon_release();
+    int cx = GetSystemMetrics(SM_CXSMICON);
+    int cy = GetSystemMetrics(SM_CYSMICON);
+    if (cx <= 0) {
+        cx = 16;
+    }
+    if (cy <= 0) {
+        cy = 16;
+    }
+    HICON loaded = (HICON)LoadImageW(g_mgr_hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    if (loaded) {
+        g_tray_icon = loaded;
+        g_tray_icon_owned = 1;
+    } else {
+        g_tray_icon = LoadIconW(NULL, IDI_APPLICATION);
+        g_tray_icon_owned = 0;
+    }
+}
+
 static int tray_add_internal(void) {
     if (!g_mgr_hwnd) {
         return 0;
     }
     if (!g_tray_icon) {
-        g_tray_icon = LoadIconW(g_mgr_hinst, MAKEINTRESOURCEW(1));
-        if (!g_tray_icon) {
-            g_tray_icon = LoadIconW(NULL, IDI_APPLICATION);
-        }
+        tray_icon_load();
     }
     g_tray_nid.cbSize = sizeof(g_tray_nid);
     g_tray_nid.hWnd = g_mgr_hwnd;
@@ -200,7 +229,18 @@ static int tray_add_internal(void) {
     g_tray_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_tray_nid.uCallbackMessage = FB_MGR_TRAY_CB;
     g_tray_nid.hIcon = g_tray_icon;
-    BOOL ok = Shell_NotifyIconW(NIM_ADD, &g_tray_nid);
+    int ok;
+    if (g_tray_test_bypass_shell) {
+        g_tray_test_add_calls++;
+        if (g_tray_test_fail_remaining > 0) {
+            g_tray_test_fail_remaining--;
+            ok = 0;
+        } else {
+            ok = 1;
+        }
+    } else {
+        ok = Shell_NotifyIconW(NIM_ADD, &g_tray_nid) ? 1 : 0;
+    }
     g_tray_added = ok ? 1 : 0;
     return g_tray_added;
 }
@@ -265,6 +305,8 @@ static void child_message_to_event(UINT msg, WPARAM wp, int failed) {
 static LRESULT CALLBACK mgr_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_msg_taskbar != 0u && msg == g_msg_taskbar) {
         if (g_tray_wanted) {
+            g_tray_added = 0;
+            tray_icon_load();
             (void)tray_add_internal();
         }
         return 0;
@@ -365,7 +407,11 @@ int32_t fb_mgr_init(void) {
     g_tray_added = 0;
     g_tray_wanted = 0;
     g_tray_paused = 0;
+    g_tray_test_fail_remaining = 0;
+    g_tray_test_bypass_shell = 0;
+    g_tray_test_add_calls = 0;
     g_tray_icon = NULL;
+    g_tray_icon_owned = 0;
     memset(&g_tray_nid, 0, sizeof(g_tray_nid));
     return 1;
 }
@@ -410,12 +456,7 @@ void fb_mgr_cleanup(void) {
         CloseHandle(g_done_event);
         g_done_event = NULL;
     }
-    if (g_tray_icon) {
-        if (g_tray_icon != LoadIconW(NULL, IDI_APPLICATION)) {
-            DestroyIcon(g_tray_icon);
-        }
-        g_tray_icon = NULL;
-    }
+    tray_icon_release();
     g_event_head = 0;
     g_event_count = 0;
 }
@@ -478,7 +519,29 @@ int32_t fb_mgr_tray_add(const uint8_t *tooltip, size_t tooltip_len) {
     }
     copy_utf8_to_wide_fixed(tooltip, tooltip_len, g_tray_nid.szTip, 128);
     g_tray_wanted = 1;
+    if (g_tray_added) {
+        return 1;
+    }
     return tray_add_internal();
+}
+
+int32_t fb_test_tray_fail_first(uint32_t failures) {
+    g_tray_test_fail_remaining = (int)failures;
+    g_tray_test_bypass_shell = 1;
+    g_tray_test_add_calls = 0;
+    g_tray_added = 0;
+    g_tray_wanted = 0;
+    return 1;
+}
+
+void fb_test_tray_reset(void) {
+    g_tray_test_fail_remaining = 0;
+    g_tray_test_bypass_shell = 0;
+    g_tray_test_add_calls = 0;
+}
+
+int32_t fb_test_tray_add_calls(void) {
+    return g_tray_test_add_calls;
 }
 
 int32_t fb_mgr_tray_remove(void) {

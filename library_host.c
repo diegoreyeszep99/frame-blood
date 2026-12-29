@@ -1157,6 +1157,64 @@ int32_t fb_library_focus_existing(void) {
     (void)SetForegroundWindow(hwnd);
     return 1;
 }
+static HICON g_lib_icon_big;
+static HICON g_lib_icon_small;
+static int g_lib_icon_loaded;
+static HWND g_lib_icon_found;
+
+static BOOL CALLBACK library_icon_proc(HWND hwnd, LPARAM lp) {
+    (void)lp;
+    if (!IsWindow(hwnd)) {
+        return TRUE;
+    }
+    wchar_t title[64];
+    if (GetWindowTextW(hwnd, title, 64) == 0 || wcscmp(title, L"frame-blood") != 0) {
+        return TRUE;
+    }
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, 64) == 0 || wcscmp(cls, L"BloodUiWindowClass") != 0) {
+        return TRUE;
+    }
+    DWORD pid = 0u;
+    if (GetWindowThreadProcessId(hwnd, &pid) == 0u || pid != GetCurrentProcessId()) {
+        return TRUE;
+    }
+    g_lib_icon_found = hwnd;
+    return FALSE;
+}
+
+// The `ui` window class sets no icon, so find this process's library window and
+// send it the embedded big and small icons.
+int32_t fb_library_apply_icon(void) {
+    if (!g_lib_icon_loaded) {
+        HINSTANCE hinst = GetModuleHandleW(NULL);
+        int big_w = GetSystemMetrics(SM_CXICON);
+        int big_h = GetSystemMetrics(SM_CYICON);
+        int small_w = GetSystemMetrics(SM_CXSMICON);
+        int small_h = GetSystemMetrics(SM_CYSMICON);
+        if (big_w <= 0) big_w = 32;
+        if (big_h <= 0) big_h = 32;
+        if (small_w <= 0) small_w = 16;
+        if (small_h <= 0) small_h = 16;
+        g_lib_icon_big = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, big_w, big_h, LR_DEFAULTCOLOR);
+        g_lib_icon_small = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, small_w, small_h, LR_DEFAULTCOLOR);
+        g_lib_icon_loaded = 1;
+    }
+    g_lib_icon_found = NULL;
+    (void)EnumWindows(library_icon_proc, 0);
+    HWND hwnd = g_lib_icon_found;
+    if (!hwnd || !IsWindow(hwnd)) {
+        return 0;
+    }
+    if (g_lib_icon_big) {
+        (void)SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_lib_icon_big);
+    }
+    if (g_lib_icon_small) {
+        (void)SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_lib_icon_small);
+    }
+    return 1;
+}
+
 static HANDLE g_library_mutex;
 static wchar_t g_library_mutex_name[128] = L"Local\\frame-blood-library";
 
@@ -1198,6 +1256,15 @@ void fb_library_release_single(void) {
         CloseHandle(g_library_mutex);
         g_library_mutex = NULL;
     }
+    if (g_lib_icon_big) {
+        DestroyIcon(g_lib_icon_big);
+    }
+    if (g_lib_icon_small) {
+        DestroyIcon(g_lib_icon_small);
+    }
+    g_lib_icon_big = NULL;
+    g_lib_icon_small = NULL;
+    g_lib_icon_loaded = 0;
 }
 
 // ---------------------------------------------------------------------------

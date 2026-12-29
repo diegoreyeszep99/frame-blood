@@ -503,7 +503,7 @@ test "headless UI click and keyboard select and apply cards" {
 }
 
 test "library single instance mutex sends a second open to focus the existing window" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive, AppHost } {
         // A private mutex name keeps a real library window on the desktop out of this test.
         let mutex_name = std.bytes.of_str("Local\\frame-blood-library-test")
         assert LibraryHost.test_library_mutex_name(mutex_name.view_of()) == 1
@@ -513,8 +513,8 @@ test "library single instance mutex sends a second open to focus the existing wi
         defer LibraryHost.test_library_window_close()
         assert hwnd != 0u64
         assert LibraryHost.focus_existing() == 1
-        // A second process path exits at once through run_library, without opening ui.
-        assert run_library()? == 0
+        // A second process path exits at once through the library startup path, without opening ui.
+        assert run_library_inner(false) == 0
         LibraryHost.release_single()
         assert LibraryHost.acquire_single() == 1
         LibraryHost.release_single()

@@ -37,6 +37,7 @@ extern service LibraryHost {
     fn test_fake_picker_pings() -> i32 = "fb_test_fake_picker_pings"
     fn test_fake_picker_end() = "fb_test_fake_picker_end"
     fn test_pump_messages() = "fb_test_pump_messages"
+    fn apply_window_icon() -> i32 = "fb_library_apply_icon"
 }
 
 @derive(Copy, Eq, Show)

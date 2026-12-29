@@ -1,0 +1,289 @@
+namespace frame_blood
+
+@derive(Copy, Eq, Show)
+priv enum FakeAutostartKind {
+    Value
+    Missing
+    Invalid
+    Error
+}
+
+priv struct FakeAutostartData {
+    path: str
+    stored: str
+    kind: FakeAutostartKind
+    read_err: u32
+    enable_code: i32
+    disable_code: i32
+    reads: u64
+    enables: u64
+    disables: u64
+}
+
+priv struct FakeAutostartReply {
+    kind: FakeAutostartKind
+    stored: str
+    err: u32
+}
+
+priv service AutostartTestControl {
+    fn reset(path: str, stored: str, kind: FakeAutostartKind, read_err: u32, enable_code: i32, disable_code: i32)
+    fn reads() -> u64
+    fn enables() -> u64
+    fn disables() -> u64
+}
+
+priv layer AutostartFake: Autostart, AutostartTestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeAutostartData>> =
+        std.sync.Shared.new_mutex<FakeAutostartData>(FakeAutostartData {
+            path: "C:\\apps\\frame_blood.exe"
+            stored: ""
+            kind: .Missing
+            read_err: 0u32
+            enable_code: 0i32
+            disable_code: 0i32
+            reads: 0u64
+            enables: 0u64
+            disables: 0u64
+        })
+
+    fn reset(path: str, stored: str, kind: FakeAutostartKind, read_err: u32, enable_code: i32, disable_code: i32) {
+        std.sync.Shared.with_mutex<FakeAutostartData, ()>(state) { mut data =>
+            data.path = path.clone()
+            data.stored = stored.clone()
+            data.kind = kind
+            data.read_err = read_err
+            data.enable_code = enable_code
+            data.disable_code = disable_code
+            data.reads = 0u64
+            data.enables = 0u64
+            data.disables = 0u64
+        }
+    }
+
+    fn reads() -> u64 {
+        std.sync.Shared.with_mutex<FakeAutostartData, u64>(state) { mut data => data.reads }
+    }
+
+    fn enables() -> u64 {
+        std.sync.Shared.with_mutex<FakeAutostartData, u64>(state) { mut data => data.enables }
+    }
+
+    fn disables() -> u64 {
+        std.sync.Shared.with_mutex<FakeAutostartData, u64>(state) { mut data => data.disables }
+    }
+
+    fn read(mut out: [u8], mut err: u32) -> i32 {
+        let reply = std.sync.Shared.with_mutex<FakeAutostartData, FakeAutostartReply>(state) { mut data =>
+            data.reads += 1u64
+            FakeAutostartReply { kind: data.kind, stored: data.stored.clone(), err: data.read_err }
+        }
+        match reply.kind {
+            .Value => {
+                let n = reply.stored.len()
+                if n + 1u64 > out.len() {
+                    err = 0u32
+                    return -1i32
+                }
+                for i in 0..n {
+                    out[i] = reply.stored.byte(i)
+                }
+                out[n] = 0u8
+                err = 0u32
+                1i32
+            }
+            .Missing => {
+                err = 0u32
+                0i32
+            }
+            .Invalid => {
+                err = 0u32
+                -1i32
+            }
+            .Error => {
+                err = reply.err
+                -2i32
+            }
+        }
+    }
+
+    fn enable() -> i32 {
+        std.sync.Shared.with_mutex<FakeAutostartData, i32>(state) { mut data =>
+            data.enables += 1u64
+            data.enable_code
+        }
+    }
+
+    fn disable() -> i32 {
+        std.sync.Shared.with_mutex<FakeAutostartData, i32>(state) { mut data =>
+            data.disables += 1u64
+            data.disable_code
+        }
+    }
+
+    fn self_path(mut out: [u8]) -> i64 {
+        let path = std.sync.Shared.with_mutex<FakeAutostartData, str>(state) { mut data => data.path.clone() }
+        let n = path.len()
+        if n + 1u64 > out.len() {
+            return -1i64
+        }
+        for i in 0..n {
+            out[i] = path.byte(i)
+        }
+        out[n] = 0u8
+        n.to_i64()
+    }
+}
+
+test "autostart matches only the quoted own path ignoring case" {
+    let exe = "C:\\Program Files\\frame-blood\\frame_blood.exe"
+    assert autostart_value_matches("\"C:\\Program Files\\frame-blood\\frame_blood.exe\"", exe)
+    assert autostart_value_matches("\"c:\\program files\\FRAME-BLOOD\\frame_blood.EXE\"", exe)
+    assert !autostart_value_matches("C:\\Program Files\\frame-blood\\frame_blood.exe", exe)
+    assert !autostart_value_matches("\"D:\\other\\frame_blood.exe\"", exe)
+    assert !autostart_value_matches("\"C:\\Program Files\\frame-blood\\frame_blood.exe\" --hidden", exe)
+    assert !autostart_value_matches("", exe)
+}
+
+test "autostart state reports on, off, stale path, wrong type and read errors" {
+    provide { AutostartFake } {
+        let exe = "C:\\apps\\frame_blood.exe"
+        AutostartTestControl.reset(exe, "\"C:\\apps\\frame_blood.exe\"", .Value, 0u32, 0i32, 0i32)
+        assert autostart_query() == .On
+        assert AutostartTestControl.reads() == 1u64
+        AutostartTestControl.reset(exe, "\"C:\\apps\\FRAME_BLOOD.EXE\"", .Value, 0u32, 0i32, 0i32)
+        assert autostart_query() == .On
+        AutostartTestControl.reset(exe, "", .Missing, 0u32, 0i32, 0i32)
+        assert autostart_query() == .Off
+        AutostartTestControl.reset(exe, "\"C:\\old folder\\frame_blood.exe\"", .Value, 0u32, 0i32, 0i32)
+        assert autostart_query() == .Off
+        AutostartTestControl.reset(exe, "\"C:\\apps\\frame_blood.exe\"", .Invalid, 0u32, 0i32, 0i32)
+        assert autostart_query() == .Off
+        AutostartTestControl.reset(exe, "", .Error, 5u32, 0i32, 0i32)
+        assert autostart_query() == .Failed(5u32)
+        AutostartTestControl.reset("", "", .Missing, 0u32, 0i32, 0i32)
+        assert autostart_query() == .NoPath
+    }
+}
+
+test "autostart failure keeps the switch off with a notice and no settings or reload" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock, AutostartFake } {
+        let td = std.r#test.TempDir.with_prefix("fb-autostart-ui")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let settings_path = td.join("settings.json")?
+        let base = lib_test_settings("C:\\pics\\a.png")
+        assert save_settings_at(settings_path, base).is_ok()
+        let before = lib_temp_text(settings_path)
+
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let exe = "C:\\apps\\frame_blood.exe"
+        AutostartTestControl.reset(exe, "", .Missing, 0u32, 0i32, 0i32)
+
+        let s = LibraryState {}
+        let app = library_app(move s)
+        // Toggling asks for autostart only, not a settings change.
+        match library_update(mut app.state, .ToggleAutostart) {
+            .Some(.SetAutostart { on }) => assert on,
+            _ => assert false,
+        }
+        assert app.state.autostart
+
+        // Failure reverts the switch and shows a notice.
+        AutostartTestControl.reset(exe, "", .Missing, 0u32, 5i32, 0i32)
+        let _ = apply_autostart_change(mut app, true)
+        assert !app.state.autostart
+        assert !app.state.notice.is_empty()
+        assert app.state.notice.contains("5")
+        assert AutostartTestControl.enables() == 1u64
+        assert lib_temp_text(settings_path) == before
+        // No manager reload message was posted.
+        let _ = ManagerHost.wait(20u32)
+        let code: u32 = 0u32
+        let a: u64 = 0u64
+        let b: u64 = 0u64
+        assert ManagerHost.pop_event(mut code, mut a, mut b) == 0
+
+        // Success clears the notice and keeps the new state.
+        AutostartTestControl.reset(exe, "", .Missing, 0u32, 0i32, 0i32)
+        app.state.notice = ""
+        let _ = apply_autostart_change(mut app, true)
+        assert app.state.autostart
+        assert app.state.notice.is_empty()
+        assert AutostartTestControl.enables() == 1u64
+        let _ = apply_autostart_change(mut app, false)
+        assert !app.state.autostart
+        assert AutostartTestControl.disables() == 1u64
+        assert lib_temp_text(settings_path) == before
+    }
+}
+
+test "window open reads autostart from the registry state" {
+    provide { AutostartFake } {
+        let exe = "C:\\apps\\frame_blood.exe"
+        let s = LibraryState {}
+        let app = library_app(move s)
+        AutostartTestControl.reset(exe, "\"C:\\apps\\frame_blood.exe\"", .Value, 0u32, 0i32, 0i32)
+        load_autostart_state(mut app)
+        assert app.state.autostart
+        assert app.state.notice.is_empty()
+        let app2 = library_app(LibraryState {})
+        AutostartTestControl.reset(exe, "\"D:\\elsewhere\\frame_blood.exe\"", .Value, 0u32, 0i32, 0i32)
+        load_autostart_state(mut app2)
+        assert !app2.state.autostart
+        let app3 = library_app(LibraryState {})
+        AutostartTestControl.reset(exe, "", .Error, 13u32, 0i32, 0i32)
+        load_autostart_state(mut app3)
+        assert !app3.state.autostart
+        assert !app3.state.notice.is_empty()
+        let app4 = library_app(LibraryState {})
+        AutostartTestControl.reset("", "", .Missing, 0u32, 0i32, 0i32)
+        load_autostart_state(mut app4)
+        assert !app4.state.autostart
+        assert !app4.state.notice.is_empty()
+        assert !app4.state.notice.contains("error")
+    }
+}
+
+test "autostart registry round trip, stale path and wrong type" {
+    provide { AutostartSys, AutostartLive, AutostartTestHost } {
+        assert AutostartTestHost.begin() == 1
+        assert AutostartTestHost.mode() == 1
+        defer AutostartTestHost.end()
+        assert autostart_query() == .Off
+        assert autostart_set(true).is_ok()
+        assert autostart_query() == .On
+        assert autostart_set(false).is_ok()
+        assert autostart_query() == .Off
+        // Disabling again is harmless.
+        assert autostart_set(false).is_ok()
+
+        let path_buf: Vec<u8> = std.Vec.filled(AUTOSTART_BUF_BYTES, 0u8)
+        let n = Autostart.self_path(mut path_buf.view_of_mut())
+        assert n > 0i64
+        let exe = std.text.from_utf8_slice(path_buf[0..n.to_u64()]) ?? ""
+        assert !exe.is_empty()
+        let own = autostart_expected(exe)
+        assert autostart_value_matches(own, exe)
+
+        // Stale path from another folder is off.
+        let stale_bytes = std.bytes.of_str("\"C:\\old folder\\frame_blood.exe\"")
+        assert AutostartTestHost.write_sz(stale_bytes.view_of(), 1u32, 1u32) == 0
+        assert autostart_query() == .Off
+
+        // Wrong registry type is off.
+        let own_bytes = std.bytes.of_str(own)
+        assert AutostartTestHost.write_sz(own_bytes.view_of(), 2u32, 1u32) == 0
+        assert autostart_query() == .Off
+
+        // A well-formed value for the own path is on.
+        assert AutostartTestHost.write_sz(own_bytes.view_of(), 1u32, 1u32) == 0
+        assert autostart_query() == .On
+        assert autostart_set(false).is_ok()
+        assert autostart_query() == .Off
+
+        // Ending test mode leaves the subkey pointed at the test key.
+        AutostartTestHost.end()
+        assert AutostartTestHost.mode() == 1
+    }
+}

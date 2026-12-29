@@ -215,6 +215,60 @@ priv fn pump_until_done(mut m: Manager, cfg: ManagerConfig, timeout_ms: u64) -> 
     m.done
 }
 
+test "tray add retries every 2 s until it succeeds without duplicating the icon" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-tray")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        assert ManagerHost.test_tray_fail_first(2u32) == 1
+        defer ManagerHost.test_tray_reset()
+        let cfg = ManagerConfig {
+            exe_path: "C:\\frame_blood.exe"
+            settings_path: settings_path.clone()
+            log_path
+            stub_mode: ""
+            tray: true
+        }
+        let loaded = load_settings_at(settings_path)
+        let m = manager_new(loaded)
+        let t0 = 100000u64
+        manager_start(mut m, cfg, t0)
+        assert !m.tray_added
+        assert m.tray_retry_at_ms == .Some(t0 + TRAY_RETRY_MS)
+        assert ManagerHost.test_tray_add_calls() == 1
+        // Before the retry time nothing happens.
+        manager_tick(mut m, cfg, t0 + TRAY_RETRY_MS - 1u64)
+        assert !m.tray_added
+        assert ManagerHost.test_tray_add_calls() == 1
+        // Second attempt fails, schedules the next retry.
+        manager_tick(mut m, cfg, t0 + TRAY_RETRY_MS)
+        assert !m.tray_added
+        assert m.tray_retry_at_ms == .Some(t0 + TRAY_RETRY_MS * 2u64)
+        assert ManagerHost.test_tray_add_calls() == 2
+        // Third attempt succeeds and clears the retry.
+        manager_tick(mut m, cfg, t0 + TRAY_RETRY_MS * 2u64)
+        assert m.tray_added
+        assert m.tray_retry_at_ms is .None
+        assert ManagerHost.test_tray_add_calls() == 3
+        // Later ticks never add again while running.
+        manager_tick(mut m, cfg, t0 + TRAY_RETRY_MS * 8u64)
+        assert ManagerHost.test_tray_add_calls() == 3
+        // Quitting stops retries even when the tray was never added.
+        let m2 = manager_new(load_settings_at(settings_path))
+        ManagerHost.test_tray_fail_first(1u32)
+        manager_start(mut m2, cfg, t0)
+        assert !m2.tray_added
+        assert ManagerHost.test_tray_add_calls() == 1
+        manager_on_event(mut m2, cfg, EV_MENU_QUIT, 0u64, 0u64, t0 + 1u64)
+        assert m2.done
+        manager_tick(mut m2, cfg, t0 + TRAY_RETRY_MS * 3u64)
+        assert ManagerHost.test_tray_add_calls() == 1
+    }
+}
+
 test "manager stub ready, pause, resume and quit leave no child behind" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost } {
         let td = std.r#test.TempDir.with_prefix("fb-mgr-ready")?
