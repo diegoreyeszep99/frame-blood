@@ -5,6 +5,7 @@
 
 #include "host_internal.h"
 #include "manager_protocol.h"
+#include <objbase.h>
 #include <psapi.h>
 #include <shellapi.h>
 #include <stdio.h>
@@ -2788,5 +2789,97 @@ void fb_test_library_window_close(void) {
     if (g_test_lib_class) {
         UnregisterClassW(L"BloodUiWindowClass", GetModuleHandleW(NULL));
         g_test_lib_class = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake picker thread for the async-picker test: a separate STA thread disables/
+// re-enables the hidden owner window (cross-thread EnableWindow) and sends
+// SendMessageTimeout pings to the owner while the picker is pending.
+static HANDLE g_fake_pick_thread;
+static HANDLE g_fake_pick_stop;
+static HANDLE g_fake_pick_enabled;
+static volatile LONG g_fake_pick_enable_done;
+static volatile LONG g_fake_pick_pings;
+
+static DWORD WINAPI fb_fake_pick_thread_proc(LPVOID arg) {
+    HWND owner = (HWND)(uintptr_t)arg;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    EnableWindow(owner, FALSE);
+    InterlockedExchange(&g_fake_pick_enable_done, 1);
+    SetEvent(g_fake_pick_enabled);
+    for (;;) {
+        if (WaitForSingleObject(g_fake_pick_stop, 0u) == WAIT_OBJECT_0) {
+            break;
+        }
+        DWORD_PTR result = 0;
+        if (SendMessageTimeoutW(owner, WM_NULL, 0u, 0u, SMTO_ABORTIFHUNG, 200u, &result) != 0) {
+            (void)InterlockedIncrement(&g_fake_pick_pings);
+        }
+    }
+    EnableWindow(owner, TRUE);
+    if (SUCCEEDED(hr)) {
+        CoUninitialize();
+    }
+    return 0;
+}
+
+int32_t fb_test_fake_picker_begin(uint64_t owner_hwnd) {
+    if (g_fake_pick_thread) {
+        return 0;
+    }
+    InterlockedExchange(&g_fake_pick_enable_done, 0);
+    InterlockedExchange(&g_fake_pick_pings, 0);
+    g_fake_pick_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_fake_pick_enabled = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_fake_pick_stop || !g_fake_pick_enabled) {
+        return 0;
+    }
+    g_fake_pick_thread = CreateThread(NULL, 0, fb_fake_pick_thread_proc, (LPVOID)(uintptr_t)owner_hwnd, 0, NULL);
+    if (!g_fake_pick_thread) {
+        return 0;
+    }
+    return 1;
+}
+
+int32_t fb_test_fake_picker_enable_done(void) {
+    return (int32_t)InterlockedCompareExchange(&g_fake_pick_enable_done, 0, 0);
+}
+
+int32_t fb_test_fake_picker_pings(void) {
+    return (int32_t)InterlockedCompareExchange(&g_fake_pick_pings, 0, 0);
+}
+
+void fb_test_fake_picker_end(void) {
+    if (g_fake_pick_thread) {
+        SetEvent(g_fake_pick_stop);
+        for (;;) {
+            if (WaitForSingleObject(g_fake_pick_thread, 10u) == WAIT_OBJECT_0) {
+                break;
+            }
+            MSG msg;
+            while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        CloseHandle(g_fake_pick_thread);
+        g_fake_pick_thread = NULL;
+    }
+    if (g_fake_pick_stop) {
+        CloseHandle(g_fake_pick_stop);
+        g_fake_pick_stop = NULL;
+    }
+    if (g_fake_pick_enabled) {
+        CloseHandle(g_fake_pick_enabled);
+        g_fake_pick_enabled = NULL;
+    }
+}
+
+void fb_test_pump_messages(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 }

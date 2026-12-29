@@ -19,6 +19,8 @@
 #define LH_MAX_READS 150u
 #define LH_PICK_LIMIT 500u
 
+void fb_library_free(uint64_t handle);
+
 // Manual interface ids: plain C has no __uuidof.
 static const GUID LH_IID_IFileOpenDialog = {
     0xd57c7288, 0xd4ad, 0x4768, { 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60 }
@@ -277,8 +279,9 @@ static void thumb_scale_rgba(const uint8_t *base, int64_t pitch, uint32_t cx, ui
 // Decodes one early frame with a source reader in system memory. The caller
 // must keep the thread's COM state compatible: CoInitializeEx(MTA) is tried
 // and RPC_E_CHANGED_MODE (an existing STA) is accepted.
-int32_t fb_thumb_frame(const uint8_t *path, size_t path_len, uint32_t dst_w, uint32_t dst_h,
-                       uint8_t *out, size_t out_cap, uint8_t *err, size_t err_len) {
+static int32_t thumb_frame_impl(const uint8_t *path, size_t path_len, uint32_t dst_w, uint32_t dst_h,
+                                  uint8_t *out, size_t out_cap, uint8_t *err, size_t err_len,
+                                  const volatile int *cancel) {
     fb_err_clear(err, err_len);
     if (!path || path_len == 0) {
         fb_err_set(err, err_len, "invalid video path");
@@ -481,6 +484,10 @@ int32_t fb_thumb_frame(const uint8_t *path, size_t path_len, uint32_t dst_w, uin
     int retried_start = 0;
     int have_sample = 0;
     for (uint32_t reads = 0; reads < LH_MAX_READS && !have_sample; reads++) {
+        if (cancel && *cancel) {
+            fb_err_set(err, err_len, "cancelled");
+            goto done;
+        }
         DWORD actual = 0;
         DWORD flags = 0;
         LONGLONG ts = 0;
@@ -592,6 +599,10 @@ done:
     return rc;
 }
 
+int32_t fb_thumb_frame(const uint8_t *path, size_t path_len, uint32_t dst_w, uint32_t dst_h,
+                       uint8_t *out, size_t out_cap, uint8_t *err, size_t err_len) {
+    return thumb_frame_impl(path, path_len, dst_w, dst_h, out, out_cap, err, err_len, NULL);
+}
 // ---------------------------------------------------------------------------
 // Native file picker
 
@@ -717,7 +728,6 @@ static PickResult *pick_files_in_apartment(uint64_t owner_hwnd, const uint8_t *f
     IShellItemArray *items = NULL;
     PickBuf buf;
     memset(&buf, 0, sizeof(buf));
-    int32_t kept = 0;
     int have_list = 0;
     PickResult *result = NULL;
 
@@ -777,7 +787,6 @@ static PickResult *pick_files_in_apartment(uint64_t owner_hwnd, const uint8_t *f
     if (!pick_collect_items(items, &buf, &count, err, err_len)) {
         goto done;
     }
-    kept = (int32_t)count;
     have_list = 1;
 
 pack:
@@ -789,10 +798,10 @@ pack:
         }
         result->data = buf.data;
         result->len = buf.len;
-        result->count = (uint32_t)kept;
+        result->count = count;
         buf.data = NULL;
-        *out_count = (uint32_t)kept;
-        *out_bytes = (uint64_t)result->len;
+        if (out_count) *out_count = count;
+        if (out_bytes) *out_bytes = (uint64_t)result->len;
     }
 
 done:
@@ -804,73 +813,186 @@ done:
     return result;
 }
 
-typedef struct PickThreadArgs {
+typedef struct PickSession {
+    HANDLE thread;
+    HANDLE done;
+    DWORD thread_id;
+    int active;
+    int abandoned;
     uint64_t owner_hwnd;
-    const uint8_t *filter_name;
+    uint8_t *filter_name;
     size_t name_len;
-    const uint8_t *filter_pattern;
+    uint8_t *filter_pattern;
     size_t pattern_len;
-    uint32_t *out_count;
-    uint64_t *out_bytes;
-    uint8_t *err;
-    size_t err_len;
     PickResult *result;
-} PickThreadArgs;
+    uint32_t out_count;
+    uint64_t out_bytes;
+    uint8_t err[512];
+} PickSession;
+
+static PickSession g_pick;
 
 static DWORD WINAPI pick_thread_proc(LPVOID arg) {
-    PickThreadArgs *a = (PickThreadArgs *)arg;
+    (void)arg;
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) {
-        lh_err_hr(a->err, a->err_len, "the file dialog could not start", hr);
-        a->result = NULL;
+        lh_err_hr(g_pick.err, sizeof(g_pick.err), "the file dialog could not start", hr);
+        g_pick.result = NULL;
+        SetEvent(g_pick.done);
         return 0;
     }
-    a->result = pick_files_in_apartment(a->owner_hwnd, a->filter_name, a->name_len,
-                                        a->filter_pattern, a->pattern_len, a->out_count,
-                                        a->out_bytes, a->err, a->err_len);
+    g_pick.result = pick_files_in_apartment(g_pick.owner_hwnd, g_pick.filter_name, g_pick.name_len,
+                                            g_pick.filter_pattern, g_pick.pattern_len,
+                                            &g_pick.out_count, &g_pick.out_bytes, g_pick.err,
+                                            sizeof(g_pick.err));
     CoUninitialize();
+    SetEvent(g_pick.done);
     return 0;
 }
 
-// Synchronous: always opens the file dialog on its own single-threaded apartment thread,
-// so the UI thread is never re-entered while the dialog is modal. Returns a handle to
-// the result list, or 0 with `err` set on failure.
-uint64_t fb_pick_files(uint64_t owner_hwnd, const uint8_t *filter_name, size_t name_len,
-                       const uint8_t *filter_pattern, size_t pattern_len, uint32_t *out_count,
-                       uint64_t *out_bytes, uint8_t *err, size_t err_len) {
+static BOOL CALLBACK pick_close_proc(HWND hwnd, LPARAM lp) {
+    (void)lp;
+    (void)PostMessageW(hwnd, WM_CLOSE, 0u, 0u);
+    return TRUE;
+}
+
+// Starts the picker on its own STA thread and returns at once. One picker at a time.
+int32_t fb_pick_start(uint64_t owner_hwnd, const uint8_t *filter_name, size_t name_len,
+                      const uint8_t *filter_pattern, size_t pattern_len, uint8_t *err,
+                      size_t err_len) {
     fb_err_clear(err, err_len);
-    if (!out_count || !out_bytes) {
-        fb_err_set(err, err_len, "invalid file dialog result pointer");
+    if (g_pick.active) {
+        fb_err_set(err, err_len, "a file picker is already open");
         return 0;
     }
-    *out_count = 0;
-    *out_bytes = 0;
-    PickThreadArgs args;
-    memset(&args, 0, sizeof(args));
-    args.owner_hwnd = owner_hwnd;
-    args.filter_name = filter_name;
-    args.name_len = name_len;
-    args.filter_pattern = filter_pattern;
-    args.pattern_len = pattern_len;
-    args.out_count = out_count;
-    args.out_bytes = out_bytes;
-    args.err = err;
-    args.err_len = err_len;
-    HANDLE thread = CreateThread(NULL, 0, pick_thread_proc, &args, 0, NULL);
-    if (!thread) {
+    if (g_pick.abandoned) {
+        fb_err_set(err, err_len, "the file picker is closing");
+        return 0;
+    }
+    wchar_t *w_name = lh_utf8_to_wide(filter_name, name_len);
+    wchar_t *w_pattern = lh_utf8_to_wide(filter_pattern, pattern_len);
+    if (!w_name || !w_pattern) {
+        free(w_name);
+        free(w_pattern);
+        fb_err_set(err, err_len, "invalid file filter");
+        return 0;
+    }
+    free(w_name);
+    free(w_pattern);
+    uint8_t *name_copy = (uint8_t *)malloc(name_len);
+    uint8_t *pattern_copy = (uint8_t *)malloc(pattern_len);
+    if (!name_copy || !pattern_copy) {
+        free(name_copy);
+        free(pattern_copy);
+        fb_err_set(err, err_len, "the file dialog could not start");
+        return 0;
+    }
+    memcpy(name_copy, filter_name, name_len);
+    memcpy(pattern_copy, filter_pattern, pattern_len);
+    HANDLE done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!done) {
+        free(name_copy);
+        free(pattern_copy);
+        fb_err_set_win32(err, err_len, "the file dialog could not start",
+                         (unsigned long)GetLastError());
+        return 0;
+    }
+    memset(&g_pick, 0, sizeof(g_pick));
+    g_pick.done = done;
+    g_pick.owner_hwnd = owner_hwnd;
+    g_pick.filter_name = name_copy;
+    g_pick.name_len = name_len;
+    g_pick.filter_pattern = pattern_copy;
+    g_pick.pattern_len = pattern_len;
+    g_pick.active = 1;
+    g_pick.thread = CreateThread(NULL, 0, pick_thread_proc, NULL, 0, NULL);
+    if (!g_pick.thread) {
+        g_pick.active = 0;
+        CloseHandle(done);
+        free(name_copy);
+        free(pattern_copy);
+        g_pick.done = NULL;
+        g_pick.filter_name = NULL;
+        g_pick.filter_pattern = NULL;
         fb_err_set_win32(err, err_len, "the file dialog thread could not start",
                          (unsigned long)GetLastError());
         return 0;
     }
-    DWORD waited = WaitForSingleObject(thread, INFINITE);
-    CloseHandle(thread);
-    if (waited != WAIT_OBJECT_0) {
-        fb_err_set(err, err_len, "the file dialog thread did not finish");
-        return 0;
-    }
-    return (uint64_t)(uintptr_t)args.result;
+    g_pick.thread_id = GetThreadId(g_pick.thread);
+    return 1;
 }
 
+// 0 = idle, 1 = picker thread still running, 2 = result ready.
+int32_t fb_pick_status(void) {
+    if (!g_pick.active) {
+        return 0;
+    }
+    DWORD waited = WaitForSingleObject(g_pick.done, 0u);
+    return waited == WAIT_OBJECT_0 ? 2 : 1;
+}
+
+// Collects a finished picker result and releases its session. Returns the result handle
+// (nonzero also for a cancelled dialog with count 0), or 0 with err set on failure.
+uint64_t fb_pick_finish(uint32_t *out_count, uint64_t *out_bytes, uint8_t *err, size_t err_len) {
+    fb_err_clear(err, err_len);
+    if (out_count) *out_count = 0;
+    if (out_bytes) *out_bytes = 0;
+    if (!g_pick.active) {
+        fb_err_set(err, err_len, "no file picker is open");
+        return 0;
+    }
+    if (WaitForSingleObject(g_pick.done, 0u) != WAIT_OBJECT_0) {
+        fb_err_set(err, err_len, "the file picker is still open");
+        return 0;
+    }
+    if (g_pick.thread) {
+        (void)WaitForSingleObject(g_pick.thread, INFINITE);
+        CloseHandle(g_pick.thread);
+    }
+    CloseHandle(g_pick.done);
+    free(g_pick.filter_name);
+    free(g_pick.filter_pattern);
+    PickResult *result = g_pick.result;
+    if (result) {
+        if (out_count) *out_count = result->count;
+        if (out_bytes) *out_bytes = (uint64_t)result->len;
+    } else if (err && err_len > 0) {
+        memcpy(err, g_pick.err, err_len);
+        err[err_len - 1u] = 0;
+    }
+    memset(&g_pick, 0, sizeof(g_pick));
+    return (uint64_t)(uintptr_t)result;
+}
+
+// Closes an open dialog (posts WM_CLOSE to the picker thread's windows) and reaps the thread
+// with a bounded wait. If it does not finish in time, the memory it still uses is left in
+// place for process exit to reclaim.
+void fb_pick_cancel(void) {
+    if (!g_pick.active) {
+        return;
+    }
+    if (g_pick.thread_id != 0u) {
+        (void)EnumThreadWindows(g_pick.thread_id, pick_close_proc, 0);
+    }
+    DWORD waited = g_pick.thread ? WaitForSingleObject(g_pick.thread, 2000u) : WAIT_OBJECT_0;
+    if (waited != WAIT_OBJECT_0) {
+        g_pick.abandoned = 1;
+        g_pick.active = 0;
+        return;
+    }
+    if (g_pick.thread) {
+        CloseHandle(g_pick.thread);
+    }
+    if (g_pick.done) {
+        CloseHandle(g_pick.done);
+    }
+    if (g_pick.result) {
+        fb_library_free((uint64_t)(uintptr_t)g_pick.result);
+    }
+    free(g_pick.filter_name);
+    free(g_pick.filter_pattern);
+    memset(&g_pick, 0, sizeof(g_pick));
+}
 int32_t fb_pick_copy(uint64_t handle, uint8_t *out, size_t out_cap) {
     PickResult *r = (PickResult *)(uintptr_t)handle;
     if (!r) {
@@ -914,12 +1036,38 @@ int32_t fb_library_process_stats(uint32_t *handles, uint64_t *private_kb) {
     return 0;
 }
 
-// Brings an already open library window to the front. Returns 1 when one existed.
-// A minimized window is restored; a hidden window stays hidden.
+// Brings an already open library window to the front. Returns 1 when one existed and
+// belongs to this executable. A minimized window is restored; a hidden window stays hidden.
+// The ui Windows host registers its windows as class `BloodUiWindowClass` (pkg/ui/win/shell_win.c).
 int32_t fb_library_focus_existing(void) {
     HWND hwnd = FindWindowW(L"BloodUiWindowClass", L"frame-blood");
     if (!hwnd || !IsWindow(hwnd)) {
         return 0;
+    }
+    DWORD pid = 0u;
+    if (GetWindowThreadProcessId(hwnd, &pid) == 0u || pid == 0u) {
+        return 0;
+    }
+    if (pid != GetCurrentProcessId()) {
+        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!proc) {
+            return 0;
+        }
+        wchar_t other[1024];
+        DWORD other_len = (DWORD)(sizeof(other) / sizeof(other[0]));
+        BOOL ok = QueryFullProcessImageNameW(proc, 0u, other, &other_len);
+        CloseHandle(proc);
+        if (!ok) {
+            return 0;
+        }
+        wchar_t self[1024];
+        DWORD self_len = GetModuleFileNameW(NULL, self, (DWORD)(sizeof(self) / sizeof(self[0])));
+        if (self_len == 0u || self_len >= (DWORD)(sizeof(self) / sizeof(self[0]))) {
+            return 0;
+        }
+        if (CompareStringOrdinal(other, (int)other_len, self, (int)self_len, TRUE) != CSTR_EQUAL) {
+            return 0;
+        }
     }
     if (IsIconic(hwnd)) {
         (void)ShowWindow(hwnd, SW_RESTORE);
@@ -927,6 +1075,33 @@ int32_t fb_library_focus_existing(void) {
     (void)BringWindowToTop(hwnd);
     (void)SetForegroundWindow(hwnd);
     return 1;
+}
+
+static HANDLE g_library_mutex;
+
+// Single library window instance: mutex held for the life of the library process, matching
+// the manager's own named mutex. Returns 1 acquired, 0 already running, -1 on error.
+int32_t fb_library_acquire_single(void) {
+    if (g_library_mutex) {
+        return 0;
+    }
+    HANDLE m = CreateMutexW(NULL, FALSE, L"Local\\frame-blood-library");
+    if (!m) {
+        return -1;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(m);
+        return 0;
+    }
+    g_library_mutex = m;
+    return 1;
+}
+
+void fb_library_release_single(void) {
+    if (g_library_mutex) {
+        CloseHandle(g_library_mutex);
+        g_library_mutex = NULL;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -938,6 +1113,8 @@ typedef struct ThumbWorker {
     CRITICAL_SECTION lock;
     int lock_ready;
     int started;
+    int abandoned;
+    volatile int cancel;
     int stop;
     int has_job;
     uint64_t job_id;
@@ -991,7 +1168,7 @@ static DWORD WINAPI thumb_worker_proc(LPVOID arg) {
         uint8_t *pix = (uint8_t *)malloc(need ? need : 1u);
         uint8_t err[512];
         int ok = 0;
-        if (pix && fb_thumb_frame(jp, jpl, jw, jh, pix, need, err, sizeof(err)) == 0) {
+        if (pix && thumb_frame_impl(jp, jpl, jw, jh, pix, need, err, sizeof(err), &g_tw.cancel) == 0) {
             ok = 1;
         }
         free(jp);
@@ -1025,6 +1202,9 @@ static DWORD WINAPI thumb_worker_proc(LPVOID arg) {
 int32_t fb_thumb_worker_start(void) {
     if (g_tw.started) {
         return 1;
+    }
+    if (g_tw.abandoned) {
+        return 0;
     }
     memset(&g_tw, 0, sizeof(g_tw));
     InitializeCriticalSection(&g_tw.lock);
@@ -1129,14 +1309,16 @@ int32_t fb_thumb_worker_busy(void) {
     return busy;
 }
 
-// Signals stop, cancels queued/held work, discards an uncollected result and joins the
-// worker, so a decode running when the window closes finishes cleanly without leaks.
+// Signals stop and cancel, discards queued/uncollected work and joins the decode thread with
+// a bounded wait. If the thread does not finish in time, its memory is left in place for
+// process exit to reclaim rather than freed under a live thread.
 void fb_thumb_worker_stop(void) {
     if (!g_tw.started) {
         return;
     }
     EnterCriticalSection(&g_tw.lock);
     g_tw.stop = 1;
+    g_tw.cancel = 1;
     if (g_tw.job_path) {
         free(g_tw.job_path);
         g_tw.job_path = NULL;
@@ -1152,7 +1334,14 @@ void fb_thumb_worker_stop(void) {
     LeaveCriticalSection(&g_tw.lock);
     SetEvent(g_tw.wake);
     if (g_tw.thread) {
-        (void)WaitForSingleObject(g_tw.thread, INFINITE);
+        DWORD waited = WaitForSingleObject(g_tw.thread, 2000u);
+        if (waited != WAIT_OBJECT_0) {
+            CloseHandle(g_tw.thread);
+            g_tw.thread = NULL;
+            g_tw.started = 0;
+            g_tw.abandoned = 1;
+            return;
+        }
         CloseHandle(g_tw.thread);
         g_tw.thread = NULL;
     }

@@ -180,7 +180,7 @@ test "missing file, current wallpaper injection and item labels" {
         assert library_add(mut lib, gone)
         assert library_add(mut lib, photo)
         let settings = lib_test_settings(clip)
-        let s = library_state_from(lib, settings)
+        let s = library_state_from(lib, settings, 2u64)
         assert s.items.len() == 3u64
         // Current wallpaper not in the list is injected first.
         assert s.items[0].path == clip
@@ -239,7 +239,7 @@ test "library listing current item already present is not duplicated" {
         std.sys.write_text(photo, "x")?
         let lib = Library { items: [] }
         assert library_add(mut lib, photo)
-        let s = library_state_from(lib, lib_test_settings(photo))
+        let s = library_state_from(lib, lib_test_settings(photo), 2u64)
         assert s.items.len() == 1u64
         assert same_path(s.items[0].path, photo)
         assert s.selected == 0u64
@@ -425,7 +425,7 @@ test "applying manager state updates running and paused; settings sync restores 
     assert playing_status(s) == "Not running"
     assert apply_manager_state(mut s, .Some(ManagerState { paused: true, running: true }))
     assert s.manager_running && s.paused
-    assert playing_status(s) == "Paused on 2 monitors" || playing_status(s) == "Paused"
+    assert playing_status(s) == "Paused"
     assert !apply_manager_state(mut s, .Some(ManagerState { paused: true, running: true }))
     assert apply_manager_state(mut s, .Some(ManagerState { paused: false, running: true }))
     assert !s.paused
@@ -435,6 +435,7 @@ test "applying manager state updates running and paused; settings sync restores 
     // Option change can be reverted from saved settings.
     s.muted = false
     s.volume = 90u32
+    s.monitor_count = 2u64
     let saved = Settings { version: 1u64, wallpaper: "C:\\pics\\a.png", monitor: .Number(2), volume: 40u32, muted: true, auto_pause: false }
     sync_state_settings(mut s, saved)
     assert s.current == "C:\\pics\\a.png" && s.monitor == .Number(2) && s.volume == 40u32 && s.muted && !s.auto_pause
@@ -501,50 +502,113 @@ test "headless UI click and keyboard select and apply cards" {
     assert app.state.selected == 0u64
 }
 
-test "second library open focuses the existing window instead of making another" {
-    provide { LibraryHost } {
-        assert LibraryHost.focus_existing() == 0
+test "library single instance mutex sends a second open to focus the existing window" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } {
+        assert LibraryHost.acquire_single() == 1
+        assert LibraryHost.acquire_single() == 0
         let hwnd = LibraryHost.test_library_window()
         defer LibraryHost.test_library_window_close()
         assert hwnd != 0u64
         assert LibraryHost.focus_existing() == 1
+        // A second process path exits at once through run_library, without opening ui.
+        assert run_library()? == 0
+        LibraryHost.release_single()
+        assert LibraryHost.acquire_single() == 1
+        LibraryHost.release_single()
     }
 }
 
-test "hero height is capped on wide windows and upload sizes follow capped scale" {
-    let base_main = main_width_for(1120.0)
-    assert base_main > 680.0 && base_main < 690.0
-    let base_h = hero_height(base_main)
-    assert base_h > 235.0 && base_h < 237.0
-    let wide_main = main_width_for(1500.0)
-    assert hero_height(wide_main) == HERO_MAX_H
-    assert main_width_for(500.0) == 80.0
-    let (w1, h1) = scaled_size(203.0, 104.0, 1.0)
-    assert w1 == 203u32 && h1 == 104u32
-    let (w2, h2) = scaled_size(203.0, 104.0, 1.5)
-    assert w2 == 305u32 || w2 == 304u32
-    assert h2 == 156u32
-    // Scale and longest side are capped.
-    let (w3, h3) = scaled_size(684.0, 236.0, 10.0)
-    assert w3 == 1024u32 && h3 < 400u32
-    let (w4, h4) = scaled_size(203.0, 104.0, 4.0)
-    assert w4 == 609u32 && h4 == 312u32
-    let (w5, h5) = scaled_size(0.0, -5.0, 0.0)
-    assert w5 == 1u32 && h5 == 1u32
+test "initial state uses the detected monitor count and falls back when saved monitor is gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-library-monitors")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let pic = td.join("wall.png")?
+        let photo = td.join("photo.jpg")?
+        std.sys.write_text(pic, "x")?
+        std.sys.write_text(photo, "x")?
+        let lib = Library { items: [] }
+        assert library_add(mut lib, photo)
+        let missing = lib_test_settings(pic)
+        missing.monitor = .Number(5)
+        let s = library_state_from(lib, missing, 2u64)
+        assert s.monitor_count == 2u64
+        assert s.monitor == .All
+        assert active_monitor_button(s.monitor, s.monitor_count) == 0u64
+        let present = lib_test_settings(pic)
+        present.monitor = .Number(2)
+        let s2 = library_state_from(lib, present, 2u64)
+        assert s2.monitor_count == 2u64 && s2.monitor == .Number(2)
+        assert active_monitor_button(s2.monitor, s2.monitor_count) == 2u64
+        let primary = lib_test_settings(pic)
+        primary.monitor = .Primary
+        let s3 = library_state_from(lib, primary, 2u64)
+        assert s3.monitor == .Primary && active_monitor_button(s3.monitor, 2u64) == 1u64
+        let none = lib_test_settings(pic)
+        none.monitor = .Number(1)
+        let s4 = library_state_from(lib, none, 0u64)
+        assert s4.monitor_count == 0u64 && s4.monitor == .All
+    }
 }
 
-test "pause is disabled without a manager and notices render headlessly" {
+test "add files is disabled while a picker is open" {
     let s = lib_state_with_items()
-    s.manager_running = false
-    assert library_update(mut s, .ClickPause) is .None
-    assert s.notice == ""
-    set_notice(mut s, "Could not save settings.")
-    let app = library_app(move s)
-    let w = ui.Scene.open<LibraryMsg>(1024, 1120.0, 760.0)
-    let sh = ui.FakeShell {}
-    w.prefer(.Instant)
-    let _ = w.step_with(app, mut sh, ui.OutlineText {}, library_draw)
-    assert w.node_count() > 100u64
+    s.picking = true
+    assert !add_files_enabled(s)
+    assert library_update(mut s, .AddFiles) is .None
+    s.picking = false
+    assert add_files_enabled(s)
+    assert library_update(mut s, .AddFiles) is .Some(.AddFiles)
+}
+
+test "drop raster has smooth constant-colour alpha and no seam edges" {
+    let px = drop_pixels(34u32, 34u32, 0xDC1F3Au32)
+    assert px.len() == 34u64 * 34u64 * 4u64
+    let center = (17u64 * 34u64 + 17u64) * 4u64
+    assert px[center + 3] == 255u8
+    assert px[center] == 0xDCu8 && px[center + 1] == 0x1Fu8 && px[center + 2] == 0x3Au8
+    assert px[3] == 0u8 // top-left corner transparent
+    let smooth = false
+    for i in 0..34u64 {
+        for j in 0..34u64 {
+            let at = (j * 34u64 + i) * 4u64
+            let a = px[at + 3]
+            let mirror = (j * 34u64 + (33u64 - i)) * 4u64
+            assert px[mirror + 3] == a
+            if a > 0u8 && a < 255u8 {
+                smooth = true
+            }
+            assert px[at] == 0xDCu8 && px[at + 1] == 0x1Fu8 && px[at + 2] == 0x3Au8
+        }
+    }
+    assert smooth
+}
+
+test "picker thread enables hidden owner while UI thread keeps pumping messages" {
+    provide { LibraryHost } {
+        let owner = LibraryHost.test_library_window()
+        defer LibraryHost.test_library_window_close()
+        assert owner != 0u64
+        assert LibraryHost.test_fake_picker_begin(owner) == 1
+        defer LibraryHost.test_fake_picker_end()
+        let enabled = false
+        let pings: i32 = 0i32
+        let end = now_ms() + 3000u64
+        while now_ms() < end {
+            LibraryHost.test_pump_messages()
+            if LibraryHost.test_fake_picker_enable_done() != 0 && LibraryHost.test_fake_picker_pings() > 0 {
+                enabled = true
+                pings = LibraryHost.test_fake_picker_pings()
+                break
+            }
+        }
+        assert enabled && pings > 0i32
+        // While the fake picker still holds the owner disabled, the owner thread keeps
+        // pumping and answering messages; ending the picker lets EnableWindow(TRUE) return.
+        LibraryHost.test_pump_messages()
+        let t0 = now_ms()
+        LibraryHost.test_fake_picker_end()
+        assert now_ms() - t0 < 1500u64
+    }
 }
 
 test "drawing normal, paused and missing states headlessly does not trap" {

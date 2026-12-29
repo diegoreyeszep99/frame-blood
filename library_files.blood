@@ -6,12 +6,17 @@ namespace frame_blood
 
 extern service LibraryHost {
     fn thumbnail(path: [u8], w: u32, h: u32, mut pixels: [u8], mut err: [u8]) -> i32 = "fb_thumb_frame"
-    fn pick_files(owner_hwnd: u64, filter_name: [u8], filter_pattern: [u8], mut out_count: u32,
-                  mut out_bytes: u64, mut err: [u8]) -> u64 = "fb_pick_files"
+    fn pick_start(owner_hwnd: u64, filter_name: [u8], filter_pattern: [u8], mut err: [u8]) -> i32 = "fb_pick_start"
+    fn pick_status() -> i32 = "fb_pick_status"
+    fn pick_finish(mut out_count: u32, mut out_bytes: u64, mut err: [u8]) -> u64 = "fb_pick_finish"
+    fn pick_cancel() = "fb_pick_cancel"
     fn pick_copy(handle: u64, mut out: [u8]) -> i32 = "fb_pick_copy"
     fn free_result(handle: u64) = "fb_library_free"
     fn process_stats(mut handles: u32, mut private_kb: u64) -> i32 = "fb_library_process_stats"
     fn focus_existing() -> i32 = "fb_library_focus_existing"
+    fn monitor_count() -> u32 = "fb_library_monitor_count"
+    fn acquire_single() -> i32 = "fb_library_acquire_single"
+    fn release_single() = "fb_library_release_single"
     fn thumb_worker_start() -> i32 = "fb_thumb_worker_start"
     fn thumb_worker_submit(id: u64, path: [u8], w: u32, h: u32) -> i32 = "fb_thumb_worker_submit"
     fn thumb_worker_poll(mut id: u64, mut w: u32, mut h: u32, mut ok: i32) -> i32 = "fb_thumb_worker_poll"
@@ -21,6 +26,11 @@ extern service LibraryHost {
     fn thumb_worker_stop() = "fb_thumb_worker_stop"
     fn test_library_window() -> u64 = "fb_test_library_window"
     fn test_library_window_close() = "fb_test_library_window_close"
+    fn test_fake_picker_begin(owner_hwnd: u64) -> i32 = "fb_test_fake_picker_begin"
+    fn test_fake_picker_enable_done() -> i32 = "fb_test_fake_picker_enable_done"
+    fn test_fake_picker_pings() -> i32 = "fb_test_fake_picker_pings"
+    fn test_fake_picker_end() = "fb_test_fake_picker_end"
+    fn test_pump_messages() = "fb_test_pump_messages"
 }
 
 @derive(Copy, Eq, Show)
@@ -30,7 +40,6 @@ pub enum AddedFileKind {
     Video
 }
 
-pub const PICK_MAX_FILES: u64 = 500
 pub const PICK_FILTER_NAME: str = "Videos, GIFs and pictures"
 pub const PICK_FILTER_PATTERN: str =
     "*.mp4;*.webm;*.mkv;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.qoi;*.ppm"
@@ -104,7 +113,7 @@ priv fn validate_added_file(path: str) -> Result<AddedFileKind, str> needs { std
 
 /// Splits the NUL-separated path buffer produced by the file dialog host.
 priv fn parse_pick_list(bytes: [u8], count: u32) -> Result<Vec<str>, str> {
-    if count.to_u64() > PICK_MAX_FILES {
+    if count.to_u64() > LIBRARY_MAX_ITEMS {
         return .Err("select at most 500 files")
     }
     let paths: Vec<str> = Vec.with_capacity(count.to_u64())
@@ -149,21 +158,51 @@ priv fn map_pick_result(rc: i32, count: u32, bytes: [u8], err: [u8]) -> Result<V
     parse_pick_list(bytes, count)
 }
 
-/// Opens the native file picker. Returns an empty list on cancel.
-/// Synchronous and blocks until the dialog closes; the host always runs the dialog on
-/// its own single-threaded apartment thread, so the UI thread is not re-entered while
-/// the dialog is modal.
-pub fn pick_files(owner_hwnd: u64) -> Result<Vec<str>, str> needs { LibraryHost } {
-    let max_bytes: u64 = PICK_MAX_FILES * (4u64 * 32768u64)
+@derive(Copy, Eq, Show)
+pub enum PickerStatus {
+    Idle
+    Pending
+    Ready
+}
+
+/// Starts the native file picker on its own single-threaded apartment thread and returns
+/// at once. The runner keeps pumping and polls pick_status, then calls pick_finish.
+/// One picker at a time.
+pub fn pick_start(owner_hwnd: u64) -> Result<(), str> needs { LibraryHost } {
     let name_bytes = std.bytes.of_str(PICK_FILTER_NAME)
     let pattern_bytes = std.bytes.of_str(PICK_FILTER_PATTERN)
     let err_buf: Vec<u8> = std.Vec.filled(512, 0)
-    let out_count: u32 = 0
-    let out_bytes: u64 = 0
-    let handle = LibraryHost.pick_files(
+    let rc = LibraryHost.pick_start(
         owner_hwnd,
         name_bytes.view_of(),
         pattern_bytes.view_of(),
+        mut err_buf.view_of_mut(),
+    )
+    if rc == 0 {
+        let text = c_error_text(err_buf.view_of())
+        if text.is_empty() {
+            return .Err("the file dialog failed")
+        }
+        return .Err(text)
+    }
+    .Ok(())
+}
+
+pub fn pick_status() -> PickerStatus needs { LibraryHost } {
+    match LibraryHost.pick_status() {
+        1 => .Pending,
+        2 => .Ready,
+        _ => .Idle,
+    }
+}
+
+/// Collects the finished picker result. Returns an empty list on cancel.
+pub fn pick_finish() -> Result<Vec<str>, str> needs { LibraryHost } {
+    let max_bytes: u64 = LIBRARY_MAX_ITEMS * (4u64 * 32768u64)
+    let err_buf: Vec<u8> = std.Vec.filled(512, 0)
+    let out_count: u32 = 0
+    let out_bytes: u64 = 0
+    let handle = LibraryHost.pick_finish(
         mut out_count,
         mut out_bytes,
         mut err_buf.view_of_mut(),
@@ -192,6 +231,10 @@ pub fn pick_files(owner_hwnd: u64) -> Result<Vec<str>, str> needs { LibraryHost 
     map_pick_result(0, out_count, bytes.view_of(), err_buf.view_of())
 }
 
+/// Closes an open picker (used when the window closes).
+pub fn pick_cancel() needs { LibraryHost } {
+    LibraryHost.pick_cancel()
+}
 /// Decodes one early frame of a video, cover-cropped and resized to `w x h`,
 /// as straight RGBA pixels. Synchronous and blocking, so it may be called off
 /// the UI thread. The host tries CoInitializeEx(MTA) and MFStartup for the

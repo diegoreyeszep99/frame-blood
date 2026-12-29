@@ -13,14 +13,16 @@ Windows Media Foundation reader and decoder shared by one Direct3D 11 video
 processor and two-buffer DirectComposition swapchain per monitor; libmpv is an
 optional fallback for GIF, formats Media Foundation cannot open and sound.
 Multi-monitor behavior is verified with hidden-window probes, not yet on a live
-multi-monitor desktop. The tray manager and its settings file are in place
-(T5.1); the settings window, library and starting with Windows come later.
+multi-monitor desktop. The tray manager (T5.1) and the library window (T5.2)
+with its own `library.json`, file picker, video thumbnails and manager link are
+in place; the app icon, no-console build and starting with Windows come later.
 
 ## Usage
 
 ```powershell
 .\frame_blood.exe                       # manager: tray icon, starts the stored wallpaper
 .\frame_blood.exe set <path>            # store the wallpaper and tell a running manager
+.\frame_blood.exe library               # open the library window
 .\frame_blood.exe --version
 .\frame_blood.exe --help
 .\frame_blood.exe image <path> [--monitor all|primary|N]
@@ -33,10 +35,17 @@ With no arguments, `frame_blood.exe` runs a manager with one hidden window and
 a tray icon: no other window is created. It is single instance through the
 `Local\frame-blood-manager` named mutex; a second start prints that the manager
 is already running and exits 0. The tray tooltip names the current wallpaper.
-Right-clicking the tray icon shows Pause/Resume and Quit (English). Pausing sets
+Right-clicking the tray icon shows "Open library" first, then Pause/Resume and
+Quit (English); double-clicking the tray icon also opens the library. Pausing sets
 a user-pause cause in the same pause policy as automatic pause: it wins over
 automatic resume and still releases the player after 30 seconds. For static
-images pause has no visible effect.
+images pause has no visible effect. The library runs as its own process outside
+the wallpaper Job Object, single instance through the
+`Local\frame-blood-library` named mutex; a second `library` brings the existing
+window to the front and exits. Closing the manager leaves the window open, and
+it then shows "Not running". The window changes one settings field at a time
+under a settings mutex and asks the manager to reload; the manager skips the
+restart when nothing changed.
 
 Settings live in `%APPDATA%\frame-blood\settings.json` (JSON, schema `version: 1`):
 

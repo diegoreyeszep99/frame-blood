@@ -141,30 +141,25 @@ pub struct AddFilesOutcome {
     pub added: Vec<str>
 }
 
-/// Validates picked files, adds good non-duplicate ones and stops at the 500 item cap.
+/// Validates picked files, adds good non-duplicate ones and stops at the item cap.
+/// Path checks and content checks live only in validate_added_file.
 pub fn add_files_to_library(mut lib: Library, paths: [str]) -> AddFilesOutcome needs { std.sys.Fs } {
     let summary = AddFilesSummary {}
     let added: Vec<str> = []
     for i in 0..paths.len() {
         let path = paths[i]
-        if path.is_empty() || !wallpaper_path_syntax_ok(path) {
-            summary.rejected += 1u64
-            continue
-        }
         if library_contains(lib.items, path) {
             summary.duplicates += 1u64
             continue
         }
         match validate_added_file(path) {
-            .Ok(kind) => {
-                let _ = kind
+            .Ok(_) => {
                 if lib.items.len() >= LIBRARY_MAX_ITEMS {
                     summary.full += 1u64
-                } else if library_add(mut lib, path) {
+                } else {
+                    lib.items.push(path.clone())
                     summary.accepted += 1u64
                     added.push(path.clone())
-                } else {
-                    summary.rejected += 1u64
                 }
             },
             .Err(_) => summary.rejected += 1u64,
@@ -194,7 +189,7 @@ pub fn add_files_summary_text(s: AddFilesSummary) -> str {
     }
     if s.full > 0u64 {
         if !out.is_empty() { out.push(" ") }
-        out.push("Library is full (500 items).")
+        out.push("Library is full (${LIBRARY_MAX_ITEMS} items).")
     }
     out
 }
@@ -335,6 +330,7 @@ pub struct LibraryState {
     pub filter: LibraryFilter = .All
     pub paused: bool = false
     pub manager_running: bool = false
+    pub picking: bool = false
     pub notice: str = ""
     pub monitor_count: u64 = 0u64
     pub monitor: MonitorChoice = .All
@@ -382,12 +378,14 @@ pub fn new_library_item(path: str) -> LibraryItem needs { std.sys.Fs } {
     }
 }
 
-/// Builds window state from the library file and settings. The current wallpaper is added
-/// as the first item when the library does not list it, so a fresh install is not empty.
-pub fn library_state_from(lib: Library, settings: Settings) -> LibraryState needs { std.sys.Fs } {
+/// Builds window state from the library file, settings and the detected monitor count.
+/// The current wallpaper is added as the first item when the library does not list it, so
+/// a fresh install is not empty. A saved monitor beyond `monitor_count` falls back to All.
+pub fn library_state_from(lib: Library, settings: Settings, monitor_count: u64) -> LibraryState needs { std.sys.Fs } {
     let s = LibraryState {
         current: settings.wallpaper.clone()
-        monitor: settings.monitor
+        monitor: normalize_monitor_choice(settings.monitor, monitor_count)
+        monitor_count
         muted: settings.muted
         volume: settings.volume
         auto_pause: settings.auto_pause
@@ -416,6 +414,8 @@ pub fn library_state_from(lib: Library, settings: Settings) -> LibraryState need
     s
 }
 
+/// First item that is not the current wallpaper, so opening on an existing wallpaper
+/// preselects another one; otherwise the first item (or 0 when empty).
 fn initial_selection(s: LibraryState) -> u64 {
     for i in 0..s.items.len() {
         if !same_path(s.items[i].path, s.current) {
@@ -519,7 +519,7 @@ pub fn apply_manager_state(mut s: LibraryState, state: Option<ManagerState>) -> 
 /// Copies saved settings into the window after a save, or after a failure to show the real values.
 pub fn sync_state_settings(mut s: LibraryState, settings: Settings) {
     s.current = settings.wallpaper.clone()
-    s.monitor = settings.monitor
+    s.monitor = normalize_monitor_choice(settings.monitor, s.monitor_count)
     s.muted = settings.muted
     s.volume = settings.volume
     s.auto_pause = settings.auto_pause
@@ -527,6 +527,22 @@ pub fn sync_state_settings(mut s: LibraryState, settings: Settings) {
 
 pub fn volume_label(volume: u32) -> str {
     "${volume}%"
+}
+
+/// Saved Number(n) or Primary that no longer exists in the detected count falls back to All.
+pub fn normalize_monitor_choice(choice: MonitorChoice, count: u64) -> MonitorChoice {
+    match choice {
+        .All => .All,
+        .Primary => if count >= 1u64 { .Primary } else { .All },
+        .Number(n) => {
+            if count >= 1u64 && n >= 1u32 && n.to_u64() <= count { .Number(n) } else { .All }
+        },
+    }
+}
+
+/// Whether picking files is allowed; Add files is disabled while the picker is open.
+pub fn add_files_enabled(s: LibraryState) -> bool {
+    !s.picking
 }
 
 pub fn active_monitor_button(choice: MonitorChoice, count: u64) -> u64 {
@@ -737,7 +753,7 @@ pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<Libra
             }
             apply_current(mut s, ix)
         },
-        .AddFiles => .Some(.AddFiles),
+        .AddFiles => if s.picking { .None } else { .Some(.AddFiles) },
         .SetMonitor(button) => {
             s.monitor = if button == 0u64 { .All } else { .Number(button.to_u32()) }
             .Some(.ChangeSettings { change: .Monitor(s.monitor) })

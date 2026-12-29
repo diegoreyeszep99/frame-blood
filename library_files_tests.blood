@@ -135,23 +135,45 @@ test "pick result mapping treats cancel as empty and errors as text" {
     }
 }
 
-test "picker host rejects an invalid filter without opening the dialog" {
+test "picker host rejects an invalid filter without starting a picker" {
     provide { LibraryHost } {
         let empty: Vec<u8> = []
         let err: Vec<u8> = std.Vec.filled(256, 0)
-        let count: u32 = 0
-        let bytes: u64 = 0
-        let handle = LibraryHost.pick_files(
+        let rc = LibraryHost.pick_start(
             0,
             empty.view_of(),
             empty.view_of(),
-            mut count,
-            mut bytes,
             mut err.view_of_mut(),
         )
-        assert handle == 0
-        assert count == 0 && bytes == 0
+        assert rc == 0
         assert c_error_text(err.view_of()) == "invalid file filter"
+        assert pick_status() is .Idle
+        match pick_finish() {
+            .Err(msg) => assert msg == "no file picker is open",
+            .Ok(_) => assert false,
+        }
+        pick_cancel()
+    }
+}
+
+test "monitor count uses the same enumeration as --monitor selection" {
+    provide { LibraryHost } {
+        let n = LibraryHost.monitor_count()
+        assert n >= 1u32
+        assert n.to_u64() <= MAX_MONITORS
+        // Header ordering and N-based selection treat indices 1..N as valid.
+        let mons: Vec<Monitor> = []
+        for i in 0..n.to_u64() {
+            mons.push(Monitor { id: i + 1u64, left: i.to_i32() * 100, top: 0, width: 100u32, height: 100u32, dpi: 96u32, primary: i == 0u64 })
+        }
+        match select_monitor_indices(mons, .Number(n)) {
+            .Ok(indices) => assert indices.len() == 1u64,
+            .Err(_) => assert false,
+        }
+        match select_monitor_indices(mons, .Number(n + 1u32)) {
+            .Err(.InvalidNumber { requested }) => assert requested == n + 1u32,
+            _ => assert false,
+        }
     }
 }
 
@@ -546,7 +568,7 @@ test "thumbnail worker runs one job at a time, reports failure and shuts down cl
             assert LibraryHost.thumb_worker_submit(11u64, cpath.view_of(), 80u32, 45u32) == 1
             let t0 = now_ms()
             LibraryHost.thumb_worker_stop()
-            assert now_ms() - t0 < 5000u64
+            assert now_ms() - t0 < 2500u64
             assert LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 0
             // Restart works after a stop.
             assert LibraryHost.thumb_worker_start() == 1
