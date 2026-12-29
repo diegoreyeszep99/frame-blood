@@ -1,4 +1,4 @@
-namespace frame_blood
+﻿namespace frame_blood
 
 test "version prints the version and exits zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
@@ -11,16 +11,31 @@ test "version prints the version and exits zero" {
 test "help prints help and exits zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run(["--help"])? == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood image <path> [--monitor all|primary|N]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. Monitors are numbered from 1 left to right, then top to bottom.\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path>      Store the wallpaper and tell a running manager to switch\n  frame-blood image <path> [--monitor all|primary|N]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. Monitors are numbered from 1 left to right, then top to bottom.\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
 
-test "no arguments prints usage on stderr and exits non-zero" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
-        assert run([])? == 2
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+test "no arguments parses as the manager command" {
+    assert parse([]) is .Manager
+}
+
+test "set parses one path and rejects missing or extra arguments" {
+    match parse(["set", "C:\\pics\\a.png"]) {
+        .Set(path) => assert path == "C:\\pics\\a.png",
+        _ => assert false,
+    }
+    match parse(["set"]) {
+        .Invalid(msg) => assert msg == "usage: frame-blood set <path>",
+        _ => assert false,
+    }
+    match parse(["set", "a.png", "b.png"]) {
+        .Invalid(msg) => assert msg == "usage: frame-blood set <path>",
+        _ => assert false,
+    }
+    match parse(["set", ""]) {
+        .Invalid(msg) => assert msg == "missing path for set",
+        _ => assert false,
     }
 }
 
@@ -28,7 +43,7 @@ test "unknown argument prints usage on stderr and exits non-zero" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
         assert run(["--bogus"])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | set <path> | image <path> [--monitor all|primary|N] | video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
     }
 }
 
@@ -114,3 +129,4 @@ test "video argument errors print a message on stderr and exit 2" {
         assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: invalid --volume '101' (use an integer from 0 to 100)\n"
     }
 }
+

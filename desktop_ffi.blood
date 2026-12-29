@@ -6,6 +6,7 @@ namespace frame_blood
 extern service Desktop {
     fn run_image(pixels: [u8], w: u32, h: u32, monitor_kind: u32, monitor_index: u32, mut err: [u8]) -> i32 = "fb_run_image"
     fn run_video(path: [u8], volume: u32, sound: u32, gif: u32, pause: u32, monitor_kind: u32, monitor_index: u32, mut err: [u8]) -> i32 = "fb_run_video"
+    fn set_manager(hwnd: u64) -> i32 = "fb_set_manager"
     fn test_composition(pixels: [u8], w: u32, h: u32, mut err: [u8]) -> i32 = "fb_test_composition"
     fn test_video(path: [u8], run_ms: u32, mut report: [u8], mut err: [u8]) -> i32 = "fb_test_video"
     fn test_missing_dll(mut err: [u8]) -> i32 = "fb_test_missing_dll"
@@ -209,6 +210,7 @@ fn pause_step_cb(
     maximized: u64,
     session_locked: u64,
     battery_saver: u64,
+    user_paused: u64,
     dt_ms: u64,
     state: u64,
 ) -> i32 {
@@ -230,6 +232,7 @@ fn pause_step_cb(
                 maximized: maximized != 0
                 session_locked: session_locked != 0
                 battery_saver: battery_saver != 0
+                user_paused: user_paused != 0
             },
             prev,
             dt_ms,

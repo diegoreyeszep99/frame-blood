@@ -229,6 +229,7 @@ pub struct PauseFacts {
     pub maximized: bool
     pub session_locked: bool
     pub battery_saver: bool
+    pub user_paused: bool = false
 }
 
 @derive(Copy, Eq)
@@ -267,7 +268,7 @@ pub fn decide_monitor_cover(covered_now: bool, prev: MonitorPauseState, dt_ms: u
 /// A continuous pause of PAUSE_RELEASE_MS asks the player to release its
 /// decoder and device; libmpv ignores Release and keeps its loaded player.
 pub fn decide_pause(facts: PauseFacts, prev: PauseState, dt_ms: u64) -> PauseStep {
-    let cause = facts.fullscreen || facts.maximized || facts.session_locked || facts.battery_saver
+    let cause = facts.fullscreen || facts.maximized || facts.session_locked || facts.battery_saver || facts.user_paused
     if cause {
         match prev.mode {
             .Playing => PauseStep {

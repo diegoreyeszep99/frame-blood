@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+﻿// SPDX-License-Identifier: GPL-3.0-only
 // Static image wallpaper command: decode/scale first, then hand the pixels to the Win32 shim.
 
 namespace frame_blood
@@ -15,6 +15,7 @@ priv fn report_image_error(path: str, err: ImageError) needs { std.sys.Stdio } {
 pub struct ImageRequest {
     pub path: str
     pub monitor: MonitorChoice
+    pub manager_hwnd: u64
 }
 
 pub fn parse_image_args(args: [str]) -> Result<ImageRequest, str> {
@@ -23,10 +24,25 @@ pub fn parse_image_args(args: [str]) -> Result<ImageRequest, str> {
     }
     let path: Option<str> = .None
     let monitor: MonitorChoice = .All
+    let manager_hwnd: u64 = 0u64
     let i: u64 = 1
     while i < args.len() {
         let arg = args[i].clone()
-        if arg == "--monitor" {
+        if arg == "--manager-hwnd" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --manager-hwnd")
+            }
+            let raw = args[i + 1].clone()
+            match parse_hwnd_text(raw) {
+                .Some(h) => {
+                    manager_hwnd = h
+                    i += 2
+                }
+                .None => {
+                    return .Err("invalid --manager-hwnd '$raw'")
+                }
+            }
+        } else if arg == "--monitor" {
             if i + 1 >= args.len() {
                 return .Err("missing value for --monitor (use all, primary or a number)")
             }
@@ -51,7 +67,7 @@ pub fn parse_image_args(args: [str]) -> Result<ImageRequest, str> {
         }
     }
     let .Some(chosen) = path else { return .Err("missing path for image") }
-    .Ok(ImageRequest { path: chosen, monitor })
+    .Ok(ImageRequest { path: chosen, monitor, manager_hwnd })
 }
 
 /// Shows a static image behind the desktop icons until Ctrl+C or console close.
@@ -73,6 +89,12 @@ pub fn show_image(req: ImageRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, De
         .Primary => (1u32, 0u32),
         .Number(n) => (2u32, n),
     }
+    if req.manager_hwnd != 0u64 {
+        if Desktop.set_manager(req.manager_hwnd) == 0 {
+            std.sys.Stdio.eprintln("frame-blood: invalid manager window")
+            return 1
+        }
+    }
     let message: Vec<u8> = std.Vec.filled(512, 0)
     let rc = Desktop.run_image(
         decoded.pixels.view_of(),
@@ -89,3 +111,4 @@ pub fn show_image(req: ImageRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, De
     }
     0
 }
+

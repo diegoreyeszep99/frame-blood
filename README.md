@@ -1,4 +1,4 @@
-# frame-blood
+﻿# frame-blood
 
 A live wallpaper engine for Windows, written in the [Blood](https://github.com/anomalyco/blood)
 programming language. It is a modified port of
@@ -13,16 +13,71 @@ Windows Media Foundation reader and decoder shared by one Direct3D 11 video
 processor and two-buffer DirectComposition swapchain per monitor; libmpv is an
 optional fallback for GIF, formats Media Foundation cannot open and sound.
 Multi-monitor behavior is verified with hidden-window probes, not yet on a live
-multi-monitor desktop; scenes, settings and the manager are still to come.
+multi-monitor desktop. The tray manager and its settings file are in place
+(T5.1); the settings window, library and starting with Windows come later.
 
 ## Usage
 
 ```powershell
+.\frame_blood.exe                       # manager: tray icon, starts the stored wallpaper
+.\frame_blood.exe set <path>            # store the wallpaper and tell a running manager
 .\frame_blood.exe --version
 .\frame_blood.exe --help
 .\frame_blood.exe image <path> [--monitor all|primary|N]
 .\frame_blood.exe video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]
 ```
+
+### Manager (T5.1)
+
+With no arguments, `frame_blood.exe` runs a manager with one hidden window and
+a tray icon: no other window is created. It is single instance through the
+`Local\frame-blood-manager` named mutex; a second start prints that the manager
+is already running and exits 0. The tray tooltip names the current wallpaper.
+Right-clicking the tray icon shows Pause/Resume and Quit (English). Pausing sets
+a user-pause cause in the same pause policy as automatic pause: it wins over
+automatic resume and still releases the player after 30 seconds. For static
+images pause has no visible effect.
+
+Settings live in `%APPDATA%\frame-blood\settings.json` (JSON, schema `version: 1`):
+
+```json
+{"version":1,"wallpaper":"C:\\pics\\a.png","monitor":"all","volume":50,"muted":true,"auto_pause":true}
+```
+
+Unknown fields are skipped; missing fields use defaults. A corrupt or invalid
+file is copied to settings.json.bak and replaced with defaults with a tray
+notification naming the .bak file; a reload with an invalid file keeps the
+current wallpaper. Writes go
+through a temporary file renamed over the target. `set <path>` accepts an
+existing local regular file, stores its full path and notifies a running
+manager to switch; without a manager it only stores the wallpaper and says so.
+A stored wallpaper that no longer exists is reported in a tray notification and
+not started.
+
+The manager runs the wallpaper as a child of the same executable, using the
+`image` or `video` command plus an internal `--manager-hwnd <handle>` argument.
+The child runs without a console window, in a Job Object with
+KILL_ON_JOB_CLOSE, with stdout/stderr written directly to
+%LOCALAPPDATA%\\frame-blood\\worker.log (truncated on each launch). Switching
+starts the new child and
+waits until it reports ready (15 s timeout), then asks the old child to quit, so
+the desktop never flashes; if the new child fails, the old one keeps running
+and a tray notification shows the reason. A retired child that ignores quit is
+terminated through its Job Object after 3 s. Crashes restart with backoff
+(1 s, 2 s, 4 s); a failure counts whether it came quickly, at the 15 s ready
+timeout or after 31 s, and a run of 5 healthy minutes removes one earlier
+failure. Four failures stop the wallpaper with a tray notification; a normal
+quit is not a crash. Quit and shutdown ask children to quit and close the Job
+Objects, so no child is left behind.
+
+The manager and child exchange registered window messages (`FrameBloodManagerReady`,
+`FrameBloodManagerFailed`, `FrameBloodManagerPause`, `FrameBloodManagerResume`,
+`FrameBloodManagerQuit`, `FrameBloodManagerReload`), validated by the sender's
+window handle and process id. `app.ico` (red and black, 32x32) is embedded in
+the exe and used for the tray icon; regenerate it with
+`pwsh -File tools/make_icon.ps1`. The exe stays a console-subsystem program in
+this step so `image` and `video` keep their console output, exit codes and
+Ctrl+C behavior; the GUI-subsystem switch is left for T5.3.
 
 `--monitor` applies to both commands and defaults to `all`. Monitors are
 numbered from 1 in a stable order: left to right, then top to bottom, then size
@@ -64,7 +119,8 @@ recovery reattaches every window while playing, paused and after the
 long-pause release; destroyed windows are recreated and the player resumed at
 the saved position.
 
-Automatic pause is on by default and works per monitor: a covered monitor
+Automatic pause is on by default and works per monitor (the manager's Pause is
+one more pause cause): a covered monitor
 stops presenting and keeps its last frame while the others continue, and a
 monitor which becomes visible again rejoins at the current frame. Decoding
 stops only when every selected monitor is covered, or while the session is
@@ -142,3 +198,4 @@ libmpv pause and Media Foundation probes (play, loop, pause, release, resume,
 stop, fallback, bad-file and multi-monitor one-decoder cases) run when
 `FRAME_BLOOD_TEST_CLIP` names a local short video file; without it the probe
 tests are skipped.
+
