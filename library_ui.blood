@@ -650,7 +650,41 @@ fn poll_picker(mut app: LibraryApp, lib_path: str) -> bool needs { std.sys.Fs, L
     }
 }
 
-fn handle_action(mut app: LibraryApp, mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, move act: LibraryAction, lib_path: str, settings_path: str) -> bool needs { std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } {
+fn load_autostart_state(mut app: LibraryApp) needs { Autostart } {
+    match autostart_query() {
+        .On => {
+            app.state.autostart = true
+        },
+        .Off => {
+            app.state.autostart = false
+        },
+        .Failed(code) => {
+            app.state.autostart = false
+            set_notice(mut app.state, "Could not read Start with Windows (error ${code}).")
+        },
+        .NoPath => {
+            app.state.autostart = false
+            set_notice(mut app.state, "Could not check Start with Windows for this executable.")
+        },
+    }
+}
+
+fn apply_autostart_change(mut app: LibraryApp, on: bool) -> bool needs { Autostart } {
+    match autostart_set(on) {
+        .Ok(_) => {
+            app.state.autostart = on
+            clear_notice(mut app.state)
+            true
+        },
+        .Err(code) => {
+            app.state.autostart = !on
+            set_notice(mut app.state, "Could not change Start with Windows (error ${code}).")
+            true
+        },
+    }
+}
+
+fn handle_action(mut app: LibraryApp, mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, move act: LibraryAction, lib_path: str, settings_path: str) -> bool needs { std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, Autostart } {
     match move act {
         .RemoveItem { path } => {
             if !lib_path.is_empty() {
@@ -675,6 +709,7 @@ fn handle_action(mut app: LibraryApp, mut r: ui.app.Runner<ui.app.Main, LibraryM
         },
         .SetWallpaper { path } => handle_settings_action(mut app, .Wallpaper(path), settings_path),
         .ChangeSettings { change } => handle_settings_action(mut app, move change, settings_path),
+        .SetAutostart { on } => apply_autostart_change(mut app, on),
     }
 }
 
@@ -701,7 +736,7 @@ pub fn library_on(mut app: LibraryApp, move msg: LibraryMsg, mut _cmds: ui.Cmds<
     }
 }
 
-fn library_after_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp, lib_path: str, settings_path: str) needs { std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } {
+fn library_after_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp, lib_path: str, settings_path: str) needs { std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, Autostart } {
     sync_layout_metrics(mut r, mut app)
     let changed = false
     while app.actions.len() > 0u64 {
@@ -743,7 +778,7 @@ fn library_after_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: Li
 }
 
 /// Runs one desktop turn plus pending image and manager work. Returns false when closed.
-pub fn library_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp, lib_path: str, settings_path: str) -> bool needs { std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } {
+pub fn library_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: LibraryApp, lib_path: str, settings_path: str) -> bool needs { std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, Autostart } {
     app.state.now_ms = std.perf.now_ns() / 1_000_000u64
     if !r.next(
         mut app,
@@ -757,7 +792,7 @@ pub fn library_turn(mut r: ui.app.Runner<ui.app.Main, LibraryMsg>, mut app: Libr
     true
 }
 
-pub fn run_library_loop(move app: LibraryApp, lib_path: str, settings_path: str) -> u8 needs { ui.WindowHost, std.sys.Fs, ManagerHost, SettingsLock, LibraryHost } {
+pub fn run_library_loop(move app: LibraryApp, lib_path: str, settings_path: str) -> u8 needs { ui.WindowHost, std.sys.Fs, ManagerHost, SettingsLock, LibraryHost, Autostart } {
     let _ = LibraryHost.thumb_worker_start()
     // LIFO order: close the window first, then cancel the picker, then stop the worker.
     defer LibraryHost.thumb_worker_stop()
@@ -768,12 +803,16 @@ pub fn run_library_loop(move app: LibraryApp, lib_path: str, settings_path: str)
     r.font(ui.FACE_USER + 1u8, "Segoe UI", 2u8)
     let run_app = move app
     let first = true
+    let icon_applied = false
     while library_turn(mut r, mut run_app, lib_path, settings_path) {
         if first {
             first = false
             if !r.is_open(ui.app.MAIN) {
                 return 2u8
             }
+        }
+        if !icon_applied && r.is_open(ui.app.MAIN) {
+            icon_applied = LibraryHost.apply_window_icon() != 0
         }
     }
     if r.open_error_count() > 0u64 && !r.is_open(ui.app.MAIN) {
@@ -782,28 +821,32 @@ pub fn run_library_loop(move app: LibraryApp, lib_path: str, settings_path: str)
     0u8
 }
 
-pub fn run_library() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } fails { std.sys.IoError } {
+pub fn run_library_startup() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, AppHost, Autostart } {
+    run_library_inner(true)
+}
+
+priv fn run_library_inner(show_dialog: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, AppHost, Autostart } {
     let acquired = LibraryHost.acquire_single()
     if acquired == 0 {
         let _ = LibraryHost.focus_existing()
         return 0u8
     }
     if acquired < 0 {
-        std.sys.Stdio.write_err_bytes("frame-blood: could not create the library mutex\n")?
+        startup_error("could not create the library mutex", show_dialog)
         return 1u8
     }
     defer LibraryHost.release_single()
     let settings_path = match settings_file_path() {
         .Some(p) => p,
         .None => {
-            std.sys.Stdio.write_err_bytes("frame-blood: cannot resolve APPDATA\n")?
+            startup_error("cannot resolve APPDATA", show_dialog)
             return 1u8
         },
     }
     let lib_path = match library_file_path() {
         .Some(p) => p,
         .None => {
-            std.sys.Stdio.write_err_bytes("frame-blood: cannot resolve APPDATA\n")?
+            startup_error("cannot resolve APPDATA", show_dialog)
             return 1u8
         },
     }
@@ -811,7 +854,12 @@ pub fn run_library() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ui.Wi
     let loaded_lib = load_library_at(lib_path)
     let state = library_state_from(loaded_lib.library, loaded_settings.settings, LibraryHost.monitor_count().to_u64())
     let app = library_app(move state)
-    run_library_loop(move app, lib_path, settings_path)
+    load_autostart_state(mut app)
+    let code = run_library_loop(move app, lib_path, settings_path)
+    if code == 2u8 {
+        startup_error("could not open the library window", show_dialog)
+    }
+    code
 }
 // ---------------------------------------------------------------------------
 // Small drawing helpers
@@ -1615,6 +1663,23 @@ fn draw_side(app: LibraryApp, mut v: ui.View<LibraryMsg>) {
                     })
                     v.space()
                     toggle_switch(mut v, "sw_auto", "Auto pause", s.auto_pause, .ToggleAutoPause)
+                })
+                // Start with Windows
+                v.row("opt_startup", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }, |mut v| {
+                    let tile_st = v.style(ui.Style { bg: .Some(pal(PAL_RED_DIM)), radius: 12.0 })
+                    v.col("startup_ic", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: tile_st }, |mut v| {
+                        v.decorative()
+                        icon_monitor(mut v, pal(PAL_ICON_INK))
+                    })
+                    v.col("startup_text", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }, |mut v| {
+                        v.text("startup_lbl", "Start with Windows", v.style(ui.Style { color: .Some(pal(PAL_INK)), font: font_reg_pt(14.0) }))
+                        v.text_box("startup_sub", "Open when you sign in", .Fixed { pt: 146.0 }, .Hug, v.style(ui.Style {
+                            color: .Some(pal(PAL_MUTED))
+                            font: font_reg_pt(12.5)
+                        }))
+                    })
+                    v.space()
+                    toggle_switch(mut v, "sw_startup", "Start with Windows", s.autostart, .ToggleAutostart)
                 })
             })
         }

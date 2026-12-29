@@ -308,6 +308,7 @@ pub enum LibraryMsg {
     SetMonitor(u64)
     ToggleSound
     ToggleAutoPause
+    ToggleAutostart
     Volume(f32)
     VolumeCommit(f32)
 }
@@ -320,6 +321,7 @@ pub enum LibraryAction {
     SetWallpaper { path: str }
     ChangeSettings { change: SettingsChange }
     RemoveItem { path: str }
+    SetAutostart { on: bool }
 }
 
 @derive(Eq)
@@ -337,6 +339,7 @@ pub struct LibraryState {
     pub muted: bool = false
     pub volume: u32 = DEFAULT_VOLUME
     pub auto_pause: bool = true
+    pub autostart: bool = false
     pub click_ix: Option<u64> = .None
     pub click_ms: u64 = 0u64
     pub now_ms: u64 = 0u64
@@ -765,6 +768,10 @@ pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<Libra
         .ToggleAutoPause => {
             s.auto_pause = !s.auto_pause
             .Some(.ChangeSettings { change: .AutoPause(s.auto_pause) })
+        },
+        .ToggleAutostart => {
+            s.autostart = !s.autostart
+            .Some(.SetAutostart { on: s.autostart })
         },
         .Volume(v) => {
             s.volume = clamp_volume(v)

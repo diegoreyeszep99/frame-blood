@@ -12,6 +12,7 @@ pub const RESTART_BASE_MS: u64 = 1000u64
 pub const READY_TIMEOUT_MS: u64 = 15000u64
 pub const QUIT_TIMEOUT_MS: u64 = 4000u64
 pub const RETIRE_TIMEOUT_MS: u64 = 3000u64
+pub const TRAY_RETRY_MS: u64 = 2000u64
 pub const SINGLE_INSTANCE_NAME: str = "Local\\frame-blood-manager"
 
 @derive(Copy, Eq, Show)
@@ -568,6 +569,9 @@ extern service ManagerHost {
     fn test_killed(pidfile: [u8]) -> i32 = "fb_test_manager_killed"
     fn test_hung_window() -> u64 = "fb_test_hung_window"
     fn test_hung_close() = "fb_test_hung_window_close"
+    fn test_tray_fail_first(failures: u32) -> i32 = "fb_test_tray_fail_first"
+    fn test_tray_reset() = "fb_test_tray_reset"
+    fn test_tray_add_calls() -> i32 = "fb_test_tray_add_calls"
 }
 
 pub struct ManagerConfig {
@@ -601,6 +605,8 @@ pub struct Manager {
     pub quit_deadline_ms: u64
     pub reload_wanted: bool
     pub settings_corrupt: bool
+    pub tray_added: bool
+    pub tray_retry_at_ms: Option<u64>
     pub last_notice_title: str
     pub last_notice_text: str
     pub done: bool
@@ -624,6 +630,8 @@ pub fn manager_new(loaded: LoadedSettings) -> Manager {
         quit_deadline_ms: 0u64
         reload_wanted: false
         settings_corrupt: corrupt
+        tray_added: false
+        tray_retry_at_ms: .None
         last_notice_title: ""
         last_notice_text: ""
         done: false
@@ -770,7 +778,13 @@ priv fn on_child_exit(mut m: Manager, cfg: ManagerConfig, child: Child, now: u64
 
 pub fn manager_start(mut m: Manager, cfg: ManagerConfig, now: u64) needs { ManagerHost, std.sys.Fs } {
     if cfg.tray {
-        let _ = ManagerHost.tray_add(tooltip_for(m.settings))
+        if ManagerHost.tray_add(tooltip_for(m.settings)) != 0 {
+            m.tray_added = true
+            m.tray_retry_at_ms = .None
+        } else {
+            m.tray_added = false
+            m.tray_retry_at_ms = .Some(now + TRAY_RETRY_MS)
+        }
     }
     update_tooltip(mut m, cfg)
     let _ = ManagerHost.set_paused(0u32)
@@ -1093,6 +1107,24 @@ pub fn manager_tick(mut m: Manager, cfg: ManagerConfig, now: u64) needs { Manage
         }
         return
     }
+    if cfg.tray && !m.tray_added {
+        match m.tray_retry_at_ms {
+            .Some(at) => {
+                if now >= at {
+                    if ManagerHost.tray_add(tooltip_for(m.settings)) != 0 {
+                        m.tray_added = true
+                        m.tray_retry_at_ms = .None
+                        update_tooltip(mut m, cfg)
+                    } else {
+                        m.tray_retry_at_ms = .Some(now + TRAY_RETRY_MS)
+                    }
+                }
+            },
+            .None => {
+                m.tray_retry_at_ms = .Some(now + TRAY_RETRY_MS)
+            },
+        }
+    }
     if m.retiring.len() > 0u64 {
         let keep: Vec<Child> = []
         for r in m.retiring {
@@ -1220,6 +1252,14 @@ pub fn manager_wait_timeout(m: Manager) -> u32 {
         }
         .None => {}
     }
+    match m.tray_retry_at_ms {
+        .Some(at) => {
+            if at > now && at - now < wait_ms {
+                wait_ms = at - now
+            }
+        }
+        .None => {}
+    }
     for r in m.retiring {
         if r.retired_at_ms > 0u64 {
             let deadline = r.retired_at_ms + RETIRE_TIMEOUT_MS
@@ -1316,31 +1356,35 @@ pub fn default_config() -> Option<ManagerConfig> needs { std.sys.Env, ManagerHos
     .Some(ManagerConfig { exe_path: exe, settings_path, log_path, stub_mode: "", tray: true })
 }
 
-pub fn run_manager() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ManagerHost } fails { std.sys.IoError } {
+pub fn run_manager() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, ManagerHost, AppHost, ui.WindowHost, SettingsLock, LibraryHost, Autostart } fails { std.sys.IoError } {
     let acquired = ManagerHost.acquire_single(SINGLE_INSTANCE_NAME)
     if acquired == 0 {
+        if AppHost.has_console() == 0 {
+            return run_library_startup()
+        }
         std.sys.Stdio.write_out("frame-blood: manager is already running\n")?
         return 0u8
     }
     if acquired < 0 {
-        std.sys.Stdio.write_err_bytes("frame-blood: could not create the manager mutex\n")?
+        startup_error("could not create the manager mutex", true)
         return 1u8
     }
     let cfg = match default_config() {
         .Some(c) => c,
         .None => {
-            std.sys.Stdio.write_err_bytes("frame-blood: cannot resolve APPDATA, LOCALAPPDATA or the executable path\n")?
+            startup_error("cannot resolve APPDATA, LOCALAPPDATA or the executable path", true)
             ManagerHost.release_single()
             return 1u8
         }
     }
     ensure_parent_dir(cfg.log_path)
     if ManagerHost.init() == 0 {
-        std.sys.Stdio.write_err_bytes("frame-blood: could not create the manager window\n")?
+        startup_error("could not create the manager window", true)
         ManagerHost.release_single()
         return 1u8
     }
     let _ = ManagerHost.console_ctrl_install()
+    AppHost.detach_console()
     let loaded = load_settings_at(cfg.settings_path)
     let m = manager_new(loaded)
     manager_start(mut m, cfg, now_ms())

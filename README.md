@@ -15,7 +15,9 @@ optional fallback for GIF, formats Media Foundation cannot open and sound.
 Multi-monitor behavior is verified with hidden-window probes, not yet on a live
 multi-monitor desktop. The tray manager (T5.1) and the library window (T5.2)
 with its own `library.json`, file picker, video thumbnails and manager link are
-in place; the app icon, no-console build and starting with Windows come later.
+in place. The app icon, the GUI-subsystem build without a console window and
+optional start with Windows (T5.3) are also in place; a different wallpaper per
+monitor (T5.4) comes later.
 
 ## Usage
 
@@ -29,12 +31,20 @@ in place; the app icon, no-console build and starting with Windows come later.
 .\frame_blood.exe video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]
 ```
 
+`frame_blood.exe` is a GUI-subsystem program: started from a console it prints
+to that console, and started without one it creates no console window.
+PowerShell does not wait for it on plain redirection; use
+`.\frame_blood.exe --version | Out-Host` to wait and read `$LASTEXITCODE`.
+
 ### Manager (T5.1)
 
 With no arguments, `frame_blood.exe` runs a manager with one hidden window and
 a tray icon: no other window is created. It is single instance through the
-`Local\frame-blood-manager` named mutex; a second start prints that the manager
-is already running and exits 0. The tray tooltip names the current wallpaper.
+`Local\frame-blood-manager` named mutex; a second start with a console prints
+that the manager is already running and exits 0, and a second start without a
+console opens (or focuses) the library window instead. The manager retries
+adding the tray icon every 2 seconds until Explorer accepts it. The tray
+tooltip names the current wallpaper.
 Right-clicking the tray icon shows "Open library" first, then Pause/Resume and
 Quit (English); double-clicking the tray icon also opens the library. Pausing sets
 a user-pause cause in the same pause policy as automatic pause: it wins over
@@ -82,11 +92,45 @@ Objects, so no child is left behind.
 The manager and child exchange registered window messages (`FrameBloodManagerReady`,
 `FrameBloodManagerFailed`, `FrameBloodManagerPause`, `FrameBloodManagerResume`,
 `FrameBloodManagerQuit`, `FrameBloodManagerReload`), validated by the sender's
-window handle and process id. `app.ico` (red and black, 32x32) is embedded in
-the exe and used for the tray icon; regenerate it with
-`pwsh -File tools/make_icon.ps1`. The exe stays a console-subsystem program in
-this step so `image` and `video` keep their console output, exit codes and
-Ctrl+C behavior; the GUI-subsystem switch is left for T5.3.
+window handle and process id. `app.ico` holds the red drop icon (`#DC1F3A` on a
+transparent ground, filling the frame with a small margin) at 16, 20, 24, 32,
+40, 48, 64 and 256 px; regenerate it and a preview PNG at
+`%TEMP%\opencode\fb-icon-preview.png` with `powershell -File tools/make_icon.ps1`.
+The same icon is embedded in the exe, loaded at the DPI-correct small size for
+the tray (and reloaded when Explorer re-adds the tray icon) and set on the
+library window.
+
+The exe uses the Windows GUI subsystem, so a process started without a console
+creates no console window. At startup `main` attaches to the parent console
+when there is one; redirected standard streams keep their handles, and only
+missing ones are bound to the console. The manager calls `FreeConsole` before
+its event loop and before spawning children, so Ctrl+C in a shell that has
+already returned to its prompt cannot stop it; `image` and `video` stay
+attached and still stop on Ctrl+C. A manager or library startup failure when no
+console is attached shows a message box. In PowerShell, a GUI-subsystem program
+is not waited on by plain redirection; pipe its output through a cmdlet such as
+`.\frame_blood.exe --version | Out-Host` to wait for it and set `$LASTEXITCODE`
+(`0` for success, `2` for argument errors). Redirecting to a file works in both
+PowerShell and `cmd.exe`; `cmd.exe` does not wait for a GUI-subsystem program
+interactively, so use `start /wait` or a pipe when its exit status matters.
+
+### Start with Windows
+
+The library window's Options card has a "Start with Windows" switch, off by
+default; its state is read from the registry when the window opens. Turning it
+on writes the `frame-blood` value under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with the quoted full path
+of `frame_blood.exe` and no arguments; turning it off removes that value. The
+registry is the only record: nothing is stored in `settings.json` and the
+manager is not notified or restarted. The switch shows on only when the value
+is a string equal (ignoring case) to the quoted path of the current executable;
+a stale path from another folder, another value type or a malformed value
+shows off. Registry errors are returned to the window; on a failed change the
+switch goes back and a notice shows the error code. An entry disabled in Task
+Manager is still shown as on. To remove the entry by hand, turn the switch off,
+or delete the `frame-blood` value from
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, for example:
+`reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v frame-blood /f`.
 
 `--monitor` applies to both commands and defaults to `all`. Monitors are
 numbered from 1 in a stable order: left to right, then top to bottom, then size

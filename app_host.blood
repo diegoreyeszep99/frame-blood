@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// C ABI between Blood and the app-shell host helpers (console and error box)
+// and the startup error reporting shared by manager and library.
+
+namespace frame_blood
+
+extern service AppHost {
+    fn attach_console() -> i32 = "fb_console_attach"
+    fn detach_console() = "fb_console_detach"
+    fn has_console() -> i32 = "fb_console_has"
+    fn error_box(title: [u8], text: [u8]) = "fb_app_error_box"
+}
+
+pub fn startup_error(text: str, show_dialog: bool) needs { std.sys.Stdio, AppHost } {
+    std.sys.Stdio.eprintln("frame-blood: $text")
+    if show_dialog && AppHost.has_console() == 0 {
+        AppHost.error_box("frame-blood", text)
+    }
+}
