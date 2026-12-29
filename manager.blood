@@ -129,40 +129,65 @@ pub struct LoadedSettings {
 }
 
 
-pub fn save_settings_at(path: str, s: Settings) -> Result<(), str> needs { std.sys.Fs } {
+pub fn write_text_atomic(path: str, text: str, what: str) -> Result<(), str> needs { std.sys.Fs } {
     ensure_parent_dir(path)
-    let text = serialize_settings(s)
     let bytes: [u8] = text
     std.sys.Fs.write_atomic(path, bytes) catch {
-        std.sys.IoError { .. } => return .Err("could not write settings")
+        std.sys.IoError { .. } => return .Err("could not write $what")
     }
     .Ok(())
 }
 
-fn corrupt_defaults(path: str) -> LoadedSettings needs { std.sys.Fs } {
+pub fn save_settings_at(path: str, s: Settings) -> Result<(), str> needs { std.sys.Fs } {
+    write_text_atomic(path, serialize_settings(s), "settings")
+}
+
+pub fn backup_corrupt_file(path: str) needs { std.sys.Fs } {
     let backup = "$path.bak"
     let _ = std.sys.Fs.copy_file(path, backup) catch {
         std.sys.IoError { .. } => 0u64
     }
+}
+
+/// Result of reading a small configuration file: missing or not a regular file,
+/// invalid or oversized contents, or the decoded UTF-8 text.
+@derive(Eq)
+pub enum ConfigFileRead {
+    Missing
+    Invalid
+    Text(str)
+}
+
+pub fn read_config_text(path: str, max_bytes: u64) -> ConfigFileRead needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return .Missing
+    }
+    if stat.kind != .File {
+        return .Missing
+    }
+    let raw = std.sys.Fs.read_regular_bounded(path, max_bytes) catch {
+        std.sys.IoError { .. } => return .Invalid
+    }
+    let text = raw.to_str() catch {
+        std.Malformed { .. } => return .Invalid
+    }
+    .Text(text)
+}
+
+fn corrupt_defaults(path: str) -> LoadedSettings needs { std.sys.Fs } {
+    backup_corrupt_file(path)
     let defaults = default_settings()
     let _ = save_settings_at(path, defaults)
     LoadedSettings { settings: defaults, status: .CorruptBackedUp }
 }
 
 pub fn load_settings_at(path: str) -> LoadedSettings needs { std.sys.Fs } {
-    let stat = std.sys.Fs.lstat(path) catch {
-        std.sys.IoError { .. } => {
+    let text = match read_config_text(path, SETTINGS_MAX_BYTES) {
+        .Missing => {
             return LoadedSettings { settings: default_settings(), status: .MissingFile }
-        }
-    }
-    if stat.kind != .File {
-        return LoadedSettings { settings: default_settings(), status: .MissingFile }
-    }
-    let raw = std.sys.Fs.read_regular_bounded(path, SETTINGS_MAX_BYTES) catch {
-        std.sys.IoError { .. } => return corrupt_defaults(path)
-    }
-    let text = raw.to_str() catch {
-        std.Malformed { .. } => return corrupt_defaults(path)
+        },
+        .Invalid => return corrupt_defaults(path),
+        .Text(t) => t,
     }
     match parse_settings(text) {
         .Ok(settings) => LoadedSettings { settings, status: .Loaded }
@@ -1013,12 +1038,26 @@ pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
     }
 }
 
-pub fn settings_file_path() -> Option<str> needs { std.sys.Env } {
+pub fn config_dir_path() -> Option<str> needs { std.sys.Env } {
     let appdata = std.sys.Env.var("APPDATA") ?? ""
     if appdata.is_empty() {
         return .None
     }
-    .Some("$appdata\\frame-blood\\settings.json")
+    .Some("$appdata\\frame-blood")
+}
+
+pub fn settings_file_path() -> Option<str> needs { std.sys.Env } {
+    match config_dir_path() {
+        .Some(dir) => .Some("$dir\\settings.json"),
+        .None => .None,
+    }
+}
+
+pub fn library_file_path() -> Option<str> needs { std.sys.Env } {
+    match config_dir_path() {
+        .Some(dir) => .Some("$dir\\library.json"),
+        .None => .None,
+    }
 }
 
 pub fn worker_log_path() -> Option<str> needs { std.sys.Env } {
