@@ -58,7 +58,10 @@ Linux, Live2D, application (`.exe`) wallpapers, playlists, YouTube/streams, self
   Accept: runs one hour without memory growth; RAM, CPU and GPU measured against upstream on the same file and machine.
 - [ ] **T4** (S1) Daily use: all monitors, DPI, hotplug, pause on fullscreen, lock and battery.
 - [ ] **T5** (S1, S3, S5) Manager: tray icon, minimal `pkg/ui` window, library, start with Windows, worker supervision.
-  **First usable release.**
+  **First usable release.** Steps, in order:
+  - [ ] T5.1 Settings file, manager with tray icon (pause, quit), supervised wallpaper process.
+  - [ ] T5.2 Window in the red and black palette with the library, thumbnails and options.
+  - [ ] T5.3 Adding files, app icon, no console window, optional start with Windows.
 - [ ] **T6** (S1, S3) Parsers: `.pkg`, `.tex` (LZ4, DXT1/3/5), `project.json`, `scene.json`.
   Accept: upstream's synthetic test cases ported, output compared with upstream on real files, fuzzed without crashes.
 - [ ] **T7** (S1) Scene gate: render one simple scene (image layers, one effect) with wgpu-native.
@@ -120,4 +123,6 @@ Risk review on T2, T3, T5 (autostart), T6 and T9.
 - **L40** Live Explorer restart, build 26300: the program survived and reattached both windows, but the video stayed hidden. The new `Progman` had no child `WorkerW`, and one created later with `0x052C` appeared in front of our windows. Fix in progress: request the layer before attaching, at first start as well (a fresh boot has the same state), and add upstream's Z-order guard. Requesting the layer and moving our windows back behind the icons by hand made the video visible again, confirmed by the user. This settles L16. T2 stays open until the restart is repeated.
 - **L41** Merged (`a7f1d02`), 101 tests pass: the desktop layer is requested before attaching, a Z-order guard runs every second, and coverage adds windows up. Live Explorer restart at 18:11:29 with `frame_blood` running since 18:11:17: both windows came back by themselves in the right order (icons, ours, `WorkerW`). T2 is closed.
 - **L42** T4 still needs live confirmation of a display switch (Win+P), a fullscreen game, a locked session and battery saver. T5 starts with a probe of `pkg/ui` on Windows with Blood 0.0.25.
+- **L43** T5 probe, Blood 0.0.25: `ui` builds and runs from this kind of project (`ui` and `ui.app` as `.Blood` deps). A manager with only a tray icon uses 3.5 MB private and 13 MB working set, against 2 / 10.7 MB upstream. An open `ui` window uses 177-191 MB private, keeps about 112 MB after it closes and grows 10-15 MB per reopen. `ui.desktop` does not build on Windows, so the file dialog needs our own C code. The stock switch and slider only support light and dark themes; custom palettes need styled controls.
+- **L44** T5 architecture: (a) a small manager with the tray icon and settings, without `ui`; (b) the window in its own process, started on demand and gone when closed; (c) the wallpaper as a child process in a Job Object, controlled by a pipe and restarted with backoff if it crashes. One executable with subcommands, GUI subsystem, printing to the parent console when started from one. Settings in `%APPDATA%\frame-blood\settings.json`.
 - **L12** T1 delivered, uncommitted. Reported by the worker: 4 tests pass, check and lint clean, exe exit codes correct.
