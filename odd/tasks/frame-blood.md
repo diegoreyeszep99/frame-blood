@@ -11,8 +11,8 @@ Reference pinned at v3.5.0, commit `01f5067`. Upstream moves fast; we do not cha
   Rule: match upstream behavior first, improve second, with a measurement next to each performance claim.
 - **S4** (proposed) Windows 10/11 x86-64 only for now, delivered as small working slices, not a line-by-line port of ~133K lines.
 - **S5** Red and black identity that emphasizes "blood" ("el color tiene que ser asi como rojo con negro, hacineod enfasis a blood").
-  Applies to the logo, app icon, tray icon, settings window and README. Starting palette, to tune in T5:
-  background `#0B0B0C`, dark red `#8B0000` for fills and borders only, bright red `#E5383B` for text, focus and active state.
+  Applies to the logo, app icon, tray icon, settings window and README. Palette approved with the T5.2 mockup (L52), taken from `blood-lang.org`:
+  ground `#0A0A0A`, red `#DC1F3A` for the brand, selection, active state and primary buttons, light red `#F4475F` for small accents, dim red `#4B1A26` for icon tiles, text `#F2F2F2`, secondary text `#A9A9AB`.
   Errors need an icon and a label, because red alone already means "brand" here.
 - **S6** Beat frame-rust and Wallpaper Engine on memory ("deberiamos de poder bajar la memoria reserva,da l el de uso , la idea es mejorar contro estos dos").
   Target on the L24 benchmark: private memory below 203 MB and working set below 102 MB, with the same picture quality and no dropped frames.
@@ -60,8 +60,8 @@ Linux, Live2D, application (`.exe`) wallpapers, playlists, YouTube/streams, self
 - [ ] **T5** (S1, S3, S5) Manager: tray icon, minimal `pkg/ui` window, library, start with Windows, worker supervision.
   **First usable release.** Steps, in order:
   - [x] T5.1 Settings file, manager with tray icon (pause, quit), supervised wallpaper process.
-  - [ ] T5.2 Window in the red and black palette with the library, thumbnails and options.
-  - [ ] T5.3 Adding files, app icon, no console window, optional start with Windows.
+  - [ ] T5.2 Window in the red and black palette with the library, thumbnails, options and adding files. Accept: matches the approved mockup (L52), including its paused, missing file and empty states.
+  - [ ] T5.3 App icon, no console window, optional start with Windows.
 - [ ] **T6** (S1, S3) Parsers: `.pkg`, `.tex` (LZ4, DXT1/3/5), `project.json`, `scene.json`.
   Accept: upstream's synthetic test cases ported, output compared with upstream on real files, fuzzed without crashes.
 - [ ] **T7** (S1) Scene gate: render one simple scene (image layers, one effect) with wgpu-native.
@@ -132,4 +132,7 @@ Risk review on T2, T3, T5 (autostart), T6 and T9.
 - **L49** Handoff. Next is T5.2, the library window. Decisions for it: separate process started on demand (L43, L44); white text for reading, dark red for fills and borders, bright red only for selection, focus, the primary button's state and the brand, since the probe's red-on-dark-red button text was hard to read; UI text in English. The user has seen a first sketch and has not asked for changes. Before building, show the user a mockup.
 - **L50** Working rules agreed along the way: warn the user before a live run and let the user close a running `frame_blood` (it locks the exe; never kill it by name); one checkout for the user, `A:\projects\frame-blood`, with worktrees for agents only; stop when the antivirus removes something, no exclusions or evasion; commits as `diegoreyeszep99`, nothing published yet. The user suspended Kaspersky for T5.1 and was asked to turn it back on; it will probably remove new builds until the false positive (L46) is reported.
 - **L51** Later, not started: GIF through Blood's `image` package, sound without libmpv, a 4K comparison, a longer CPU benchmark (L35), a report to Kaspersky, code signing.
+- **L52** T5.2 mockup approved by the user ("si me gusta"), after rejecting a first one as clumsy ("quiero algo mas amigable, siempre respetando los colores de blood lang de anomaly pero que no se vea tosco"): `odd/mockups/t5.2-library.html`. The layout is the reference; its sample pictures are not in the repo. Red side rail with filters (all, videos and GIFs, pictures), large current wallpaper with pause, rounded cards, options on the right. Replaces the color rules of L49. Adding files moves from T5.3 to T5.2. Unproven: a custom window frame in `ui` on Windows; the fallback is the standard title bar.
+- **L53** T5.2 design, from reading the `ui` 0.0.25 source (nothing built yet). `ui` has no custom window frame on Windows, so the window uses the standard dark title bar (L52 fallback). It also has no color filter, image fit, ellipsis, double click or SVG paths: the paused wallpaper is dimmed only, thumbnails are scaled beforehand, and icons are drawn on a canvas. Order: (a) window, library list and rendering, checked against the mockup; (b) link with the manager; (c) file dialog and video thumbnails.
+  (b) Options and wallpaper reuse the existing path: save the settings, then send the reload message. That restarts the wallpaper process, with the old one kept until the new one is ready, so volume is saved when the slider is released. Pause, resume and reading the state use one new message to the manager, with a timeout. The window starts outside the wallpaper's job object. The library list goes in its own `library.json`, because the settings file check resets unknown versions.
 - **L12** T1 delivered, uncommitted. Reported by the worker: 4 tests pass, check and lint clean, exe exit codes correct.
