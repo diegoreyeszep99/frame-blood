@@ -995,10 +995,17 @@ pub fn manager_pump(mut m: Manager, cfg: ManagerConfig, wait_ms: u32) needs { Ma
     manager_tick(mut m, cfg, now_ms())
 }
 
+/// Creates the folder of `path`. Accepts both separators, because
+/// `std.path.parent` only knows `/` and Windows paths use `\`.
 pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
-    let parent = std.path.parent(path) catch {
-        NotFound { .. } => return
+    let end: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == '/' {
+            end = i
+        }
     }
+    let parent = path[0..end].clone()
     if !parent.is_empty() {
         let _ = std.sys.Fs.create_dir(parent) catch {
             std.sys.IoError { .. } => return

@@ -131,6 +131,17 @@ test "wallpaper name and failure reason come from paths and logs" {
     assert failure_reason("") == ""
 }
 
+test "saving settings creates the missing Windows folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-manager-first-run")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.join("frame-blood")?
+        let path = "$folder\\settings.json"
+        assert save_settings_at(path, default_settings()).is_ok()
+        assert load_settings_at(path).status == .Loaded
+    }
+}
+
 test "settings file missing uses defaults, corrupt is backed up, unknown fields and missing wallpaper validate" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let td = std.r#test.TempDir.with_prefix("fb-manager-settings")?
