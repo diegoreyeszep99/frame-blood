@@ -8,7 +8,8 @@ v3.5.0 (commit `01f5067`). This project is not affiliated with upstream.
 ## Status
 
 Early work in progress. Static images and muted video play across one, several
-or all monitors (`--monitor all|primary|N`, default all). Muted video uses one
+or all monitors (`--monitor all|primary|N|list`, default all), and each monitor
+can show a different wallpaper chosen from the library window. Muted video uses one
 Windows Media Foundation reader and decoder shared by one Direct3D 11 video
 processor and two-buffer DirectComposition swapchain per monitor; libmpv is an
 optional fallback for GIF, formats Media Foundation cannot open and sound.
@@ -18,19 +19,19 @@ a locked session and battery saver are verified with hidden-window probes, not
 yet live. The tray manager and the library window
 with its own `library.json`, file picker, video thumbnails and manager link are
 in place. The app icon, the GUI-subsystem build without a console window and
-optional start with Windows are also in place; a different wallpaper per
-monitor comes later.
+optional start with Windows are also in place. A different wallpaper per
+monitor uses one child process and decoder per distinct file.
 
 ## Usage
 
 ```powershell
 .\frame_blood.exe                       # manager: tray icon, starts the stored wallpaper
-.\frame_blood.exe set <path>            # store the wallpaper and tell a running manager
+.\frame_blood.exe set <path> [--monitor all|primary|N|list]  # store the wallpaper and tell a running manager
 .\frame_blood.exe library               # open the library window
 .\frame_blood.exe --version
 .\frame_blood.exe --help
-.\frame_blood.exe image <path> [--monitor all|primary|N]
-.\frame_blood.exe video <path> [--monitor all|primary|N] [--volume 0..100] [--no-pause]
+.\frame_blood.exe image <path> [--monitor all|primary|N|list]
+.\frame_blood.exe video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]
 ```
 
 `frame_blood.exe` is a GUI-subsystem program: started from a console it prints
@@ -46,7 +47,7 @@ a tray icon: no other window is created. It is single instance through the
 that the manager is already running and exits 0, and a second start without a
 console opens (or focuses) the library window instead. The manager retries
 adding the tray icon every 2 seconds until Explorer accepts it. The tray
-tooltip names the current wallpaper.
+tooltip names the wallpaper, or summarizes "N wallpapers" when several files run.
 Right-clicking the tray icon shows "Open library" first, then Pause/Resume and
 Quit (English); double-clicking the tray icon also opens the library. Pausing sets
 a user-pause cause in the same pause policy as automatic pause: it wins over
@@ -59,37 +60,44 @@ it then shows "Not running". The window changes one settings field at a time
 under a settings mutex and asks the manager to reload; the manager skips the
 restart when nothing changed.
 
-Settings live in `%APPDATA%\frame-blood\settings.json` (JSON, schema `version: 1`):
+Settings live in `%APPDATA%\frame-blood\settings.json` (JSON, schema `version: 2`):
 
 ```json
-{"version":1,"wallpaper":"C:\\pics\\a.png","monitor":"all","volume":50,"muted":true,"auto_pause":true}
+{"version":2,"default":"C:\\pics\\a.png","wallpapers":{"2":"C:\\vids\\b.mp4"},"volume":50,"muted":true,"auto_pause":true}
 ```
 
-Unknown fields are skipped; missing fields use defaults. A corrupt or invalid
-file is copied to settings.json.bak and replaced with defaults with a tray
-notification naming the .bak file; a reload with an invalid file keeps the
-current wallpaper. Writes go
+`wallpapers` maps monitor numbers `"1"`..`"8"` or `"primary"` to paths; a
+monitor without an entry uses the `"primary"` entry when it is the primary
+monitor, else `default`. The library always writes monitor numbers. Version 1
+files are migrated on load (`all` becomes `default`; `N` and `primary` become
+map entries) and written back as version 2. Unknown fields are skipped; missing
+fields use defaults. A corrupt or invalid file is copied to settings.json.bak
+and replaced with defaults with a tray notification naming the .bak file; a
+reload with an invalid file keeps the current wallpaper. Writes go
 through a temporary file renamed over the target. `set <path>` accepts an
 existing local regular file, stores its full path and notifies a running
-manager to switch; without a manager it only stores the wallpaper and says so.
-A stored wallpaper that no longer exists is reported in a tray notification and
-not started.
+manager to switch; `--monitor all` sets the default and clears per-monitor
+entries while `primary`, `N` or a list write map entries. Without a manager it
+only stores the wallpaper and says so. A stored wallpaper that no longer exists
+is reported in a tray notification and not started.
 
 The manager runs the wallpaper as a child of the same executable, using the
 `image` or `video` command plus an internal `--manager-hwnd <handle>` argument.
 The child runs without a console window, in a Job Object with
 KILL_ON_JOB_CLOSE, with stdout/stderr written directly to
-%LOCALAPPDATA%\\frame-blood\\worker.log (truncated on each launch). Switching
-starts the new child and
+%LOCALAPPDATA%\\frame-blood\\worker-<n>.log (one per wallpaper group, truncated
+on each launch). Each distinct wallpaper file is one group with its own monitor
+set, child and backoff; the same file on several monitors still uses one child
+and one decoder. Switching starts the new child for that group and
 waits until it reports ready (15 s timeout), then asks the old child to quit, so
 the desktop never flashes; if the new child fails, the old one keeps running
 and a tray notification shows the reason. A retired child that ignores quit is
 terminated through its Job Object after 3 s. Crashes restart with backoff
 (1 s, 2 s, 4 s); a failure counts whether it came quickly, at the 15 s ready
 timeout or after 31 s, and a run of 5 healthy minutes removes one earlier
-failure. Four failures stop the wallpaper with a tray notification; a normal
-quit is not a crash. Quit and shutdown ask children to quit and close the Job
-Objects, so no child is left behind.
+failure. Four failures stop that wallpaper with a tray notification; a normal
+quit is not a crash. Pause, resume, quit and shutdown reach every child and
+close their Job Objects, so no child is left behind.
 
 The manager and child exchange registered window messages (`FrameBloodManagerReady`,
 `FrameBloodManagerFailed`, `FrameBloodManagerPause`, `FrameBloodManagerResume`,
@@ -134,7 +142,8 @@ or delete the `frame-blood` value from
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, for example:
 `reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v frame-blood /f`.
 
-`--monitor` applies to both commands and defaults to `all`. Monitors are
+`--monitor` applies to `image`, `video` and `set`, defaults to `all`, and also
+accepts a list such as `1,2` of 1-based monitor numbers. Monitors are
 numbered from 1 in a stable order: left to right, then top to bottom, then size
 and device id (on a two-monitor layout with the primary at 0,0, the left
 monitor at -2560,0 is 1 and the primary is 2). An invalid number prints an error listing
@@ -162,8 +171,8 @@ libmpv. If Media Foundation cannot open or decode a file, returns no
 hardware-decoded frame, or when `--volume 0..100` enables sound, libmpv is
 used when `libmpv-2.dll` is next to `frame_blood.exe` (currently sound is
 routed to libmpv for volume and sync; Media Foundation never selects an audio
-stream while muted); the libmpv fallback runs on the primary monitor only and
-prints one line when more than one monitor was requested. Otherwise
+stream while muted); the libmpv fallback runs on the first monitor of its
+selected set only and prints one line when more than one monitor was requested. Otherwise
 frame-blood exits with a message that this format or sound needs libmpv and
 points to this README. URLs, network paths, playlists and other extensions are
 rejected before any window is created. Media Foundation reads the file as a

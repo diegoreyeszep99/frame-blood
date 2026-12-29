@@ -2080,6 +2080,20 @@ int32_t fb_test_callbacks(uint8_t *report, size_t report_len, uint8_t *err, size
         fb_err_set(err, err_len, "primary monitor callback was wrong");
         return -1;
     }
+    int listed = frame_blood_monitor_select(2, (uint64_t)(uintptr_t)facts, 3, 3u,
+                                            (uint64_t)(uintptr_t)out, FB_MAX_TARGETS,
+                                            (uint64_t)(uintptr_t)msg, sizeof(msg));
+    if (listed != 2 || out[0] != 1 || out[1] != 0) {
+        fb_err_set(err, err_len, "monitor list callback selection was wrong");
+        return -1;
+    }
+    int bad_list = frame_blood_monitor_select(2, (uint64_t)(uintptr_t)facts, 3, 4u,
+                                              (uint64_t)(uintptr_t)out, FB_MAX_TARGETS,
+                                              (uint64_t)(uintptr_t)msg, sizeof(msg));
+    if (bad_list != -2 || strstr((char *)msg, "invalid --monitor 3") == NULL) {
+        fb_err_set(err, err_len, "monitor list callback did not reject a missing monitor");
+        return -1;
+    }
     if (frame_blood_primary_monitor_index(2, (uint64_t)(uintptr_t)facts) != 0) {
         fb_err_set(err, err_len, "primary monitor index callback was wrong");
         return -1;

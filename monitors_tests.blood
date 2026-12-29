@@ -24,6 +24,50 @@ test "monitor option parses all, primary and decimal numbers" {
     assert parse_monitor_choice("999999999999") == .None
 }
 
+test "monitor targets accept single choices and comma-separated lists" {
+    assert parse_monitor_target("all") == .Some(.All)
+    assert parse_monitor_target("primary") == .Some(.Primary)
+    assert parse_monitor_target("2") == .Some(.Number(2))
+    assert parse_monitor_target("1,2") == .Some(.List([1u32, 2u32]))
+    assert parse_monitor_target("1,8") == .Some(.List([1u32, 8u32]))
+    assert parse_monitor_target("3,1,3") == .Some(.List([3u32, 1u32, 3u32]))
+    assert monitor_number_valid(8u32)
+    assert !monitor_number_valid(9u32)
+    assert monitor_numbers_valid(.Number(8))
+    assert monitor_numbers_valid(.List([1u32, 8u32]))
+    assert parse_monitor_target("") is .None
+    assert parse_monitor_target("1,") is .None
+    assert parse_monitor_target(",1") is .None
+    assert parse_monitor_target("1,,2") is .None
+    assert parse_monitor_target("1,0") is .None
+    assert parse_monitor_target("1,9") is .None
+    assert parse_monitor_target("1,a") is .None
+    assert parse_monitor_target("all,1") is .None
+    assert monitor_numbers_valid(.Number(1))
+    assert !monitor_numbers_valid(.Number(0))
+    assert !monitor_numbers_valid(.Number(9))
+    assert monitor_numbers_valid(.List([1u32, 8u32]))
+    assert !monitor_numbers_valid(.List([1u32, 9u32]))
+}
+
+test "monitor list selection is stable, deduplicated and rejects invalid numbers" {
+    let list = two_monitors()
+    let both = select_monitor_indices(list.view_of(), .List([2u32, 1u32]))?
+    assert both.len() == 2
+    assert both[0] == 1 && list[both[0]].id == 1
+    assert both[1] == 0 && list[both[1]].id == 2
+    let one = select_monitor_indices(list.view_of(), .List([2u32]))?
+    assert one.len() == 1 && one[0] == 0
+    let dup = select_monitor_indices(list.view_of(), .List([1u32, 1u32]))?
+    assert dup.len() == 1 && dup[0] == 1
+    let bad = select_monitor_indices(list.view_of(), .List([1u32, 3u32]))
+    assert bad is .Err(.InvalidNumber { requested: 3 })
+    let none: Vec<u32> = []
+    assert select_monitor_indices(list.view_of(), .List(none)) is .Err(.NoMonitors)
+    assert format_monitor_numbers([1u32, 2u32, 8u32]) == "1,2,8"
+    assert format_monitor_numbers([3u32]) == "3"
+}
+
 test "monitors sort left to right with primary on the right" {
     let sorted = sort_monitors(two_monitors().view_of())
     assert sorted.len() == 2
@@ -129,6 +173,98 @@ test "layout diff reports unchanged, changed, removed and added targets" {
     assert d5.removed.len() == 1 && d5.removed[0] == 2
     assert d5.added.len() == 1 && d5.added[0] == 3
     assert d5.changed.len() == 0
+}
+
+priv fn three_monitors() -> Vec<Monitor> {
+    let list: Vec<Monitor> = []
+    list.push(mon(3, 0, 0, 1920, 1080, 96, true))
+    list.push(mon(1, -3840, 0, 1920, 1080, 96, false))
+    list.push(mon(2, -1920, 0, 1920, 1080, 96, false))
+    list
+}
+
+test "effective groups share files, split per monitor, honor primary and fall back to default" {
+    let mons = three_monitors()
+    let shared = Settings { version: SCHEMA_VERSION, default: "C:\\all.mp4", wallpapers: Map.new(), volume: 50u32, muted: true, auto_pause: true }
+    let g_shared = effective_groups(mons.view_of(), shared)
+    assert g_shared.len() == 1u64
+    assert g_shared[0].path == "C:\\all.mp4"
+    assert g_shared[0].monitors.len() == 3u64
+    assert g_shared[0].monitors[0] == 1u32 && g_shared[0].monitors[1] == 2u32 && g_shared[0].monitors[2] == 3u32
+
+    let per: Map<str, str> = Map.new()
+    per.insert("1", "C:\\a.mp4")
+    per.insert("3", "C:\\c.mp4")
+    let split = Settings { version: SCHEMA_VERSION, default: "C:\\def.png", wallpapers: per, volume: 50u32, muted: true, auto_pause: true }
+    let g_split = effective_groups(mons.view_of(), split)
+    assert g_split.len() == 3u64
+    assert g_split[0].path == "C:\\a.mp4" && g_split[0].monitors[0] == 1u32
+    assert g_split[1].path == "C:\\def.png" && g_split[1].monitors[0] == 2u32
+    assert g_split[2].path == "C:\\c.mp4" && g_split[2].monitors[0] == 3u32
+
+    let prim: Map<str, str> = Map.new()
+    prim.insert("primary", "C:\\p.png")
+    let by_primary = Settings { version: SCHEMA_VERSION, default: "C:\\def.png", wallpapers: prim.clone(), volume: 50u32, muted: true, auto_pause: true }
+    let g_prim = effective_groups(mons.view_of(), by_primary)
+    assert g_prim.len() == 2u64
+    assert g_prim[0].path == "C:\\def.png" && g_prim[0].monitors.len() == 2u64
+    assert g_prim[1].path == "C:\\p.png" && g_prim[1].monitors.len() == 1u64 && g_prim[1].monitors[0] == 3u32
+
+    let only_primary = Settings { version: SCHEMA_VERSION, default: "", wallpapers: prim, volume: 50u32, muted: true, auto_pause: true }
+    let g_only = effective_groups(mons.view_of(), only_primary)
+    assert g_only.len() == 1u64 && g_only[0].path == "C:\\p.png" && g_only[0].monitors[0] == 3u32
+
+    let one: Map<str, str> = Map.new()
+    one.insert("1", "C:\\a.mp4")
+    let fallback = Settings { version: SCHEMA_VERSION, default: "C:\\def.png", wallpapers: one, volume: 50u32, muted: true, auto_pause: true }
+    let g_fallback = effective_groups(mons.view_of(), fallback)
+    assert g_fallback.len() == 2u64
+    assert g_fallback[0].path == "C:\\a.mp4" && g_fallback[0].monitors.len() == 1u64
+    assert g_fallback[1].path == "C:\\def.png" && g_fallback[1].monitors.len() == 2u64
+    assert g_fallback[1].monitors[0] == 2u32 && g_fallback[1].monitors[1] == 3u32
+
+    let two: Map<str, str> = Map.new()
+    two.insert("2", "C:\\b.png")
+    let sparse = Settings { version: SCHEMA_VERSION, default: "", wallpapers: two, volume: 50u32, muted: true, auto_pause: true }
+    let g_sparse = effective_groups(mons.view_of(), sparse)
+    assert g_sparse.len() == 1u64 && g_sparse[0].path == "C:\\b.png" && g_sparse[0].monitors[0] == 2u32
+
+    let same: Map<str, str> = Map.new()
+    same.insert("2", "C:\\all.mp4")
+    let merged = Settings { version: SCHEMA_VERSION, default: "C:\\all.mp4", wallpapers: same, volume: 50u32, muted: true, auto_pause: true }
+    let g_merged = effective_groups(mons.view_of(), merged)
+    assert g_merged.len() == 1u64 && g_merged[0].monitors.len() == 3u64
+}
+
+test "effective groups compare paths case-insensitively and prefer numeric over primary" {
+    let mons = two_monitors()
+    let same: Map<str, str> = Map.new()
+    same.insert("1", "c:\\vids\\clip.mp4")
+    let ci = Settings { version: SCHEMA_VERSION, default: "C:\\Vids\\Clip.mp4", wallpapers: same, volume: 50u32, muted: true, auto_pause: true }
+    let g = effective_groups(mons.view_of(), ci)
+    assert g.len() == 1u64
+    assert g[0].monitors.len() == 2u64 && g[0].monitors[0] == 1u32 && g[0].monitors[1] == 2u32
+    assert same_path(g[0].path, "C:\\Vids\\Clip.mp4")
+    let mons3 = three_monitors()
+    let both: Map<str, str> = Map.new()
+    both.insert("primary", "C:\\pics\\p.png")
+    both.insert("3", "C:\\vids\\n.mp4")
+    let prio = Settings { version: SCHEMA_VERSION, default: "D:\\pics\\d.png", wallpapers: both, volume: 50u32, muted: true, auto_pause: true }
+    let g3 = effective_groups(mons3.view_of(), prio)
+    assert g3.len() == 2u64
+    assert g3[0].path == "D:\\pics\\d.png" && g3[0].monitors.len() == 2u64
+    assert g3[0].monitors[0] == 1u32 && g3[0].monitors[1] == 2u32
+    assert g3[1].path == "C:\\vids\\n.mp4" && g3[1].monitors.len() == 1u64 && g3[1].monitors[0] == 3u32
+}
+
+test "packed monitor facts decode to the same monitors" {
+    let packed: Vec<i32> = [4i32, 3i32, 2i32, 1i32, 10i32, -20i32, 1920i32, 1080i32, 120i32, 1i32]
+    let mons = monitors_from_packed(packed.view_of())
+    assert mons.len() == 1u64
+    let m = mons[0]
+    assert m.id == 0x0001_0002_0003_0004u64
+    assert m.left == 10i32 && m.top == -20i32
+    assert m.width == 1920u32 && m.height == 1080u32 && m.dpi == 120u32 && m.primary
 }
 
 test "compiled monitor selection, diff, pause and image scale callbacks agree with Blood" {

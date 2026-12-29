@@ -18,9 +18,9 @@ priv layer FailLibrarySaveFs: std.sys.Fs needs { std.sys.Fs } {
 
 priv fn lib_test_settings(wallpaper: str) -> Settings {
     Settings {
-        version: 1u64
-        wallpaper: wallpaper.clone()
-        monitor: .All
+        version: SCHEMA_VERSION
+        default: wallpaper.clone()
+        wallpapers: Map.new()
         volume: 50u32
         muted: true
         auto_pause: true
@@ -34,6 +34,7 @@ priv fn lib_state_with_items() -> LibraryState {
     s.items.push(LibraryItem { path: "C:\\vids\\clip.mp4", name: "clip", kind: .Video, missing: false, thumb: .Pending })
     s.items.push(LibraryItem { path: "C:\\pics\\gone.gif", name: "gone", kind: .Gif, missing: true, thumb: .Pending })
     s.current = "C:\\pics\\milkyway_loop.jpg"
+    s.default_wallpaper = "C:\\pics\\milkyway_loop.jpg"
     s.selected = 1u64
     s.monitor_count = 2u64
     s.muted = true
@@ -226,7 +227,7 @@ test "missing file, current wallpaper injection and item labels" {
         assert !s.items[pix].missing
         assert item_status_label(s, gix) == "File not found"
         assert item_detail_label(s.items[gix]) == "File moved or deleted"
-        assert item_status_label(s, 0u64) == "On your desktop"
+        assert item_status_label(s, 0u64) == "All monitors"
         assert item_status_label(s, pix) == "Picture"
         assert item_detail_label(s.items[pix]) == "Picture"
 
@@ -254,10 +255,14 @@ test "missing file, current wallpaper injection and item labels" {
         assert apply_button_enabled(s)
         s.paused = true
         match library_update(mut s, .ClickApply) {
-            .Some(.SetWallpaper { path }) => assert path == photo,
+            .Some(.SetWallpaper { path, target }) => {
+                assert path == photo
+                assert target == .All
+            },
             _ => assert false,
         }
         assert s.current == photo
+        assert s.default_wallpaper == photo
     }
 }
 
@@ -303,10 +308,14 @@ test "click selection, double click, missing remove and options updates" {
     assert s.selected == 2u64
     s.now_ms = 350u64
     match library_update(mut s, .ClickItem { ix: 2u64, at_ms: 350u64 }) {
-        .Some(.SetWallpaper { path }) => assert path == "C:\\vids\\clip.mp4",
+        .Some(.SetWallpaper { path, target }) => {
+            assert path == "C:\\vids\\clip.mp4"
+            assert target == .All
+        },
         _ => assert false,
     }
     assert s.current == "C:\\vids\\clip.mp4"
+    assert s.default_wallpaper == "C:\\vids\\clip.mp4"
     assert !s.paused
     // Third click starts a fresh single click.
     assert library_update(mut s, .ClickItem { ix: 1u64, at_ms: 360u64 }) is .None
@@ -339,11 +348,10 @@ test "click selection, double click, missing remove and options updates" {
     let auto = library_update(mut s, .ToggleAutoPause)
     match auto { .Some(.ChangeSettings { change }) => assert change == .AutoPause(false), _ => assert false }
     assert !s.auto_pause
-    let mon2 = library_update(mut s, .SetMonitor(2u64))
-    match mon2 { .Some(.ChangeSettings { change }) => assert change == .Monitor(.Number(2)), _ => assert false }
+    // Show on is the apply target: choosing it has no settings side effect.
+    assert library_update(mut s, .SetMonitor(2u64)) is .None
     assert s.monitor == .Number(2)
-    let mon0 = library_update(mut s, .SetMonitor(0u64))
-    match mon0 { .Some(.ChangeSettings { change }) => assert change == .Monitor(.All), _ => assert false }
+    assert library_update(mut s, .SetMonitor(0u64)) is .None
     assert s.monitor == .All
     // Drag steps update the local value with no side effect; release commits.
     assert library_update(mut s, .Volume(37.4)) is .None
@@ -376,13 +384,12 @@ test "volume labels, apply labels, monitor buttons and playing status" {
     assert !pause_enabled(s)
     assert !status_dot_on(s)
     s.manager_running = true
-    s.monitor = .Number(1)
-    assert playing_status(s) == "Playing on monitor 1"
-    s.monitor = .Primary
-    assert playing_status(s) == "Playing on the primary monitor"
     s.monitor_count = 1u64
-    s.monitor = .All
     assert playing_status(s) == "Playing on 1 monitor"
+    s.monitor_count = 0u64
+    assert playing_status(s) == "Playing"
+    s.monitor_count = 2u64
+    assert playing_status(s) == "Playing on 2 monitors"
     // Monitor buttons: All is 0, numbers are 1..N, primary maps to 1.
     assert active_monitor_button(.All, 2u64) == 0u64
     assert active_monitor_button(.Number(2), 2u64) == 2u64
@@ -442,7 +449,7 @@ test "add files summary reports accepted, duplicate, rejected and cap once" {
         // At the cap further valid files are counted as full in one summary.
         let full_lib = Library { items: [] }
         for i in 0..LIBRARY_MAX_ITEMS {
-            full_lib.items.push("C:\\pics\\p${i}.mp4".clone())
+            full_lib.items.push("C:\\pics\\p${i}.mp4")
         }
         let capped = add_files_to_library(mut full_lib, ["clip.mp4"])
         assert capped.summary.accepted == 0u64 && capped.summary.full == 1u64
@@ -462,13 +469,18 @@ test "applying manager state updates running and paused; settings sync restores 
     assert apply_manager_state(mut s, .None)
     assert !s.manager_running && !s.paused
     assert !apply_manager_state(mut s, .None)
-    // Option change can be reverted from saved settings.
+    // Option change can be reverted from saved settings; the apply target stays local.
     s.muted = false
     s.volume = 90u32
     s.monitor_count = 2u64
-    let saved = Settings { version: 1u64, wallpaper: "C:\\pics\\a.png", monitor: .Number(2), volume: 40u32, muted: true, auto_pause: false }
+    s.monitor = .Number(2)
+    let saved_map: Map<str, str> = Map.new()
+    saved_map.insert("2", "C:\\pics\\on2.png")
+    let saved = Settings { version: SCHEMA_VERSION, default: "C:\\pics\\a.png", wallpapers: saved_map, volume: 40u32, muted: true, auto_pause: false }
     sync_state_settings(mut s, saved)
-    assert s.current == "C:\\pics\\a.png" && s.monitor == .Number(2) && s.volume == 40u32 && s.muted && !s.auto_pause
+    assert s.current == "C:\\pics\\a.png" && s.default_wallpaper == "C:\\pics\\a.png"
+    assert (s.wallpapers.get("2") ?? "") == "C:\\pics\\on2.png"
+    assert s.monitor == .Number(2) && s.volume == 40u32 && s.muted && !s.auto_pause
     set_notice(mut s, "Could not save settings.")
     assert s.notice == "Could not save settings."
     clear_notice(mut s)
@@ -512,7 +524,10 @@ test "headless UI click and keyboard select and apply cards" {
     assert app.state.current == "C:\\vids\\clip.mp4"
     assert app.actions.len() == 1u64
     match app.actions[0] {
-        .SetWallpaper { path } => assert path == "C:\\vids\\clip.mp4",
+        .SetWallpaper { path, target } => {
+            assert path == "C:\\vids\\clip.mp4"
+            assert target == .All
+        },
         _ => assert false,
     }
 
@@ -551,7 +566,7 @@ test "library single instance mutex sends a second open to focus the existing wi
     }
 }
 
-test "initial state uses the detected monitor count and falls back when saved monitor is gone" {
+test "initial state uses the detected monitor count and an All apply target" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let td = std.r#test.TempDir.with_prefix("fb-library-monitors")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -561,26 +576,105 @@ test "initial state uses the detected monitor count and falls back when saved mo
         std.sys.write_text(photo, "x")?
         let lib = Library { items: [] }
         lib.items.push(photo.clone())
-        let missing = lib_test_settings(pic)
-        missing.monitor = .Number(5)
-        let s = library_state_from(lib, missing, 2u64)
+        let settings = lib_test_settings(pic)
+        let s = library_state_from(lib, settings, 2u64)
         assert s.monitor_count == 2u64
         assert s.monitor == .All
         assert active_monitor_button(s.monitor, s.monitor_count) == 0u64
-        let present = lib_test_settings(pic)
-        present.monitor = .Number(2)
-        let s2 = library_state_from(lib, present, 2u64)
-        assert s2.monitor_count == 2u64 && s2.monitor == .Number(2)
-        assert active_monitor_button(s2.monitor, s2.monitor_count) == 2u64
-        let primary = lib_test_settings(pic)
-        primary.monitor = .Primary
-        let s3 = library_state_from(lib, primary, 2u64)
-        assert s3.monitor == .Primary && active_monitor_button(s3.monitor, 2u64) == 1u64
-        let none = lib_test_settings(pic)
-        none.monitor = .Number(1)
-        let s4 = library_state_from(lib, none, 0u64)
+        assert s.items.len() == 2u64
+        assert s.items[0].path == pic && s.items[1].path == photo
+        // Apply target normalization still keeps target numbers inside the count.
+        assert normalize_monitor_choice(.Number(2), 2u64) == .Number(2)
+        assert normalize_monitor_choice(.Number(5), 2u64) == .All
+        assert normalize_monitor_choice(.Number(1), 0u64) == .All
+        assert normalize_monitor_choice(.Primary, 2u64) == .Primary
+        assert normalize_monitor_choice(.Primary, 0u64) == .All
+        assert active_monitor_button(.Number(2), 2u64) == 2u64
+        let s4 = library_state_from(lib, lib_test_settings(pic), 0u64)
         assert s4.monitor_count == 0u64 && s4.monitor == .All
     }
+}
+
+test "apply target All clears the map and a monitor number sets only that entry" {
+    let s = lib_state_with_items()
+    assert item_status_label(s, 0u64) == "All monitors"
+    assert item_status_label(s, 1u64) == "Picture"
+    // Select monitor 2 as apply target.
+    assert library_update(mut s, .SetMonitor(2u64)) is .None
+    s.selected = 1u64
+    match library_update(mut s, .ClickApply) {
+        .Some(.SetWallpaper { path, target }) => {
+            assert path == "C:\\pics\\red_dusk.jpg"
+            assert target == .Number(2)
+        },
+        _ => assert false,
+    }
+    assert s.default_wallpaper == "C:\\pics\\milkyway_loop.jpg"
+    assert (s.wallpapers.get("2") ?? "") == "C:\\pics\\red_dusk.jpg"
+    assert s.current == "C:\\pics\\milkyway_loop.jpg"
+    assert s.monitor == .Number(2)
+    assert item_status_label(s, 0u64) == "Monitor 1"
+    assert item_status_label(s, 1u64) == "Monitor 2"
+    // Applying the same file to the same target again does nothing.
+    assert !apply_button_enabled(s)
+    assert library_update(mut s, .ClickApply) is .None
+    // Applying target All clears the map and sets the default.
+    assert library_update(mut s, .SetMonitor(0u64)) is .None
+    s.selected = 2u64
+    match library_update(mut s, .ClickApply) {
+        .Some(.SetWallpaper { path, target }) => {
+            assert path == "C:\\vids\\clip.mp4"
+            assert target == .All
+        },
+        _ => assert false,
+    }
+    assert s.default_wallpaper == "C:\\vids\\clip.mp4"
+    assert s.wallpapers.len() == 0u64
+    assert s.current == "C:\\vids\\clip.mp4"
+    assert item_status_label(s, 2u64) == "All monitors"
+    assert item_status_label(s, 0u64) == "Picture"
+    let lines = monitor_wallpaper_lines(s)
+    assert lines.len() == 2u64
+    assert lines[0] == "1 · clip.mp4"
+    assert lines[1] == "2 · clip.mp4"
+    // Mixed badges and lines with one monitor overridden.
+    let t = lib_state_with_items()
+    t.wallpapers.insert("2", "C:\\pics\\red_dusk.jpg")
+    let lines2 = monitor_wallpaper_lines(t)
+    assert lines2[0] == "1 · milkyway_loop.jpg" && lines2[1] == "2 · red_dusk.jpg"
+    assert item_status_label(t, 0u64) == "Monitor 1"
+    assert item_status_label(t, 1u64) == "Monitor 2"
+    // Same file on two of three monitors -> Monitors 1, 2; empty third line shows None.
+    let u = lib_state_with_items()
+    u.monitor_count = 3u64
+    u.default_wallpaper = ""
+    u.wallpapers.insert("1", "C:\\pics\\red_dusk.jpg")
+    u.wallpapers.insert("2", "C:\\pics\\red_dusk.jpg")
+    assert item_status_label(u, 1u64) == "Monitors 1, 2"
+    let lines3 = monitor_wallpaper_lines(u)
+    assert lines3[0] == "1 · red_dusk.jpg" && lines3[2] == "3 · None"
+}
+
+test "apply to All with monitor overrides clears the map" {
+    let s = LibraryState {}
+    s.items.push(LibraryItem { path: "C:\\pics\\a.png", name: "a", kind: .Picture, missing: false, thumb: .Loaded, width: 10u32, height: 10u32 })
+    s.items.push(LibraryItem { path: "C:\\pics\\b.png", name: "b", kind: .Picture, missing: false, thumb: .Loaded, width: 10u32, height: 10u32 })
+    s.selected = 0u64
+    s.default_wallpaper = "C:\\pics\\a.png"
+    s.wallpapers.insert("2", "C:\\pics\\b.png")
+    s.monitor = .All
+    s.monitor_count = 2u64
+    assert !wallpaper_applied(s, "C:\\pics\\a.png")
+    match library_update(mut s, .ClickApply) {
+        .Some(.SetWallpaper { path, target }) => {
+            assert path == "C:\\pics\\a.png"
+            assert target == .All
+        },
+        _ => assert false,
+    }
+    assert s.wallpapers.len() == 0u64
+    assert s.default_wallpaper == "C:\\pics\\a.png"
+    assert wallpaper_applied(s, "C:\\pics\\a.png")
 }
 
 test "picked pictures are validated in the worker before their items appear" {

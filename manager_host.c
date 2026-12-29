@@ -9,7 +9,10 @@
 #include <stdio.h>
 #include <string.h>
 
-#define FB_MGR_MAX_CHILDREN 8
+// At most 8 monitor wallpaper groups, each with a current child, a pending
+// switch child and a retiring child (3 x 8 = 24), plus headroom for overlapping
+// retire/restart transitions while retired children exit.
+#define FB_MGR_MAX_CHILDREN 32
 #define FB_MGR_EVENT_CAP 256
 #define FB_MGR_TRAY_CB (WM_APP + 2u)
 #define FB_MGR_TRAY_ID 1u
@@ -22,6 +25,7 @@
 #define FB_MGR_EVENT_MENU_OPEN_LIBRARY 7u
 #define FB_MGR_EVENT_REQUEST_PAUSE 8u
 #define FB_MGR_EVENT_REQUEST_RESUME 9u
+#define FB_MGR_EVENT_DISPLAY_CHANGE 10u
 
 typedef struct FbMgrEvent {
     uint32_t code;
@@ -70,6 +74,7 @@ static FbMgrEvent g_events[FB_MGR_EVENT_CAP];
 static int g_event_head;
 static int g_event_count;
 static FbMgrChild g_children[FB_MGR_MAX_CHILDREN];
+static int g_child_cap = FB_MGR_MAX_CHILDREN;
 static uint64_t g_next_token = 1u;
 
 void fb_mgr_forget_child(uint64_t token);
@@ -359,6 +364,9 @@ static LRESULT CALLBACK mgr_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 push_event(FB_MGR_EVENT_MENU_QUIT, 0u, 0u);
             }
             return 0;
+        case WM_DISPLAYCHANGE:
+            push_event(FB_MGR_EVENT_DISPLAY_CHANGE, 0u, 0u);
+            return 0;
         default:
             return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -413,6 +421,20 @@ int32_t fb_mgr_init(void) {
     g_tray_icon = NULL;
     g_tray_icon_owned = 0;
     memset(&g_tray_nid, 0, sizeof(g_tray_nid));
+    g_child_cap = FB_MGR_MAX_CHILDREN;
+    return 1;
+}
+
+// Test-only seam so the child-table-full path can be exercised with few stubs.
+int32_t fb_test_manager_child_cap(uint32_t cap) {
+    if (cap == 0u) {
+        g_child_cap = FB_MGR_MAX_CHILDREN;
+        return 1;
+    }
+    if (cap > FB_MGR_MAX_CHILDREN) {
+        return 0;
+    }
+    g_child_cap = (int)cap;
     return 1;
 }
 
@@ -459,6 +481,7 @@ void fb_mgr_cleanup(void) {
     tray_icon_release();
     g_event_head = 0;
     g_event_count = 0;
+    g_child_cap = FB_MGR_MAX_CHILDREN;
 }
 
 uint64_t fb_mgr_hwnd(void) {
@@ -636,7 +659,7 @@ int64_t fb_mgr_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *log_path
         return 0;
     }
     int slot = -1;
-    for (int i = 0; i < FB_MGR_MAX_CHILDREN; i++) {
+    for (int i = 0; i < g_child_cap; i++) {
         if (!g_children[i].used) {
             slot = i;
             break;
