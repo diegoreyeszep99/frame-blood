@@ -2041,6 +2041,45 @@ static int probe_test_order_guard(uint8_t *err, size_t err_len) {
         fb_err_set(err, err_len, "guard flagged the repaired state");
         goto done;
     }
+
+    // Sibling wallpaper process: same window class, different process. It must
+    // count as part of the own block so two guards never fight, in either order.
+    HWND sibling = probe_guard_child(FB_WALLPAPER_CLASS_NAME, parent);
+    if (!sibling) {
+        fb_err_set_win32(err, err_len, "sibling class CreateWindowExW", GetLastError());
+        goto done;
+    }
+    HWND sibling_order[4] = { defview, own1, sibling, worker };
+    probe_guard_arrange(parent, sibling_order, 4);
+    if (desktop_order_out_of_place(parent, defview, own, 1)) {
+        fb_err_set(err, err_len, "guard treated a sibling wallpaper window as foreign");
+        goto done;
+    }
+    HWND sibling_front[4] = { defview, sibling, own1, worker };
+    probe_guard_arrange(parent, sibling_front, 4);
+    if (desktop_order_out_of_place(parent, defview, own, 1)) {
+        fb_err_set(err, err_len, "guard flagged a sibling in front of our window");
+        goto done;
+    }
+    // WorkerW in front of both: one process moves only its own window.
+    HWND both_bad[4] = { defview, worker, own1, sibling };
+    probe_guard_arrange(parent, both_bad, 4);
+    if (!desktop_order_out_of_place(parent, defview, own, 1)) {
+        fb_err_set(err, err_len, "guard missed WorkerW in front of our window and a sibling");
+        goto done;
+    }
+    desktop_fix_order(parent, defview, own, 1);
+    if (GetWindow(defview, GW_HWNDNEXT) != own1 || GetWindow(worker, GW_HWNDNEXT) != sibling) {
+        fb_err_set(err, err_len, "guard moved a sibling wallpaper window");
+        goto done;
+    }
+    HWND own_sibling[1] = { sibling };
+    desktop_fix_order(parent, defview, own_sibling, 1);
+    if (desktop_order_out_of_place(parent, defview, own, 1) ||
+        desktop_order_out_of_place(parent, defview, own_sibling, 1)) {
+        fb_err_set(err, err_len, "sibling guard fight did not settle");
+        goto done;
+    }
     ok = 1;
 done:
     DestroyWindow(parent);
@@ -2525,16 +2564,103 @@ static int stub_holder(int argc, LPWSTR *argv, const wchar_t *pidfile) {
 
 static int foreign_library_main(void);
 
+static void stub_eprint_err(const char *text) {
+    stub_eprint("frame-blood: ");
+    stub_eprint(text);
+    stub_eprint("\n");
+}
+
+static int stub_mpv_sound(const wchar_t *clip) {
+    uint8_t err[512];
+    fb_err_clear(err, sizeof(err));
+    if (!clip || clip[0] == 0) {
+        stub_eprint_err("missing clip for mpvsound stub");
+        return 2;
+    }
+    char path[4096];
+    int pn = WideCharToMultiByte(CP_UTF8, 0, clip, -1, path, (int)sizeof(path), NULL, NULL);
+    if (pn <= 1) {
+        stub_eprint_err("invalid clip for mpvsound stub");
+        return 2;
+    }
+    if (!probe_pause_load_dll(err, sizeof(err))) {
+        stub_eprint_err((const char *)err);
+        return 1;
+    }
+    const wchar_t *cls = L"FrameBloodProbeMpvSound";
+    HWND hwnd = probe_create_window(cls, 0, 320, 180, err, sizeof(err));
+    if (!hwnd) {
+        stub_eprint_err((const char *)err);
+        return 1;
+    }
+    if (!fb_mpv_open(hwnd, (const uint8_t *)path, (size_t)(pn - 1), 50u, 1, err, sizeof(err))) {
+        stub_eprint_err((const char *)err);
+        probe_destroy_window(hwnd, cls);
+        return 1;
+    }
+    ULONGLONG start = GetTickCount64();
+    int failed = 0;
+    while (GetTickCount64() - start < 2500u) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message != FB_WM_MPV_WAKE) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if (fb_mpv_drain(err, sizeof(err)) != 0) {
+            failed = 1;
+            break;
+        }
+        Sleep(10);
+    }
+    if (failed) {
+        stub_eprint_err((const char *)err);
+    } else {
+        double pos = 0.0;
+        int64_t channels = 0;
+        (void)fb_mpv_get_double("time-pos", &pos);
+        (void)fb_mpv_get_i64("audio-params/channel-count", &channels);
+        char ok_line[160];
+        snprintf(ok_line, sizeof(ok_line), "mpvsound ok pos_ms=%d channels=%d\n",
+                 (int)(pos * 1000.0 + 0.5), (int)channels);
+        stub_eprint(ok_line);
+    }
+    fb_mpv_close();
+    probe_destroy_window(hwnd, cls);
+    return failed ? 1 : 0;
+}
+
 static int stub_main(int argc, LPWSTR *argv, int mode_idx) {
     const wchar_t *mode = argv[mode_idx];
     const wchar_t *pidfile = NULL;
+    const wchar_t *monitor = L"";
+    const wchar_t *stub_clip = NULL;
+    int has_volume = 0;
     uint64_t manager_hwnd = 0u;
     for (int i = 1; i < argc; i++) {
         if (wcscmp(argv[i], FB_MGR_HWND_ARG) == 0 && i + 1 < argc) {
             manager_hwnd = (uint64_t)wcstoull(argv[i + 1], NULL, 10);
+        } else if (wcscmp(argv[i], L"--monitor") == 0 && i + 1 < argc) {
+            monitor = argv[i + 1];
+        } else if (wcscmp(argv[i], L"--volume") == 0) {
+            has_volume = 1;
+        } else if (wcscmp(argv[i], L"--stub-clip") == 0 && i + 1 < argc) {
+            stub_clip = argv[i + 1];
         } else if (wcscmp(argv[i], L"--stub-pidfile") == 0 && i + 1 < argc) {
             pidfile = argv[i + 1];
         }
+    }
+    if (wcscmp(mode, L"mpvsound") == 0) {
+        return stub_mpv_sound(stub_clip);
+    }
+    if (wcsncmp(mode, L"silent:", 7) == 0) {
+        return _wtoi(mode + 7);
+    }
+    if (wcscmp(mode, L"crashfilter") == 0) {
+        fb_install_crash_filter();
+        RaiseException(0xC0000005u, 0u, 0u, NULL);
+        return 99;
     }
     if (wcscmp(mode, L"libwin") == 0) {
         return foreign_library_main();
@@ -2555,7 +2681,13 @@ static int stub_main(int argc, LPWSTR *argv, int mode_idx) {
         }
     }
     g_stub_hwnd = stub_create_window();
+    int fail_now = 0;
     if (wcscmp(mode, L"fail") == 0) {
+        fail_now = 1;
+    } else if (wcsncmp(mode, L"failmon:", 8) == 0 && wcscmp(monitor, mode + 8) == 0) {
+        fail_now = 1;
+    }
+    if (fail_now) {
         stub_eprint("frame-blood: stub failure\n");
         if (g_stub_hwnd && g_stub_mgr_hwnd) {
             PostMessageW(g_stub_mgr_hwnd, g_stub_msg_failed, (WPARAM)g_stub_hwnd, 0);
@@ -2579,7 +2711,21 @@ static int stub_main(int argc, LPWSTR *argv, int mode_idx) {
             Sleep((DWORD)ms);
         }
     }
-    stub_eprint("stub ready\n");
+    if (wcsncmp(mode, L"delaymon:", 9) == 0) {
+        wchar_t target[16];
+        int ms = 0;
+        if (swscanf(mode + 9, L"%15[^:]:%d", target, &ms) == 2 && ms > 0 &&
+            wcscmp(monitor, target) == 0) {
+            Sleep((DWORD)ms);
+        }
+    }
+    char mbuf[64];
+    mbuf[0] = 0;
+    WideCharToMultiByte(CP_UTF8, 0, monitor, -1, mbuf, (int)sizeof(mbuf), NULL, NULL);
+    char ready_line[160];
+    snprintf(ready_line, sizeof(ready_line), "stub ready monitor=%s sound=%d\n", mbuf,
+             has_volume ? 1 : 0);
+    stub_eprint(ready_line);
     if (g_stub_hwnd && g_stub_mgr_hwnd) {
         PostMessageW(g_stub_mgr_hwnd, g_stub_msg_ready, (WPARAM)g_stub_hwnd, 0);
     }
@@ -2702,6 +2848,208 @@ int32_t fb_test_manager_killed(const uint8_t *pidfile, size_t pidfile_len) {
 }
 
 
+
+// Two hidden-window mpv sound children started at once: reproduces the live
+// silent death when two wallpaper children open audio devices together.
+static int probe_spawn_capture(const wchar_t *cmd, PROCESS_INFORMATION *pi, HANDLE *read_out) {
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE r = NULL, w = NULL;
+    if (!CreatePipe(&r, &w, &sa, 0)) {
+        return 0;
+    }
+    if (!SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0)) {
+        CloseHandle(r);
+        CloseHandle(w);
+        return 0;
+    }
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = NULL;
+    si.hStdOutput = w;
+    si.hStdError = w;
+    wchar_t buf[8192];
+    size_t n = wcslen(cmd);
+    if (n >= 8192u) {
+        CloseHandle(r);
+        CloseHandle(w);
+        return 0;
+    }
+    memcpy(buf, cmd, (n + 1u) * sizeof(wchar_t));
+    memset(pi, 0, sizeof(*pi));
+    BOOL ok = CreateProcessW(NULL, buf, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, pi);
+    CloseHandle(w);
+    if (!ok) {
+        CloseHandle(r);
+        return 0;
+    }
+    *read_out = r;
+    return 1;
+}
+
+static void probe_read_pipe(HANDLE r, char *out, int cap) {
+    int n = 0;
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(r, NULL, 0, NULL, &avail, NULL) || avail == 0u) {
+            break;
+        }
+        DWORD want = avail;
+        if ((int)want > cap - 1 - n) {
+            want = (DWORD)(cap - 1 - n);
+        }
+        if (want == 0u) {
+            break;
+        }
+        DWORD got = 0;
+        if (!ReadFile(r, out + n, want, &got, NULL) || got == 0u) {
+            break;
+        }
+        n += (int)got;
+        if (n >= cap - 1) {
+            break;
+        }
+    }
+    out[n] = 0;
+    for (int i = 0; i < n; i++) {
+        if (out[i] == '\r' || out[i] == '\n' || out[i] == '\t') {
+            out[i] = ' ';
+        }
+    }
+}
+
+int32_t fb_test_two_mpv_sound(const uint8_t *path, size_t path_len,
+                              uint8_t *report, size_t report_len,
+                              uint8_t *err, size_t err_len) {
+    fb_err_clear(err, err_len);
+    fb_err_clear(report, report_len);
+    if (!path || path_len == 0 || path_len > 1024u) {
+        fb_err_set(err, err_len, "missing clip for the two-mpv probe");
+        return -1;
+    }
+    wchar_t wclip[1100];
+    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path,
+                                   (int)path_len, NULL, 0);
+    if (need <= 0 || need >= 1100) {
+        fb_err_set(err, err_len, "invalid clip path for the two-mpv probe");
+        return -1;
+    }
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)path_len, wclip, need);
+    wclip[need] = 0;
+    wchar_t self[4096];
+    DWORD sn = GetModuleFileNameW(NULL, self, 4096);
+    if (sn == 0 || sn >= 4096) {
+        fb_err_set(err, err_len, "could not resolve the test executable");
+        return -1;
+    }
+    wchar_t cmd[8192];
+    swprintf(cmd, 8192, L"\"%ls\" --fb-stub mpvsound --stub-clip \"%ls\"", self, wclip);
+    cmd[8191] = 0;
+    PROCESS_INFORMATION p1, p2;
+    HANDLE r1 = NULL, r2 = NULL;
+    if (!probe_spawn_capture(cmd, &p1, &r1)) {
+        fb_err_set_win32(err, err_len, "CreateProcess(mpvsound 1)", GetLastError());
+        return -1;
+    }
+    if (!probe_spawn_capture(cmd, &p2, &r2)) {
+        TerminateProcess(p1.hProcess, 1);
+        WaitForSingleObject(p1.hProcess, 500);
+        CloseHandle(r1);
+        CloseHandle(p1.hThread);
+        CloseHandle(p1.hProcess);
+        fb_err_set_win32(err, err_len, "CreateProcess(mpvsound 2)", GetLastError());
+        return -1;
+    }
+    HANDLE hs[2] = { p1.hProcess, p2.hProcess };
+    (void)WaitForMultipleObjects(2, hs, TRUE, 3500u);
+    int alive1 = WaitForSingleObject(p1.hProcess, 0u) == WAIT_TIMEOUT ? 1 : 0;
+    int alive2 = WaitForSingleObject(p2.hProcess, 0u) == WAIT_TIMEOUT ? 1 : 0;
+    DWORD c1 = 0, c2 = 0;
+    (void)GetExitCodeProcess(p1.hProcess, &c1);
+    (void)GetExitCodeProcess(p2.hProcess, &c2);
+    if (alive1) {
+        TerminateProcess(p1.hProcess, 0xDEADu);
+    }
+    if (alive2) {
+        TerminateProcess(p2.hProcess, 0xDEADu);
+    }
+    (void)WaitForSingleObject(p1.hProcess, 500);
+    (void)WaitForSingleObject(p2.hProcess, 500);
+    char l1[512], l2[512];
+    probe_read_pipe(r1, l1, (int)sizeof(l1));
+    probe_read_pipe(r2, l2, (int)sizeof(l2));
+    CloseHandle(r1);
+    CloseHandle(r2);
+    CloseHandle(p1.hThread);
+    CloseHandle(p1.hProcess);
+    CloseHandle(p2.hThread);
+    CloseHandle(p2.hProcess);
+    int both_ok = !alive1 && !alive2 && c1 == 0u && c2 == 0u;
+    char rep[1400];
+    snprintf(rep, sizeof(rep),
+             "two_mpv=%s p1_alive=%d p1_exit=%lu p1_log=%s | p2_alive=%d p2_exit=%lu p2_log=%s",
+             both_ok ? "ok" : "failed", alive1, (unsigned long)c1, l1, alive2, (unsigned long)c2, l2);
+    if (report && report_len > 0) {
+        size_t n = strlen(rep);
+        if (n >= report_len) {
+            n = report_len - 1;
+        }
+        memcpy(report, rep, n);
+        report[n] = 0;
+    }
+    return both_ok ? 0 : -1;
+}
+
+int32_t fb_test_crash_report(uint8_t *report, size_t report_len,
+                             uint8_t *err, size_t err_len) {
+    fb_err_clear(err, err_len);
+    fb_err_clear(report, report_len);
+    wchar_t self[4096];
+    DWORD sn = GetModuleFileNameW(NULL, self, 4096);
+    if (sn == 0 || sn >= 4096) {
+        fb_err_set(err, err_len, "could not resolve the test executable");
+        return -1;
+    }
+    wchar_t cmd[8192];
+    swprintf(cmd, 8192, L"\"%ls\" --fb-stub crashfilter", self);
+    cmd[8191] = 0;
+    PROCESS_INFORMATION pi;
+    HANDLE r = NULL;
+    if (!probe_spawn_capture(cmd, &pi, &r)) {
+        fb_err_set_win32(err, err_len, "CreateProcess(crashfilter)", GetLastError());
+        return -1;
+    }
+    (void)WaitForSingleObject(pi.hProcess, 2500u);
+    int alive = WaitForSingleObject(pi.hProcess, 0u) == WAIT_TIMEOUT ? 1 : 0;
+    DWORD code = 0;
+    (void)GetExitCodeProcess(pi.hProcess, &code);
+    if (alive) {
+        TerminateProcess(pi.hProcess, 0xDEADu);
+        (void)WaitForSingleObject(pi.hProcess, 500u);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    char log[512];
+    probe_read_pipe(r, log, (int)sizeof(log));
+    CloseHandle(r);
+    int ok = !alive && code != 0u && strstr(log, "crashed with exception") != NULL;
+    char rep[700];
+    snprintf(rep, sizeof(rep), "crash_report=%s alive=%d exit=%lu log=%s",
+             ok ? "ok" : "failed", alive, (unsigned long)code, log);
+    if (report && report_len > 0) {
+        size_t n = strlen(rep);
+        if (n >= report_len) {
+            n = report_len - 1;
+        }
+        memcpy(report, rep, n);
+        report[n] = 0;
+    }
+    return ok ? 0 : -1;
+}
 
 // ---------------------------------------------------------------------------
 // Library tests: a hidden window on a thread that does not pump messages (hung

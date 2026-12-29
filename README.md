@@ -85,19 +85,26 @@ The manager runs the wallpaper as a child of the same executable, using the
 `image` or `video` command plus an internal `--manager-hwnd <handle>` argument.
 The child runs without a console window, in a Job Object with
 KILL_ON_JOB_CLOSE, with stdout/stderr written directly to
-%LOCALAPPDATA%\\frame-blood\\worker-<n>.log (one per wallpaper group, truncated
-on each launch). Each distinct wallpaper file is one group with its own monitor
-set, child and backoff; the same file on several monitors still uses one child
-and one decoder. Switching starts the new child for that group and
+%LOCALAPPDATA%\\frame-blood\\worker-<n>.log (one per wallpaper group, plus
+worker-<n>-muted.log for the muted part of a sound group, truncated on each
+launch). Each distinct wallpaper file is one group with its own monitor set,
+child and backoff; the same file on several monitors still uses one child and
+one decoder when muted or silent. An unmuted video on several monitors is a
+hybrid: a libmpv sound child on the first monitor of the set and a muted Media
+Foundation child of the same file on the remaining monitors (accepting the
+extra child's memory cost to avoid empty monitors). Switching starts the new
+child set for that group and
 waits until it reports ready (15 s timeout), then asks the old child to quit, so
 the desktop never flashes; if the new child fails, the old one keeps running
 and a tray notification shows the reason. A retired child that ignores quit is
 terminated through its Job Object after 3 s. Crashes restart with backoff
 (1 s, 2 s, 4 s); a failure counts whether it came quickly, at the 15 s ready
 timeout or after 31 s, and a run of 5 healthy minutes removes one earlier
-failure. Four failures stop that wallpaper with a tray notification; a normal
-quit is not a crash. Pause, resume, quit and shutdown reach every child and
-close their Job Objects, so no child is left behind.
+failure. Four failures stop that wallpaper with a tray notification, then the
+manager retries it every 8 s while the file exists, or immediately when the
+same settings are re-applied; a normal quit is not a crash. Pause, resume, quit
+and shutdown reach every child and close their Job Objects, so no child is left
+behind.
 
 The manager and child exchange registered window messages (`FrameBloodManagerReady`,
 `FrameBloodManagerFailed`, `FrameBloodManagerPause`, `FrameBloodManagerResume`,
@@ -172,7 +179,10 @@ hardware-decoded frame, or when `--volume 0..100` enables sound, libmpv is
 used when `libmpv-2.dll` is next to `frame_blood.exe` (currently sound is
 routed to libmpv for volume and sync; Media Foundation never selects an audio
 stream while muted); the libmpv fallback runs on the first monitor of its
-selected set only and prints one line when more than one monitor was requested. Otherwise
+selected set only and prints one line when more than one monitor was requested.
+The manager splits a sound wallpaper across monitors into that first-monitor
+libmpv child and a muted Media Foundation child for the rest; a direct `video
+--monitor 1,2 --volume` command keeps the single-monitor fallback limit. Otherwise
 frame-blood exits with a message that this format or sound needs libmpv and
 points to this README. URLs, network paths, playlists and other extensions are
 rejected before any window is created. Media Foundation reads the file as a

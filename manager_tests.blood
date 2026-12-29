@@ -39,6 +39,13 @@ priv fn group_current(m: Manager, ix: u64) -> Child {
     }
 }
 
+priv fn group_extra(m: Manager, ix: u64) -> Child {
+    match m.groups[ix].extra {
+        .Some(c) => c,
+        .None => Child { token: 0u64, pid: 0u32, started_ms: 0u64, ready: false, failed: false, ready_deadline_ms: 0u64 },
+    }
+}
+
 priv layer FailSettingsSaveFs: std.sys.Fs needs { std.sys.Fs } {
     fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         fail std.sys.io(.Other { code: 5i32 }, to.to_str_lossy())
@@ -226,6 +233,34 @@ test "child arguments select image or video with an explicit monitor list" {
     assert line == "\"C:\\Program Files\\fb.exe\" image C:\\pics\\a.png --monitor 1,2 --manager-hwnd 123"
 }
 
+test "sound split plan, uncovered monitors and capped revival delay" {
+    assert group_needs_split("C:\\vids\\a.mp4", [1u32, 2u32], false)
+    assert !group_needs_split("C:\\vids\\a.mp4", [1u32, 2u32], true)
+    assert !group_needs_split("C:\\vids\\a.mp4", [1u32], false)
+    assert !group_needs_split("C:\\pics\\a.png", [1u32, 2u32], false)
+    let all = group_uncovered("C:\\vids\\a.mp4", false, [1u32, 2u32], false, false)
+    assert all.len() == 2u64 && all[0] == 1u32 && all[1] == 2u32
+    let rest = group_uncovered("C:\\vids\\a.mp4", false, [1u32, 2u32], true, false)
+    assert rest.len() == 1u64 && rest[0] == 2u32
+    assert group_uncovered("C:\\vids\\a.mp4", false, [1u32, 2u32], true, true).len() == 0u64
+    // Non-split (muted video or image): one missing primary leaves ALL monitors uncovered.
+    let muted_all = group_uncovered("C:\\vids\\a.mp4", true, [1u32, 2u32], false, false)
+    assert muted_all.len() == 2u64 && muted_all[0] == 1u32 && muted_all[1] == 2u32
+    let image_all = group_uncovered("C:\\pics\\a.png", false, [1u32, 2u32], false, false)
+    assert image_all.len() == 2u64 && image_all[0] == 1u32 && image_all[1] == 2u32
+    assert group_uncovered("C:\\pics\\a.png", false, [1u32, 2u32], true, false).len() == 0u64
+    assert uncovered_notice_text(rest.view_of(), "stub failure") == "Monitor 2 has no wallpaper: stub failure"
+    assert stopped_notice_text(rest.view_of(), "stub failure").contains("repeated failures")
+    assert stopped_notice_text(rest.view_of(), "stub failure").contains("Monitor 2")
+    assert stopped_notice_text([], "why") == "Wallpaper stopped after repeated failures: why"
+    assert capped_retry_delay_ms(0u32) == 1000u64
+    assert capped_retry_delay_ms(1u32) == 1000u64
+    assert capped_retry_delay_ms(2u32) == 2000u64
+    assert capped_retry_delay_ms(3u32) == 4000u64
+    assert capped_retry_delay_ms(MAX_QUICK_FAILURES) == 8000u64
+    assert capped_retry_delay_ms(9u32) == 8000u64
+}
+
 test "wallpaper name and failure reason come from paths and logs" {
     assert wallpaper_name("C:\\pics\\a.png") == "a.png"
     assert wallpaper_name("C:/pics/a b.png") == "a b.png"
@@ -233,6 +268,8 @@ test "wallpaper name and failure reason come from paths and logs" {
     assert failure_reason("line one\nframe-blood: video file not found: 'x'\n") == "video file not found: 'x'"
     assert failure_reason("  plain error  \n\n") == "plain error"
     assert failure_reason("") == ""
+    assert exit_failure_reason(0u64) == "wallpaper exited unexpectedly"
+    assert exit_failure_reason(7u64) == "wallpaper exited with code 7"
 }
 
 test "saving settings creates the missing Windows folder" {
@@ -1096,6 +1133,15 @@ priv fn mgr_two_monitors() -> Vec<Monitor> {
     list
 }
 
+priv fn mgr_four_monitors() -> Vec<Monitor> {
+    let list: Vec<Monitor> = []
+    list.push(Monitor { id: 1u64, left: 0, top: 0, width: 1920u32, height: 1080u32, dpi: 96u32, primary: true })
+    list.push(Monitor { id: 2u64, left: -1920, top: 0, width: 1920u32, height: 1080u32, dpi: 96u32, primary: false })
+    list.push(Monitor { id: 3u64, left: -3840, top: 0, width: 1920u32, height: 1080u32, dpi: 96u32, primary: false })
+    list.push(Monitor { id: 4u64, left: -5760, top: 0, width: 1920u32, height: 1080u32, dpi: 96u32, primary: false })
+    list
+}
+
 priv fn find_group(m: Manager, path: str) -> Option<u64> {
     for i in 0..m.groups.len() {
         if !m.groups[i].leaving && same_path(m.groups[i].path, path) {
@@ -1115,6 +1161,54 @@ priv fn pump_until_all_ready(mut m: Manager, cfg: ManagerConfig, count: u64, tim
                 match m.groups[i].current {
                     .Some(c) => if !c.ready { all = false },
                     .None => { all = false },
+                }
+            }
+            if all {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pump_until_split_ready(mut m: Manager, cfg: ManagerConfig, timeout_ms: u64) -> bool needs { ManagerHost, std.sys.Fs, SettingsLock } {
+    let end = now_ms() + timeout_ms
+    while now_ms() < end {
+        manager_pump(mut m, cfg, 20u32)
+        if m.groups.len() == 1u64 {
+            let primary = match m.groups[0].current {
+                .Some(c) => c.ready,
+                .None => false,
+            }
+            let extra = match m.groups[0].extra {
+                .Some(c) => c.ready,
+                .None => false,
+            }
+            if primary && extra {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pump_until_groups_split_ready(mut m: Manager, cfg: ManagerConfig, count: u64, timeout_ms: u64) -> bool needs { ManagerHost, std.sys.Fs, SettingsLock } {
+    let end = now_ms() + timeout_ms
+    while now_ms() < end {
+        manager_pump(mut m, cfg, 20u32)
+        if m.groups.len() == count {
+            let all = true
+            for i in 0..count {
+                let primary = match m.groups[i].current {
+                    .Some(c) => c.ready,
+                    .None => false,
+                }
+                let extra = match m.groups[i].extra {
+                    .Some(c) => c.ready,
+                    .None => false,
+                }
+                if !primary || !extra {
+                    all = false
                 }
             }
             if all {
@@ -1624,6 +1718,854 @@ test "image group is not restarted by a volume change" {
         assert pump_until_done(mut m, cfg, 3000u64)
         pump_ms(mut m, cfg, 100u64)
         assert ManagerHost.process_alive(old.pid) == 0
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "manager spawns hybrid sound and muted children for a video on two monitors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-hybrid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let vid = td.join("wall.mp4")?
+        std.sys.write_text(vid, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(vid, 50u32, false, true)).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg, now_ms())
+        assert pump_until_split_ready(mut m, cfg, 4000u64)
+        assert m.groups.len() == 1u64
+        assert m.groups[0].monitors.len() == 2u64
+        assert m.groups[0].monitors[0] == 1u32 && m.groups[0].monitors[1] == 2u32
+        let primary = group_current(m, 0u64)
+        let extra = group_extra(m, 0u64)
+        assert primary.token != 0u64 && extra.token != 0u64 && primary.token != extra.token
+        assert primary.pid != 0u32 && extra.pid != 0u32 && primary.pid != extra.pid
+        assert primary.ready && extra.ready
+        assert ManagerHost.process_alive(primary.pid) == 1
+        assert ManagerHost.process_alive(extra.pid) == 1
+        let primary_log = temp_text(worker_log_path_for(log_path, 1u64))
+        let extra_log = temp_text(worker_extra_log_path_for(log_path, 1u64))
+        assert primary_log.contains("stub ready monitor=1 sound=1")
+        assert extra_log.contains("stub ready monitor=2 sound=0")
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 4000u64)
+        pump_ms(mut m, cfg, 150u64)
+        assert ManagerHost.process_alive(primary.pid) == 0
+        assert ManagerHost.process_alive(extra.pid) == 0
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "mute toggle regroups one muted child and the hybrid pair" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-mute-hybrid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let vid = td.join("wall.mp4")?
+        std.sys.write_text(vid, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(vid, 50u32, true, true)).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg, now_ms())
+        assert pump_until_ready(mut m, cfg, 4000u64)
+        assert m.groups[0].extra is .None
+        let single = group_current(m, 0u64)
+        assert temp_text(worker_log_path_for(log_path, 1u64)).contains("stub ready monitor=1,2 sound=0")
+        // Unmuted: split into a sound child on monitor 1 and a muted one on monitor 2.
+        assert save_settings_at(settings_path, m2_settings(vid, 50u32, false, true)).is_ok()
+        manager_on_event(mut m, cfg, EV_RELOAD, 0u64, 0u64, now_ms())
+        assert m.groups[0].pending is .Some(_) && m.groups[0].pending_extra is .Some(_)
+        assert pump_until_split_ready(mut m, cfg, 4000u64)
+        let primary = group_current(m, 0u64)
+        let extra = group_extra(m, 0u64)
+        assert primary.token != single.token && extra.token != single.token && primary.token != extra.token
+        assert primary.ready && extra.ready
+        assert temp_text(worker_log_path_for(log_path, 1u64)).contains("monitor=1 sound=1")
+        assert temp_text(worker_extra_log_path_for(log_path, 1u64)).contains("monitor=2 sound=0")
+        pump_ms(mut m, cfg, 600u64)
+        assert ManagerHost.process_alive(single.pid) == 0
+        // Muted again: back to one child covering both monitors.
+        assert save_settings_at(settings_path, m2_settings(vid, 50u32, true, true)).is_ok()
+        manager_on_event(mut m, cfg, EV_RELOAD, 0u64, 0u64, now_ms())
+        assert m.groups[0].pending is .Some(_)
+        assert m.groups[0].pending_extra is .None
+        let end = now_ms() + 4000u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg, 20u32)
+            match m.groups[0].current {
+                .Some(c) => if c.ready && c.token != primary.token { break },
+                .None => {}
+            }
+        }
+        let single2 = group_current(m, 0u64)
+        assert single2.token != primary.token && single2.token != single.token && single2.ready
+        assert m.groups[0].extra is .None
+        assert temp_text(worker_log_path_for(log_path, 1u64)).contains("monitor=1,2 sound=0")
+        pump_ms(mut m, cfg, 600u64)
+        assert ManagerHost.process_alive(primary.pid) == 0
+        assert ManagerHost.process_alive(extra.pid) == 0
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 4000u64)
+        pump_ms(mut m, cfg, 150u64)
+        assert ManagerHost.process_alive(single2.pid) == 0
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "hybrid group switch replaces both children only when both are ready" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-hybrid-switch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let vid = td.join("wall.mp4")?
+        std.sys.write_text(vid, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(vid, 50u32, false, true)).is_ok()
+        let cfg_ready = test_cfg(exe, settings_path, log_path, "ready")
+        let cfg_delay = test_cfg(exe, settings_path, log_path, "delay:300")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg_ready, now_ms())
+        assert pump_until_split_ready(mut m, cfg_ready, 4000u64)
+        let old_primary = group_current(m, 0u64)
+        let old_extra = group_extra(m, 0u64)
+        assert old_primary.pid != 0u32 && old_extra.pid != 0u32
+        assert save_settings_at(settings_path, m2_settings(vid, 70u32, false, true)).is_ok()
+        manager_on_event(mut m, cfg_delay, EV_RELOAD, 0u64, 0u64, now_ms())
+        assert m.groups[0].pending is .Some(_) && m.groups[0].pending_extra is .Some(_)
+        assert m.groups[0].current is .Some(_) && m.groups[0].extra is .Some(_)
+        pump_ms(mut m, cfg_delay, 100u64)
+        assert ManagerHost.process_alive(old_primary.pid) == 1
+        assert ManagerHost.process_alive(old_extra.pid) == 1
+        let end = now_ms() + 4000u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg_delay, 20u32)
+            let primary_new = match m.groups[0].current {
+                .Some(c) => c.token != old_primary.token && c.ready,
+                .None => false,
+            }
+            let extra_new = match m.groups[0].extra {
+                .Some(c) => c.token != old_extra.token && c.ready,
+                .None => false,
+            }
+            if primary_new && extra_new {
+                break
+            }
+        }
+        let new_primary = group_current(m, 0u64)
+        let new_extra = group_extra(m, 0u64)
+        assert new_primary.token != old_primary.token && new_primary.ready
+        assert new_extra.token != old_extra.token && new_extra.ready
+        assert m.groups[0].pending is .None && m.groups[0].pending_extra is .None
+        pump_ms(mut m, cfg_delay, 600u64)
+        assert ManagerHost.process_alive(old_primary.pid) == 0
+        assert ManagerHost.process_alive(old_extra.pid) == 0
+        assert ManagerHost.process_alive(new_primary.pid) == 1
+        assert ManagerHost.process_alive(new_extra.pid) == 1
+        manager_on_event(mut m, cfg_ready, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg_ready, 4000u64)
+        pump_ms(mut m, cfg_ready, 150u64)
+        assert ManagerHost.process_alive(new_primary.pid) == 0
+        assert ManagerHost.process_alive(new_extra.pid) == 0
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "uncovered monitor notice is gated to exhausted retries and not repeated" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-uncovered")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let vid = td.join("wall.mp4")?
+        std.sys.write_text(vid, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(vid, 50u32, false, true)).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "failmon:2")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg, now_ms())
+        // First muted-half failure schedules a retry silently: no tray notice.
+        let end1 = now_ms() + 2500u64
+        while now_ms() < end1 {
+            manager_pump(mut m, cfg, 20u32)
+            let primary_ready = match m.groups[0].current {
+                .Some(c) => c.ready,
+                .None => false,
+            }
+            if m.groups[0].extra is .None && m.groups[0].retry_at_ms is .Some(_) && primary_ready {
+                break
+            }
+        }
+        assert m.groups[0].extra is .None
+        assert m.groups[0].retry_at_ms is .Some(_)
+        assert m.last_notice_text == ""
+        let primary = group_current(m, 0u64)
+        assert primary.pid != 0u32 && primary.token != 0u64 && primary.ready
+        assert ManagerHost.process_alive(primary.pid) == 1
+        // Next failure exhausts the retry budget and emits the stopped notice once.
+        m.groups[0].quick_failures = MAX_QUICK_FAILURES - 1u32
+        m.groups[0].retry_at_ms = .Some(now_ms())
+        manager_tick(mut m, cfg, now_ms())
+        let end2 = now_ms() + 2500u64
+        while now_ms() < end2 {
+            manager_pump(mut m, cfg, 20u32)
+            if m.groups[0].extra is .None && m.last_notice_text.contains("repeated failures") {
+                break
+            }
+        }
+        assert m.last_notice_text.contains("Monitor 2")
+        assert m.last_notice_text.contains("stub failure")
+        let saved_notice = m.last_notice_text.clone()
+        let saved_title = m.last_notice_title.clone()
+        // The periodic revival fails again after exhaustion: notice is not re-emitted.
+        let wake = now_ms() + capped_retry_delay_ms(MAX_QUICK_FAILURES) + 100u64
+        manager_tick(mut m, cfg, wake)
+        let end3 = now_ms() + 2500u64
+        while now_ms() < end3 {
+            manager_pump(mut m, cfg, 20u32)
+            if m.groups[0].extra is .None {
+                break
+            }
+        }
+        assert m.last_notice_text == saved_notice
+        assert m.last_notice_title == saved_title
+        match m.groups[0].current {
+            .Some(c) => assert c.token == primary.token && c.pid == primary.pid,
+            .None => assert false,
+        }
+        assert ManagerHost.process_alive(primary.pid) == 1
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 4000u64)
+        pump_ms(mut m, cfg, 150u64)
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "exhausted group revives on same-settings apply and periodic tick under backoff" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-revive")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(pic, 50u32, true, true)).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg, now_ms())
+        assert pump_until_ready(mut m, cfg, 4000u64)
+        let old = group_current(m, 0u64)
+        assert old.pid != 0u32
+        // Simulate retries exhausted: no live child and no scheduled retry.
+        ManagerHost.forget_child(old.token)
+        m.groups[0].current = .None
+        m.groups[0].quick_failures = MAX_QUICK_FAILURES
+        m.groups[0].retry_at_ms = .None
+        m.groups[0].revive_at_ms = .None
+        // Re-applying unchanged settings revives the dead group.
+        manager_on_event(mut m, cfg, EV_RELOAD, 0u64, 0u64, now_ms())
+        let revived = group_current(m, 0u64)
+        assert revived.token != 0u64 && revived.token != old.token
+        assert m.groups[0].quick_failures == MAX_QUICK_FAILURES
+        let end = now_ms() + 3000u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg, 20u32)
+            match m.groups[0].current {
+                .Some(c) => if c.token == revived.token && c.ready { break },
+                .None => {}
+            }
+        }
+        match m.groups[0].current {
+            .Some(c) => assert c.token == revived.token && c.ready && ManagerHost.process_alive(c.pid) == 1,
+            .None => assert false,
+        }
+        // Kill it again with retries exhausted; the periodic tick revives at the capped delay.
+        ManagerHost.forget_child(revived.token)
+        m.groups[0].current = .None
+        m.groups[0].quick_failures = MAX_QUICK_FAILURES
+        m.groups[0].retry_at_ms = .None
+        m.groups[0].revive_at_ms = .None
+        let t0 = now_ms()
+        manager_tick(mut m, cfg, t0)
+        assert m.groups[0].current is .None
+        assert m.groups[0].revive_at_ms is .Some(_)
+        let delay = capped_retry_delay_ms(MAX_QUICK_FAILURES)
+        assert m.groups[0].revive_at_ms == .Some(t0 + delay)
+        manager_tick(mut m, cfg, t0 + delay - 1u64)
+        assert m.groups[0].current is .None
+        manager_tick(mut m, cfg, t0 + delay)
+        assert m.groups[0].current is .Some(_)
+        let ticked = group_current(m, 0u64)
+        assert ticked.token != revived.token && ticked.token != old.token
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 4000u64)
+        pump_ms(mut m, cfg, 150u64)
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "revived exhausted group still backs off on rapid failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-revive-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(pic, 50u32, true, true)).is_ok()
+        let cfg_ready = test_cfg(exe, settings_path, log_path, "ready")
+        let cfg_fail = test_cfg(exe, settings_path, log_path, "fail")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg_ready, now_ms())
+        assert pump_until_ready(mut m, cfg_ready, 4000u64)
+        let old = group_current(m, 0u64)
+        ManagerHost.forget_child(old.token)
+        m.groups[0].current = .None
+        m.groups[0].quick_failures = MAX_QUICK_FAILURES
+        m.groups[0].retry_at_ms = .None
+        m.groups[0].revive_at_ms = .None
+        manager_on_event(mut m, cfg_fail, EV_RELOAD, 0u64, 0u64, now_ms())
+        assert m.groups[0].current is .Some(_)
+        let end = now_ms() + 2500u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg_fail, 20u32)
+            if m.groups[0].current is .None && m.groups[0].retry_at_ms is .None {
+                break
+            }
+        }
+        assert m.groups[0].current is .None
+        assert m.groups[0].quick_failures == MAX_QUICK_FAILURES
+        assert m.groups[0].retry_at_ms is .None
+        let t0 = now_ms()
+        manager_tick(mut m, cfg_fail, t0)
+        assert m.groups[0].current is .None
+        match m.groups[0].revive_at_ms {
+            .Some(at) => assert at > t0,
+            .None => assert false,
+        }
+        manager_tick(mut m, cfg_fail, t0 + 1000u64)
+        assert m.groups[0].current is .None
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "silent child death is reported to the manager with its exit code" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-silent-death")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        let map: Map<str, str> = Map.new()
+        map.insert("1", pic.clone())
+        let stored = Settings { version: SCHEMA_VERSION, default: "", wallpapers: map, volume: 50u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "silent:7")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg, now_ms())
+        assert m.groups[0].monitors.len() == 1u64 && m.groups[0].monitors[0] == 1u32
+        m.groups[0].quick_failures = MAX_QUICK_FAILURES - 1u32
+        let end = now_ms() + 2500u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg, 20u32)
+            if m.groups[0].current is .None && m.last_notice_text.contains("exited") {
+                break
+            }
+        }
+        assert m.groups[0].current is .None
+        assert m.last_notice_text.contains("Monitor 1")
+        assert m.last_notice_text.contains("exited with code 7")
+        assert temp_text(worker_log_path_for(log_path, 1u64)).is_empty()
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "partial-ready pair switch keeps both old children until both are ready" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-partial-switch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let vid = td.join("wall.mp4")?
+        std.sys.write_text(vid, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(vid, 50u32, false, true)).is_ok()
+        let cfg_ready = test_cfg(exe, settings_path, log_path, "ready")
+        let cfg_slow = test_cfg(exe, settings_path, log_path, "delaymon:2:1200")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg_ready, now_ms())
+        assert pump_until_split_ready(mut m, cfg_ready, 4000u64)
+        let old_primary = group_current(m, 0u64)
+        let old_extra = group_extra(m, 0u64)
+        assert save_settings_at(settings_path, m2_settings(vid, 70u32, false, true)).is_ok()
+        manager_on_event(mut m, cfg_slow, EV_RELOAD, 0u64, 0u64, now_ms())
+        assert m.groups[0].pending is .Some(_) && m.groups[0].pending_extra is .Some(_)
+        let end1 = now_ms() + 1500u64
+        while now_ms() < end1 {
+            manager_pump(mut m, cfg_slow, 20u32)
+            let pending_primary = match m.groups[0].pending {
+                .Some(p) => p.token != old_primary.token && p.ready,
+                .None => false,
+            }
+            let pending_extra_waiting = match m.groups[0].pending_extra {
+                .Some(e) => e.token != old_extra.token && !e.ready,
+                .None => false,
+            }
+            if pending_primary && pending_extra_waiting {
+                break
+            }
+        }
+        let pending_primary = match m.groups[0].pending {
+            .Some(p) => p.token != old_primary.token && p.ready,
+            .None => false,
+        }
+        let pending_extra_waiting = match m.groups[0].pending_extra {
+            .Some(e) => e.token != old_extra.token && !e.ready,
+            .None => false,
+        }
+        assert pending_primary && pending_extra_waiting
+        // One new child ready is not enough: both old children stay current.
+        match m.groups[0].current {
+            .Some(c) => assert c.token == old_primary.token && c.pid == old_primary.pid,
+            .None => assert false,
+        }
+        match m.groups[0].extra {
+            .Some(c) => assert c.token == old_extra.token && c.pid == old_extra.pid,
+            .None => assert false,
+        }
+        assert ManagerHost.process_alive(old_primary.pid) == 1
+        assert ManagerHost.process_alive(old_extra.pid) == 1
+        let end2 = now_ms() + 4000u64
+        while now_ms() < end2 {
+            manager_pump(mut m, cfg_slow, 20u32)
+            let primary_new = match m.groups[0].current {
+                .Some(c) => c.token != old_primary.token && c.ready,
+                .None => false,
+            }
+            let extra_new = match m.groups[0].extra {
+                .Some(c) => c.token != old_extra.token && c.ready,
+                .None => false,
+            }
+            if primary_new && extra_new {
+                break
+            }
+        }
+        let new_primary = group_current(m, 0u64)
+        let new_extra = group_extra(m, 0u64)
+        assert new_primary.token != old_primary.token && new_primary.ready
+        assert new_extra.token != old_extra.token && new_extra.ready
+        assert m.groups[0].pending is .None && m.groups[0].pending_extra is .None
+        pump_ms(mut m, cfg_slow, 600u64)
+        assert ManagerHost.process_alive(old_primary.pid) == 0
+        assert ManagerHost.process_alive(old_extra.pid) == 0
+        manager_on_event(mut m, cfg_ready, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg_ready, 4000u64)
+        pump_ms(mut m, cfg_ready, 150u64)
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "sound child death retires the extra and names its monitor after exhaustion" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-sound-death")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let vid = td.join("wall.mp4")?
+        std.sys.write_text(vid, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(vid, 50u32, false, true)).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "failmon:1")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg, now_ms())
+        let extra_old = group_extra(m, 0u64)
+        assert extra_old.token != 0u64 && extra_old.pid != 0u32
+        m.groups[0].quick_failures = MAX_QUICK_FAILURES - 1u32
+        let end = now_ms() + 3000u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg, 20u32)
+            if m.groups[0].current is .None && m.groups[0].extra is .None &&
+                m.last_notice_text.contains("repeated failures") {
+                break
+            }
+        }
+        assert m.groups[0].current is .None
+        assert m.groups[0].extra is .None
+        assert m.last_notice_text.contains("1")
+        assert m.last_notice_text.contains("stub failure")
+        match m.groups[0].revive_at_ms {
+            .Some(at) => assert at > 0u64,
+            .None => assert false,
+        }
+        pump_ms(mut m, cfg, 300u64)
+        assert ManagerHost.process_alive(extra_old.pid) == 0
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 4000u64)
+        pump_ms(mut m, cfg, 150u64)
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "single failing group stays quiet until exhaustion and does not repeat stopped notice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-single-quiet")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        let map: Map<str, str> = Map.new()
+        map.insert("1", pic.clone())
+        let stored = Settings { version: SCHEMA_VERSION, default: "", wallpapers: map, volume: 50u32, muted: true, auto_pause: true }
+        assert save_settings_at(settings_path, stored).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "fail")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg, now_ms())
+        let end1 = now_ms() + 2500u64
+        while now_ms() < end1 {
+            manager_pump(mut m, cfg, 20u32)
+            if m.groups[0].current is .None && m.groups[0].retry_at_ms is .Some(_) {
+                break
+            }
+        }
+        assert m.groups[0].current is .None
+        assert m.groups[0].retry_at_ms is .Some(_)
+        assert m.last_notice_text == ""
+        m.groups[0].quick_failures = MAX_QUICK_FAILURES - 1u32
+        m.groups[0].retry_at_ms = .Some(now_ms())
+        manager_tick(mut m, cfg, now_ms())
+        let end2 = now_ms() + 2500u64
+        while now_ms() < end2 {
+            manager_pump(mut m, cfg, 20u32)
+            if m.groups[0].current is .None && m.last_notice_text.contains("repeated failures") {
+                break
+            }
+        }
+        assert m.last_notice_text.contains("Monitor 1")
+        let saved_notice = m.last_notice_text.clone()
+        manager_on_event(mut m, cfg, EV_RELOAD, 0u64, 0u64, now_ms())
+        assert m.groups[0].current is .Some(_)
+        let end3 = now_ms() + 2500u64
+        while now_ms() < end3 {
+            manager_pump(mut m, cfg, 20u32)
+            if m.groups[0].current is .None {
+                break
+            }
+        }
+        assert m.groups[0].current is .None
+        assert m.last_notice_text == saved_notice
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "revival skips blocked deferred groups and missing wallpaper files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-revive-discipline")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        // Missing file: a dead group never arms a periodic revival.
+        let gone = td.join("gone.png")?
+        let settings1 = td.join("settings-missing.json")?
+        let log1 = td.join("worker-missing.log")?
+        assert save_settings_at(settings1, m2_settings(gone, 50u32, true, true)).is_ok()
+        let cfg1 = test_cfg(exe, settings1, log1, "ready")
+        ensure_parent_dir(log1)
+        let m1 = manager_new(load_settings_at(settings1))
+        m1.monitors = mgr_two_monitors()
+        manager_start(mut m1, cfg1, now_ms())
+        assert m1.groups[0].current is .None
+        assert m1.groups[0].revive_at_ms is .None
+        assert m1.last_notice_text.contains("wallpaper file not found")
+        let missing_notice = m1.last_notice_text.clone()
+        manager_tick(mut m1, cfg1, now_ms() + 1000u64)
+        assert m1.groups[0].revive_at_ms is .None
+        assert m1.last_notice_text == missing_notice
+        manager_force_cleanup(mut m1)
+        // Deferred group with active blockers: tick past a revive deadline does nothing.
+        let pic = td.join("wall.png")?
+        std.sys.write_text(pic, "x")?
+        let settings2 = td.join("settings-blocked.json")?
+        let log2 = td.join("worker-blocked.log")?
+        assert save_settings_at(settings2, m2_settings(pic, 50u32, true, true)).is_ok()
+        let cfg2 = test_cfg(exe, settings2, log2, "ready")
+        ensure_parent_dir(log2)
+        let m2 = manager_new(load_settings_at(settings2))
+        m2.monitors = mgr_two_monitors()
+        manager_start(mut m2, cfg2, now_ms())
+        assert pump_until_ready(mut m2, cfg2, 4000u64)
+        let old = group_current(m2, 0u64)
+        ManagerHost.forget_child(old.token)
+        m2.groups[0].current = .None
+        m2.groups[0].quick_failures = MAX_QUICK_FAILURES
+        m2.groups[0].retry_at_ms = .None
+        m2.groups[0].revive_at_ms = .Some(now_ms() + 1000u64)
+        m2.groups[0].reload_wanted = true
+        // Active blocker lives on another group, as in the shrinking-group defer.
+        let placeholder: Vec<u32> = []
+        let other = Group { path: "C:\\other.png", monitors: placeholder, slot: 9u64, log_path: log2.clone() }
+        other.leaving = true
+        other.blockers.push(999u64)
+        m2.groups.push(other)
+        manager_tick(mut m2, cfg2, now_ms() + 2000u64)
+        assert m2.groups[0].current is .None
+        assert m2.groups[0].extra is .None
+        assert m2.groups[0].revive_at_ms is .None
+        manager_force_cleanup(mut m2)
+    }
+}
+
+test "two hybrid groups keep separate muted worker logs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-two-hybrid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let vid_a = td.join("a.mp4")?
+        let vid_b = td.join("b.mp4")?
+        std.sys.write_text(vid_a, "x")?
+        std.sys.write_text(vid_b, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        let map: Map<str, str> = Map.new()
+        map.insert("1", vid_a.clone())
+        map.insert("2", vid_a.clone())
+        map.insert("3", vid_b.clone())
+        map.insert("4", vid_b.clone())
+        let stored = Settings { version: SCHEMA_VERSION, default: "", wallpapers: map, volume: 50u32, muted: false, auto_pause: true }
+        assert save_settings_at(settings_path, stored).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_four_monitors()
+        manager_start(mut m, cfg, now_ms())
+        assert pump_until_groups_split_ready(mut m, cfg, 2u64, 5000u64)
+        assert m.groups[0].path == vid_a && m.groups[1].path == vid_b
+        let log_a = temp_text(worker_extra_log_path_for(log_path, 1u64))
+        let log_b = temp_text(worker_extra_log_path_for(log_path, 2u64))
+        assert log_a.contains("monitor=2 sound=0") && !log_a.contains("monitor=4")
+        assert log_b.contains("monitor=4 sound=0") && !log_b.contains("monitor=2")
+        assert temp_text(worker_log_path_for(log_path, 1u64)).contains("monitor=1 sound=1")
+        assert temp_text(worker_log_path_for(log_path, 2u64)).contains("monitor=3 sound=1")
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 4000u64)
+        pump_ms(mut m, cfg, 150u64)
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "single-monitor unmuted video spawns one sound child" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-single-sound")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let vid = td.join("wall.mp4")?
+        std.sys.write_text(vid, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        let map: Map<str, str> = Map.new()
+        map.insert("1", vid.clone())
+        let stored = Settings { version: SCHEMA_VERSION, default: "", wallpapers: map, volume: 50u32, muted: false, auto_pause: true }
+        assert save_settings_at(settings_path, stored).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg, now_ms())
+        assert pump_until_ready(mut m, cfg, 4000u64)
+        assert m.groups[0].monitors.len() == 1u64 && m.groups[0].monitors[0] == 1u32
+        assert m.groups[0].extra is .None
+        assert group_current(m, 0u64).ready
+        assert temp_text(worker_log_path_for(log_path, 1u64)).contains("monitor=1 sound=1")
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 4000u64)
+        pump_ms(mut m, cfg, 150u64)
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "half-dead hybrid group revives only its missing muted child" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-half-revive")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let vid = td.join("wall.mp4")?
+        std.sys.write_text(vid, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(vid, 50u32, false, true)).is_ok()
+        let cfg = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg, now_ms())
+        assert pump_until_split_ready(mut m, cfg, 4000u64)
+        let primary = group_current(m, 0u64)
+        let extra = group_extra(m, 0u64)
+        // Half-dead: muted extra gone, sound child still alive, retries exhausted.
+        ManagerHost.forget_child(extra.token)
+        m.groups[0].extra = .None
+        m.groups[0].quick_failures = MAX_QUICK_FAILURES
+        m.groups[0].retry_at_ms = .None
+        m.groups[0].revive_at_ms = .None
+        manager_on_event(mut m, cfg, EV_RELOAD, 0u64, 0u64, now_ms())
+        match m.groups[0].current {
+            .Some(c) => assert c.token == primary.token && c.pid == primary.pid,
+            .None => assert false,
+        }
+        assert ManagerHost.process_alive(primary.pid) == 1
+        let new_extra = group_extra(m, 0u64)
+        assert new_extra.token != 0u64 && new_extra.token != extra.token
+        assert m.groups[0].pending is .None && m.groups[0].pending_extra is .None
+        assert pump_until_split_ready(mut m, cfg, 4000u64)
+        match m.groups[0].current {
+            .Some(c) => assert c.token == primary.token && c.pid == primary.pid,
+            .None => assert false,
+        }
+        assert ManagerHost.process_alive(primary.pid) == 1
+        assert ManagerHost.process_alive(extra.pid) == 0
+        // Tick revival of a half-dead group also respawns only the muted child.
+        let extra2 = group_extra(m, 0u64)
+        ManagerHost.forget_child(extra2.token)
+        m.groups[0].extra = .None
+        m.groups[0].quick_failures = MAX_QUICK_FAILURES
+        m.groups[0].retry_at_ms = .None
+        m.groups[0].revive_at_ms = .None
+        let t0 = now_ms()
+        manager_tick(mut m, cfg, t0)
+        assert m.groups[0].revive_at_ms == .Some(t0 + capped_retry_delay_ms(MAX_QUICK_FAILURES))
+        assert m.groups[0].extra is .None
+        manager_tick(mut m, cfg, t0 + capped_retry_delay_ms(MAX_QUICK_FAILURES))
+        let extra3 = group_extra(m, 0u64)
+        assert extra3.token != 0u64 && extra3.token != extra2.token
+        match m.groups[0].current {
+            .Some(c) => assert c.token == primary.token && c.pid == primary.pid,
+            .None => assert false,
+        }
+        assert ManagerHost.process_alive(primary.pid) == 1
+        assert pump_until_split_ready(mut m, cfg, 4000u64)
+        manager_on_event(mut m, cfg, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg, 4000u64)
+        pump_ms(mut m, cfg, 150u64)
+        manager_force_cleanup(mut m)
+    }
+}
+
+test "muted-half failure respawns only the muted child without restarting sound" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ManagerHost, SettingsLock } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-extra-respawn")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = self_exe_text()
+        let vid = td.join("wall.mp4")?
+        std.sys.write_text(vid, "x")?
+        let settings_path = td.join("settings.json")?
+        let log_path = td.join("worker.log")?
+        assert save_settings_at(settings_path, m2_settings(vid, 50u32, false, true)).is_ok()
+        let cfg_fail = test_cfg(exe, settings_path, log_path, "failmon:2")
+        let cfg_ready = test_cfg(exe, settings_path, log_path, "ready")
+        ensure_parent_dir(log_path)
+        assert ManagerHost.init() == 1
+        defer ManagerHost.cleanup()
+        let m = manager_new(load_settings_at(settings_path))
+        m.monitors = mgr_two_monitors()
+        manager_start(mut m, cfg_fail, now_ms())
+        let primary = group_current(m, 0u64)
+        let extra_old = group_extra(m, 0u64)
+        assert primary.token != 0u64 && extra_old.token != 0u64 && primary.token != extra_old.token
+        let end = now_ms() + 2500u64
+        while now_ms() < end {
+            manager_pump(mut m, cfg_fail, 20u32)
+            let primary_ready = match m.groups[0].current {
+                .Some(c) => c.ready,
+                .None => false,
+            }
+            if m.groups[0].extra is .None && m.groups[0].retry_at_ms is .Some(_) && primary_ready {
+                break
+            }
+        }
+        assert m.groups[0].extra is .None
+        assert m.groups[0].retry_at_ms is .Some(_)
+        assert m.last_notice_text == ""
+        match m.groups[0].current {
+            .Some(c) => assert c.token == primary.token && c.pid == primary.pid,
+            .None => assert false,
+        }
+        // The retry runs with a working stub and must respawn only the muted half.
+        manager_tick(mut m, cfg_ready, now_ms() + 2000u64)
+        match m.groups[0].current {
+            .Some(c) => assert c.token == primary.token && c.pid == primary.pid,
+            .None => assert false,
+        }
+        let extra_new = group_extra(m, 0u64)
+        assert extra_new.token != 0u64 && extra_new.token != extra_old.token
+        assert m.groups[0].pending is .None && m.groups[0].pending_extra is .None
+        assert ManagerHost.process_alive(primary.pid) == 1
+        assert pump_until_split_ready(mut m, cfg_ready, 4000u64)
+        assert group_extra(m, 0u64).token == extra_new.token
+        assert temp_text(worker_extra_log_path_for(log_path, 1u64)).contains("monitor=2 sound=0")
+        match m.groups[0].current {
+            .Some(c) => assert c.token == primary.token && c.pid == primary.pid,
+            .None => assert false,
+        }
+        manager_on_event(mut m, cfg_ready, EV_MENU_QUIT, 0u64, 0u64, now_ms())
+        assert pump_until_done(mut m, cfg_ready, 4000u64)
+        pump_ms(mut m, cfg_ready, 150u64)
         manager_force_cleanup(mut m)
     }
 }
