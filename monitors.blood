@@ -18,7 +18,7 @@ pub struct Monitor {
     pub primary: bool
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub enum MonitorChoice {
     All
     Primary

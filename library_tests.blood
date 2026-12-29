@@ -1,0 +1,636 @@
+namespace frame_blood
+
+priv fn lib_temp_text(path: str) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, 65536)? } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    try { raw.to_str()? } catch {
+        std.Malformed { .. } => return ""
+    }
+}
+
+priv fn lib_test_settings(wallpaper: str) -> Settings {
+    Settings {
+        version: 1u64
+        wallpaper: wallpaper.clone()
+        monitor: .All
+        volume: 50u32
+        muted: true
+        auto_pause: true
+    }
+}
+
+priv fn lib_state_with_items() -> LibraryState {
+    let s = LibraryState {}
+    s.items.push(LibraryItem { path: "C:\\pics\\milkyway_loop.jpg", name: "milkyway_loop", kind: .Picture, missing: false, thumb: .Loaded, width: 2560u32, height: 1440u32 })
+    s.items.push(LibraryItem { path: "C:\\pics\\red_dusk.jpg", name: "red_dusk", kind: .Picture, missing: false, thumb: .Pending })
+    s.items.push(LibraryItem { path: "C:\\vids\\clip.mp4", name: "clip", kind: .Video, missing: false, thumb: .Pending })
+    s.items.push(LibraryItem { path: "C:\\pics\\gone.gif", name: "gone", kind: .Gif, missing: true, thumb: .Pending })
+    s.current = "C:\\pics\\milkyway_loop.jpg"
+    s.selected = 1u64
+    s.monitor_count = 2u64
+    s.muted = true
+    s.manager_running = true
+    s
+}
+
+test "library JSON round trip, rejections and dedupe" {
+    let json = "{\"version\":1,\"items\":[\"C:\\\\pics\\\\a.png\",\"C:\\\\pics\\\\b.mp4\",\"c:\\\\PICS\\\\a.PNG\"]}"
+    match parse_library(json) {
+        .Ok(lib) => {
+            assert lib.items.len() == 2u64
+            assert lib.items[0] == "C:\\pics\\a.png"
+            assert lib.items[1] == "C:\\pics\\b.mp4"
+            let back = serialize_library(lib)
+            assert back.contains("\"version\":1")
+            match parse_library(back) {
+                .Ok(again) => assert again.items.len() == 2u64,
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_library("{nope") is .Err(.BadJson)
+    assert parse_library("{\"version\":2}") is .Err(.UnsupportedVersion)
+    assert parse_library("{\"version\":1,\"items\":[\"\"]}") is .Err(.InvalidPath)
+    assert parse_library("{\"version\":1,\"items\":[\"https://x/a.png\"]}") is .Err(.InvalidPath)
+    assert parse_library("{\"version\":1,\"items\":[\"\\\\\\\\host\\\\a.png\"]}") is .Err(.InvalidPath)
+    // Too many items.
+    let many: str = "{\"version\":1,\"items\":["
+    for i in 0..501u64 {
+        if i > 0u64 { many.push(",") }
+        many.push("\"C:/pics/${i}.png\"")
+    }
+    many.push("]}")
+    assert parse_library(many) is .Err(.TooManyItems)
+}
+
+test "library save, load, corrupt backup and oversized file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-library-file")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("library.json")?
+        assert load_library_at(path).status == .MissingFile
+        assert load_library_at(path).library.items.len() == 0u64
+        let lib = Library { items: [] }
+        assert library_add(mut lib, "C:\\pics\\a.png")
+        assert library_add(mut lib, "C:\\vids\\b.mp4")
+        assert save_library_at(path, lib).is_ok()
+        let loaded = load_library_at(path)
+        assert loaded.status == .Loaded
+        assert loaded.library.items.len() == 2u64
+        assert loaded.library.items[0] == "C:\\pics\\a.png"
+
+        std.sys.write_text(path, "{broken")?
+        let corrupt = load_library_at(path)
+        assert corrupt.status == .CorruptBackedUp
+        assert corrupt.library.items.len() == 0u64
+        assert lib_temp_text("$path.bak") == "{broken"
+        assert load_library_at(path).status == .Loaded
+
+        let big: Vec<u8> = std.Vec.filled(LIBRARY_MAX_BYTES + 1u64, 97u8)
+        std.sys.Fs.write(path, big)?
+        let oversize = load_library_at(path)
+        assert oversize.status == .CorruptBackedUp
+        assert oversize.library.items.len() == 0u64
+        assert load_library_at(path).status == .Loaded
+    }
+}
+
+test "library add dedupes case-insensitively, caps at 500 and removes" {
+    let lib = Library { items: [] }
+    assert !library_add(mut lib, "")
+    assert !library_add(mut lib, "https://example.com/a.png")
+    assert !library_add(mut lib, "\\\\server\\share\\a.png")
+    assert library_add(mut lib, "C:\\Pics\\A.png")
+    assert !library_add(mut lib, "c:\\pics\\a.PNG")
+    let i = 1u64
+    while lib.items.len() < LIBRARY_MAX_ITEMS {
+        assert library_add(mut lib, "C:\\pics\\${i}.png")
+        i += 1u64
+    }
+    assert lib.items.len() == LIBRARY_MAX_ITEMS
+    assert !library_add(mut lib, "C:\\pics\\overflow.png")
+    assert library_remove(mut lib, "c:\\pics\\a.png")
+    assert lib.items.len() == LIBRARY_MAX_ITEMS - 1u64
+    assert !library_remove(mut lib, "c:\\pics\\a.png")
+    assert library_contains(lib.items, "C:\\pics\\1.png")
+    assert !library_contains(lib.items, "C:\\Pics\\A.png")
+}
+
+test "media kinds, names, filters and titles" {
+    assert kind_for_path("C:\\v\\clip.mp4") == .Video
+    assert kind_for_path("clip.WEBM") == .Video
+    assert kind_for_path("a.mkv") == .Video
+    assert kind_for_path("anim.GIF") == .Gif
+    assert kind_for_path("photo.jpg") == .Picture
+    assert kind_label(.Video) == "Video"
+    assert kind_label(.Gif) == "GIF"
+    assert kind_label(.Picture) == "Picture"
+    assert item_name("C:\\pics\\milkyway_loop.jpg") == "milkyway_loop"
+    assert item_name("C:/pics/a.b.png") == "a.b"
+    assert item_name("C:\\pics\\noext") == "noext"
+    assert item_name(".hidden") == ".hidden"
+    assert filter_matches(.All, .Picture)
+    assert filter_matches(.All, .Video)
+    assert filter_matches(.Videos, .Video)
+    assert filter_matches(.Videos, .Gif)
+    assert !filter_matches(.Videos, .Picture)
+    assert filter_matches(.Pictures, .Picture)
+    assert !filter_matches(.Pictures, .Gif)
+    assert filter_title(.All) == "Your library"
+    assert filter_title(.Videos) == "Videos and GIFs"
+    assert filter_title(.Pictures) == "Pictures"
+}
+
+test "double click requires same item within 400 ms" {
+    assert !double_click(.None, 0u64, 3u64, 100u64)
+    assert double_click(.Some(3u64), 1000u64, 3u64, 1400u64)
+    assert !double_click(.Some(3u64), 1000u64, 3u64, 1401u64)
+    assert !double_click(.Some(3u64), 1000u64, 2u64, 1100u64)
+    assert !double_click(.Some(3u64), 1000u64, 3u64, 900u64)
+}
+
+test "ellipsis cuts on UTF-8 boundaries and only when needed" {
+    assert ellipsis("milkyway_loop", 100.0, { t => t.len().to_f32() }) == "milkyway_loop"
+    let cut = ellipsis("milkyway_loop", 10.0, { t => t.len().to_f32() })
+    assert cut == "milkywa…"
+    assert cut.len() == 10u64
+    assert ellipsis("milkyway_loop", 0.0, { t => t.len().to_f32() }) == ""
+    // Longer than 5 bytes so the accent is reached before the cut.
+    assert ellipsis("café_loop", 10.0, { t => t.len().to_f32() }) == "café_loop"
+    let mb = ellipsis("café_loop", 7.0, { t => t.len().to_f32() })
+    assert mb == "caf…"
+    // Never splits the two-byte accented character.
+    let tight = ellipsis("café_loop", 8.0, { t => t.len().to_f32() })
+    assert tight == "café…"
+    assert tight.len() <= 8u64
+}
+test "missing file, current wallpaper injection and item labels" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-library-state")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let clip = td.join("clip.mp4")?
+        let photo = td.join("quiet_lake.png")?
+        let gone = td.join("paper_waves.gif")?
+        std.sys.write_text(clip, "x")?
+        std.sys.write_text(photo, "x")?
+        // gone is never created.
+        let lib = Library { items: [] }
+        assert library_add(mut lib, gone)
+        assert library_add(mut lib, photo)
+        let settings = lib_test_settings(clip)
+        let s = library_state_from(lib, settings, 2u64)
+        assert s.items.len() == 3u64
+        // Current wallpaper not in the list is injected first.
+        assert s.items[0].path == clip
+        assert s.items[0].kind == .Video
+        assert s.items[0].name == "clip"
+        assert !s.items[0].missing
+        assert s.current == clip
+        assert s.selected == 1u64
+        // Missing file status and labels.
+        let gix = 1u64
+        let pix = 2u64
+        assert s.items[gix].missing
+        assert !s.items[pix].missing
+        assert item_status_label(s, gix) == "File not found"
+        assert item_detail_label(s.items[gix]) == "File moved or deleted"
+        assert item_status_label(s, 0u64) == "On your desktop"
+        assert item_status_label(s, pix) == "Picture"
+        assert item_detail_label(s.items[pix]) == "Picture"
+
+        // Apply on missing removes the item and requests the action.
+        s.selected = gix
+        assert apply_button_label(s) == "Remove from library"
+        assert apply_button_enabled(s)
+        match library_update(mut s, .ClickApply) {
+            .Some(.RemoveItem { path }) => assert path == gone,
+            _ => assert false,
+        }
+        assert s.items.len() == 2u64
+        assert s.selected == 1u64
+
+        // Current item: disabled and no action.
+        s.selected = 0u64
+        assert apply_button_label(s) == "On your desktop"
+        assert !apply_button_enabled(s)
+        assert library_update(mut s, .ClickApply) is .None
+
+        // Other present item: set as wallpaper.
+        s.selected = 1u64
+        assert item_status_label(s, 1u64) == "Picture"
+        assert apply_button_label(s) == "Set as wallpaper"
+        assert apply_button_enabled(s)
+        s.paused = true
+        match library_update(mut s, .ClickApply) {
+            .Some(.SetWallpaper { path }) => assert path == photo,
+            _ => assert false,
+        }
+        assert s.current == photo
+    }
+}
+
+test "library listing current item already present is not duplicated" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-library-dup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let photo = td.join("red_dusk.jpg")?
+        std.sys.write_text(photo, "x")?
+        let lib = Library { items: [] }
+        assert library_add(mut lib, photo)
+        let s = library_state_from(lib, lib_test_settings(photo), 2u64)
+        assert s.items.len() == 1u64
+        assert same_path(s.items[0].path, photo)
+        assert s.selected == 0u64
+    }
+}
+
+test "empty library state has no items and ignores pause" {
+    let s = LibraryState {}
+    assert s.items.len() == 0u64
+    assert apply_button_label(s) == ""
+    assert !apply_button_enabled(s)
+    assert library_update(mut s, .ClickPause) is .None
+    let filter_msg = library_update(mut s, .SetFilter(.Pictures))
+    assert filter_msg is .None && s.filter == .Pictures
+    // Rendering the empty state headlessly works and shows its copy.
+    let app = library_app(move s)
+    let w = ui.Scene.open<LibraryMsg>(256, 1120.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, library_draw)
+    assert w.node_count() > 10u64
+}
+
+test "click selection, double click, missing remove and options updates" {
+    let s = lib_state_with_items()
+    assert s.selected == 1u64
+
+    // Single click selects; second click within 400 ms applies on the same item.
+    s.now_ms = 100u64
+    assert library_update(mut s, .ClickItem { ix: 2u64, at_ms: 100u64 }) is .None
+    assert s.selected == 2u64
+    s.now_ms = 350u64
+    match library_update(mut s, .ClickItem { ix: 2u64, at_ms: 350u64 }) {
+        .Some(.SetWallpaper { path }) => assert path == "C:\\vids\\clip.mp4",
+        _ => assert false,
+    }
+    assert s.current == "C:\\vids\\clip.mp4"
+    assert !s.paused
+    // Third click starts a fresh single click.
+    assert library_update(mut s, .ClickItem { ix: 1u64, at_ms: 360u64 }) is .None
+    assert s.selected == 1u64
+    assert library_update(mut s, .ClickItem { ix: 0u64, at_ms: 370u64 }) is .None
+    assert s.selected == 0u64
+
+    // Double click on a missing item only selects it.
+    assert library_update(mut s, .ClickItem { ix: 3u64, at_ms: 1000u64 }) is .None
+    assert library_update(mut s, .ClickItem { ix: 3u64, at_ms: 1200u64 }) is .None
+    assert s.selected == 3u64
+    assert library_update(mut s, .ClickItem { ix: 99u64, at_ms: 1300u64 }) is .None
+
+    // Pause toggles and requests the state.
+    assert library_update(mut s, .ClickPause) is .Some(.SetPaused { paused: true })
+    assert s.paused
+    assert library_update(mut s, .ClickPause) is .Some(.SetPaused { paused: false })
+    assert !s.paused
+
+    // Filter changes without side effects.
+    assert library_update(mut s, .SetFilter(.Videos)) is .None
+    assert s.filter == .Videos
+
+    // Options: sound, auto pause, monitor and volume release emit field changes.
+    assert s.muted
+    let sound = library_update(mut s, .ToggleSound)
+    match sound { .Some(.ChangeSettings { change }) => assert change == .Muted(false), _ => assert false }
+    assert !s.muted
+    assert s.auto_pause
+    let auto = library_update(mut s, .ToggleAutoPause)
+    match auto { .Some(.ChangeSettings { change }) => assert change == .AutoPause(false), _ => assert false }
+    assert !s.auto_pause
+    let mon2 = library_update(mut s, .SetMonitor(2u64))
+    match mon2 { .Some(.ChangeSettings { change }) => assert change == .Monitor(.Number(2)), _ => assert false }
+    assert s.monitor == .Number(2)
+    let mon0 = library_update(mut s, .SetMonitor(0u64))
+    match mon0 { .Some(.ChangeSettings { change }) => assert change == .Monitor(.All), _ => assert false }
+    assert s.monitor == .All
+    // Drag steps update the local value with no side effect; release commits.
+    assert library_update(mut s, .Volume(37.4)) is .None
+    assert s.volume == 37u32
+    let commit = library_update(mut s, .VolumeCommit(63.6))
+    match commit { .Some(.ChangeSettings { change }) => assert change == .Volume(64u32), _ => assert false }
+    assert s.volume == 64u32
+    assert library_update(mut s, .Volume(-5.0)) is .None
+    assert s.volume == 0u32
+    assert library_update(mut s, .Volume(150.0)) is .None
+    assert s.volume == 100u32
+    // Add files is forwarded as an action.
+    assert library_update(mut s, .AddFiles) is .Some(.AddFiles)
+}
+
+test "volume labels, apply labels, monitor buttons and playing status" {
+    let s = lib_state_with_items()
+    assert s.manager_running && pause_enabled(s)
+    assert volume_label(50u32) == "50%"
+    assert pause_label(s) == "Pause"
+    s.paused = true
+    assert pause_label(s) == "Resume"
+    assert playing_status(s) == "Paused on 2 monitors"
+    assert !status_dot_on(s)
+    s.paused = false
+    assert playing_status(s) == "Playing on 2 monitors"
+    assert status_dot_on(s)
+    s.manager_running = false
+    assert playing_status(s) == "Not running"
+    assert !pause_enabled(s)
+    assert !status_dot_on(s)
+    s.manager_running = true
+    s.monitor = .Number(1)
+    assert playing_status(s) == "Playing on monitor 1"
+    s.monitor = .Primary
+    assert playing_status(s) == "Playing on the primary monitor"
+    s.monitor_count = 1u64
+    s.monitor = .All
+    assert playing_status(s) == "Playing on 1 monitor"
+    // Monitor buttons: All is 0, numbers are 1..N, primary maps to 1.
+    assert active_monitor_button(.All, 2u64) == 0u64
+    assert active_monitor_button(.Number(2), 2u64) == 2u64
+    assert active_monitor_button(.Number(5), 2u64) == 0u64
+    assert active_monitor_button(.Primary, 2u64) == 1u64
+    assert active_monitor_button(.Primary, 0u64) == 0u64
+}
+
+test "image job queue prefers hero and preview, then visible items before hidden ones" {
+    let s = lib_state_with_items()
+    // Index 1 is the selected pending picture; current is index 0 (already loaded).
+    assert next_image_job(s, false, true) is .Some(.Preview(1u64))
+    assert next_image_job(s, true, true) is .Some(.Hero(0u64))
+    // Hero on current works even when its grid thumb is already loaded.
+    // Visible grid items first: index 1 picture, then index 2 video.
+    s.selected = 0u64
+    assert next_image_job(s, false, false) is .Some(.Thumb(1u64))
+    s.items[1].thumb = .Loaded
+    assert next_image_job(s, false, false) is .Some(.Thumb(2u64))
+    s.items[2].thumb = .Failed
+    // Missing item 3 is skipped.
+    assert next_image_job(s, false, false) is .None
+    // A hidden video item (filter Pictures) comes after visible pending items.
+    s.items.push(LibraryItem { path: "C:\\x\\hidden.mp4", name: "hidden", kind: .Video, thumb: .Pending })
+    s.filter = .Pictures
+    s.items[1].thumb = .Pending
+    assert next_image_job(s, false, false) is .Some(.Thumb(1u64))
+    s.items[1].thumb = .Loaded
+    assert next_image_job(s, false, false) is .Some(.Thumb(4u64))
+    // Removed item disappears from the queue.
+    s.items[4].thumb = .Pending
+    let removed = remove_index(mut s, 4u64)
+    assert removed == "C:\\x\\hidden.mp4"
+    assert next_image_job(s, false, false) is .None
+    let _ = removed
+}
+
+test "add files summary reports accepted, duplicate, rejected and cap once" {
+    provide { std.sys.MemFs } {
+        let lib = Library { items: [] }
+        let mp4: Vec<u8> = [0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0, 105, 115, 111, 109, 105, 115, 111, 50, 97, 118, 99, 49]
+        std.sys.Fs.write("clip.mp4", mp4)?
+        std.sys.Fs.write("clip2.mp4", mp4)?
+        std.sys.Fs.write("bad.png", [1, 2, 3, 4])?
+        assert library_add(mut lib, "C:\\already.mp4")
+        let outcome = add_files_to_library(mut lib, ["clip.mp4", "clip2.mp4", "c:\\ALREADY.MP4", "bad.png", "missing.mp4"])
+        assert outcome.summary.accepted == 2u64
+        assert outcome.summary.duplicates == 1u64
+        assert outcome.summary.rejected == 2u64
+        assert outcome.summary.full == 0u64
+        assert outcome.added.len() == 2u64
+        assert outcome.added[0] == "clip.mp4"
+        let text = add_files_summary_text(outcome.summary)
+        assert text == "Added 2 files. 1 already in library. 2 rejected."
+        assert add_files_summary_text(AddFilesSummary { accepted: 1u64 }) == "Added 1 file."
+        assert add_files_summary_text(AddFilesSummary {}) == "No files selected."
+        // At the cap further valid files are counted as full in one summary.
+        let full_lib = Library { items: [] }
+        for i in 0..LIBRARY_MAX_ITEMS {
+            let _ = library_add(mut full_lib, "C:\\pics\\p${i}.mp4")
+        }
+        let capped = add_files_to_library(mut full_lib, ["clip.mp4"])
+        assert capped.summary.accepted == 0u64 && capped.summary.full == 1u64
+        assert add_files_summary_text(capped.summary) == "Library is full (500 items)."
+    }
+}
+
+test "applying manager state updates running and paused; settings sync restores saved values" {
+    let s = LibraryState {}
+    assert playing_status(s) == "Not running"
+    assert apply_manager_state(mut s, .Some(ManagerState { paused: true, running: true }))
+    assert s.manager_running && s.paused
+    assert playing_status(s) == "Paused"
+    assert !apply_manager_state(mut s, .Some(ManagerState { paused: true, running: true }))
+    assert apply_manager_state(mut s, .Some(ManagerState { paused: false, running: true }))
+    assert !s.paused
+    assert apply_manager_state(mut s, .None)
+    assert !s.manager_running && !s.paused
+    assert !apply_manager_state(mut s, .None)
+    // Option change can be reverted from saved settings.
+    s.muted = false
+    s.volume = 90u32
+    s.monitor_count = 2u64
+    let saved = Settings { version: 1u64, wallpaper: "C:\\pics\\a.png", monitor: .Number(2), volume: 40u32, muted: true, auto_pause: false }
+    sync_state_settings(mut s, saved)
+    assert s.current == "C:\\pics\\a.png" && s.monitor == .Number(2) && s.volume == 40u32 && s.muted && !s.auto_pause
+    set_notice(mut s, "Could not save settings.")
+    assert s.notice == "Could not save settings."
+    clear_notice(mut s)
+    assert s.notice == ""
+}
+
+priv fn lib_test_on(mut app: LibraryApp, move msg: LibraryMsg, move cmds: ui.Cmds<LibraryMsg>) -> ui.Cmds<LibraryMsg> {
+    library_on(mut app, move msg, mut cmds)
+    move cmds
+}
+
+test "headless UI click and keyboard select and apply cards" {
+    let s = lib_state_with_items()
+    s.selected = 1u64
+    s.now_ms = 10u64
+    let app = library_app(move s)
+    let w = ui.Scene.open<LibraryMsg>(1024, 1120.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, library_draw)
+
+    let card2 = ui.Id.root().child("win").child("page").child("in").child("main").child("grid_scroll").child("grid").child("item2")
+    let r = match w.rect_of(card2) {
+        .Some(rr) => rr,
+        .None => {
+            assert false
+            ui.Rect.zero()
+        },
+    }
+    assert r.w > 50.0 && r.h > 50.0
+    // Pointer click selects the card.
+    w.input_with(mut app, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, library_draw, lib_test_on)
+    w.input_with(mut app, .Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, library_draw, lib_test_on)
+    w.input_with(mut app, .Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, library_draw, lib_test_on)
+    assert app.state.selected == 2u64
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, library_draw)
+    // Second click within 400 ms applies the card.
+    w.input_with(mut app, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, library_draw, lib_test_on)
+    w.input_with(mut app, .Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, library_draw, lib_test_on)
+    w.input_with(mut app, .Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, library_draw, lib_test_on)
+    assert app.state.current == "C:\\vids\\clip.mp4"
+    assert app.actions.len() == 1u64
+    match app.actions[0] {
+        .SetWallpaper { path } => assert path == "C:\\vids\\clip.mp4",
+        _ => assert false,
+    }
+
+    // Keyboard: Tab to the first card and activate it with Enter.
+    let card0 = ui.Id.root().child("win").child("page").child("in").child("main").child("grid_scroll").child("grid").child("item0")
+    let reached = false
+    for i in 0..40u64 {
+        w.input_with(mut app, .Key { key: .Tab }, library_draw, lib_test_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, library_draw)
+        if w.focused() == card0 {
+            reached = true
+            break
+        }
+    }
+    assert reached
+    w.input_with(mut app, .Key { key: .Enter }, library_draw, lib_test_on)
+    assert app.state.selected == 0u64
+}
+
+test "library single instance mutex sends a second open to focus the existing window" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost } {
+        assert LibraryHost.acquire_single() == 1
+        assert LibraryHost.acquire_single() == 0
+        let hwnd = LibraryHost.test_library_window()
+        defer LibraryHost.test_library_window_close()
+        assert hwnd != 0u64
+        assert LibraryHost.focus_existing() == 1
+        // A second process path exits at once through run_library, without opening ui.
+        assert run_library()? == 0
+        LibraryHost.release_single()
+        assert LibraryHost.acquire_single() == 1
+        LibraryHost.release_single()
+    }
+}
+
+test "initial state uses the detected monitor count and falls back when saved monitor is gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-library-monitors")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let pic = td.join("wall.png")?
+        let photo = td.join("photo.jpg")?
+        std.sys.write_text(pic, "x")?
+        std.sys.write_text(photo, "x")?
+        let lib = Library { items: [] }
+        assert library_add(mut lib, photo)
+        let missing = lib_test_settings(pic)
+        missing.monitor = .Number(5)
+        let s = library_state_from(lib, missing, 2u64)
+        assert s.monitor_count == 2u64
+        assert s.monitor == .All
+        assert active_monitor_button(s.monitor, s.monitor_count) == 0u64
+        let present = lib_test_settings(pic)
+        present.monitor = .Number(2)
+        let s2 = library_state_from(lib, present, 2u64)
+        assert s2.monitor_count == 2u64 && s2.monitor == .Number(2)
+        assert active_monitor_button(s2.monitor, s2.monitor_count) == 2u64
+        let primary = lib_test_settings(pic)
+        primary.monitor = .Primary
+        let s3 = library_state_from(lib, primary, 2u64)
+        assert s3.monitor == .Primary && active_monitor_button(s3.monitor, 2u64) == 1u64
+        let none = lib_test_settings(pic)
+        none.monitor = .Number(1)
+        let s4 = library_state_from(lib, none, 0u64)
+        assert s4.monitor_count == 0u64 && s4.monitor == .All
+    }
+}
+
+test "add files is disabled while a picker is open" {
+    let s = lib_state_with_items()
+    s.picking = true
+    assert !add_files_enabled(s)
+    assert library_update(mut s, .AddFiles) is .None
+    s.picking = false
+    assert add_files_enabled(s)
+    assert library_update(mut s, .AddFiles) is .Some(.AddFiles)
+}
+
+test "drop raster has smooth constant-colour alpha and no seam edges" {
+    let px = drop_pixels(34u32, 34u32, 0xDC1F3Au32)
+    assert px.len() == 34u64 * 34u64 * 4u64
+    let center = (17u64 * 34u64 + 17u64) * 4u64
+    assert px[center + 3] == 255u8
+    assert px[center] == 0xDCu8 && px[center + 1] == 0x1Fu8 && px[center + 2] == 0x3Au8
+    assert px[3] == 0u8 // top-left corner transparent
+    let smooth = false
+    for i in 0..34u64 {
+        for j in 0..34u64 {
+            let at = (j * 34u64 + i) * 4u64
+            let a = px[at + 3]
+            let mirror = (j * 34u64 + (33u64 - i)) * 4u64
+            assert px[mirror + 3] == a
+            if a > 0u8 && a < 255u8 {
+                smooth = true
+            }
+            assert px[at] == 0xDCu8 && px[at + 1] == 0x1Fu8 && px[at + 2] == 0x3Au8
+        }
+    }
+    assert smooth
+}
+
+test "picker thread enables hidden owner while UI thread keeps pumping messages" {
+    provide { LibraryHost } {
+        let owner = LibraryHost.test_library_window()
+        defer LibraryHost.test_library_window_close()
+        assert owner != 0u64
+        assert LibraryHost.test_fake_picker_begin(owner) == 1
+        defer LibraryHost.test_fake_picker_end()
+        let enabled = false
+        let pings: i32 = 0i32
+        let end = now_ms() + 3000u64
+        while now_ms() < end {
+            LibraryHost.test_pump_messages()
+            if LibraryHost.test_fake_picker_enable_done() != 0 && LibraryHost.test_fake_picker_pings() > 0 {
+                enabled = true
+                pings = LibraryHost.test_fake_picker_pings()
+                break
+            }
+        }
+        assert enabled && pings > 0i32
+        // While the fake picker still holds the owner disabled, the owner thread keeps
+        // pumping and answering messages; ending the picker lets EnableWindow(TRUE) return.
+        LibraryHost.test_pump_messages()
+        let t0 = now_ms()
+        LibraryHost.test_fake_picker_end()
+        assert now_ms() - t0 < 1500u64
+    }
+}
+
+test "drawing normal, paused and missing states headlessly does not trap" {
+    let s = lib_state_with_items()
+    s.paused = true
+    let app = library_app(move s)
+    let w = ui.Scene.open<LibraryMsg>(1024, 1120.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, library_draw)
+    assert w.node_count() > 100u64
+    // Missing selection renders accordingly.
+    let s2 = lib_state_with_items()
+    s2.selected = 3u64
+    let app2 = library_app(move s2)
+    w.invalidate()
+    let _ = w.step_with(app2, mut sh, ui.OutlineText {}, library_draw)
+    assert w.node_count() > 100u64
+    // Wide layout gets more grid columns.
+    let s3 = lib_state_with_items()
+    let app3 = library_app(move s3)
+    let w3 = ui.Scene.open<LibraryMsg>(1024, 1500.0, 900.0)
+    let _ = w3.step_with(app3, mut sh, ui.OutlineText {}, library_draw)
+    assert w3.node_count() > 100u64
+}

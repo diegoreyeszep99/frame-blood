@@ -16,10 +16,11 @@ pub enum MediaPathError {
     NotVideo
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub enum MediaKind {
     Gif
     Video
+    Picture
 }
 
 @derive(Copy, Eq)
@@ -158,7 +159,7 @@ priv fn ascii_lower(b: u8) -> u8 {
     }
 }
 
-priv fn ends_with_ci(s: str, suffix: str) -> bool {
+pub fn ends_with_ci(s: str, suffix: str) -> bool {
     if s.len() < suffix.len() {
         return false
     }

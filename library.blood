@@ -1,0 +1,778 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Library list and window state: persisted paths, media kinds, filters, selection,
+// double click and the pure update that turns window events into requested actions.
+// Drawing and the native window loop live in library_ui.blood.
+
+namespace frame_blood
+
+pub const LIBRARY_SCHEMA_VERSION: u64 = 1u64
+pub const LIBRARY_MAX_BYTES: u64 = 262_144u64
+pub const LIBRARY_MAX_ITEMS: u64 = 500u64
+pub const DOUBLE_CLICK_MS: u64 = 400u64
+
+@derive(Copy, Eq, Show)
+pub enum LibraryError {
+    BadJson
+    UnsupportedVersion
+    InvalidPath
+    TooManyItems
+}
+
+/// One JSON object in library.json. Only paths are stored; name and kind come from the path.
+@derive(std.Json)
+pub struct LibraryFile {
+    pub version: u64 = 1u64
+    pub items: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct Library {
+    pub items: Vec<str> = []
+}
+
+priv fn lib_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Case-insensitive comparison for paths (Windows paths are not case sensitive).
+pub fn same_path(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lib_lower_byte(a.byte(i)) != lib_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn path_is_valid(path: str) -> bool {
+    !path.is_empty() && wallpaper_path_syntax_ok(path)
+}
+
+pub fn library_contains(items: [str], path: str) -> bool {
+    for i in 0..items.len() {
+        if same_path(items[i], path) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_library(text: str) -> Result<Library, LibraryError> {
+    let file = std.json.decode<LibraryFile>(text) catch {
+        std.json.Bad { .. } => return .Err(.BadJson)
+    }
+    if file.version != LIBRARY_SCHEMA_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    if file.items.len() > LIBRARY_MAX_ITEMS {
+        return .Err(.TooManyItems)
+    }
+    let out: Vec<str> = []
+    for i in 0..file.items.len() {
+        let path: str = file.items[i].clone()
+        if !path_is_valid(path) {
+            return .Err(.InvalidPath)
+        }
+        if !library_contains(out, path) {
+            out.push(move path)
+        }
+    }
+    .Ok(Library { items: out })
+}
+
+pub fn serialize_library(lib: Library) -> str {
+    let file = LibraryFile {
+        version: LIBRARY_SCHEMA_VERSION
+        items: lib.items.clone()
+    }
+    std.json.encode(file)
+}
+
+/// Adds a valid local path unless it is a case-insensitive duplicate or the list is full.
+priv fn library_add(mut lib: Library, path: str) -> bool {
+    if !path_is_valid(path) {
+        return false
+    }
+    if lib.items.len() >= LIBRARY_MAX_ITEMS {
+        return false
+    }
+    let duplicate = library_contains(lib.items, path)
+    if duplicate {
+        return false
+    }
+    lib.items.push(path.clone())
+    true
+}
+
+/// Removes the first case-insensitive match; returns whether anything was removed.
+pub fn library_remove(mut lib: Library, path: str) -> bool {
+    let found: Option<u64> = .None
+    for i in 0..lib.items.len() {
+        if same_path(lib.items[i], path) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(ix) = found else { return false }
+    let old = move lib.items
+    let out: Vec<str> = []
+    for i in 0..old.len() {
+        if i != ix {
+            out.push(old[i].clone())
+        }
+    }
+    lib.items = move out
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct AddFilesSummary {
+    pub accepted: u64 = 0u64
+    pub duplicates: u64 = 0u64
+    pub rejected: u64 = 0u64
+    pub full: u64 = 0u64
+}
+
+pub struct AddFilesOutcome {
+    pub summary: AddFilesSummary
+    pub added: Vec<str>
+}
+
+/// Validates picked files, adds good non-duplicate ones and stops at the item cap.
+/// Path checks and content checks live only in validate_added_file.
+pub fn add_files_to_library(mut lib: Library, paths: [str]) -> AddFilesOutcome needs { std.sys.Fs } {
+    let summary = AddFilesSummary {}
+    let added: Vec<str> = []
+    for i in 0..paths.len() {
+        let path = paths[i]
+        if library_contains(lib.items, path) {
+            summary.duplicates += 1u64
+            continue
+        }
+        match validate_added_file(path) {
+            .Ok(_) => {
+                if lib.items.len() >= LIBRARY_MAX_ITEMS {
+                    summary.full += 1u64
+                } else {
+                    lib.items.push(path.clone())
+                    summary.accepted += 1u64
+                    added.push(path.clone())
+                }
+            },
+            .Err(_) => summary.rejected += 1u64,
+        }
+    }
+    AddFilesOutcome { summary, added }
+}
+
+/// One short sentence group for a picker result, not one message per file.
+pub fn add_files_summary_text(s: AddFilesSummary) -> str {
+    let total = s.accepted + s.duplicates + s.rejected + s.full
+    if total == 0u64 {
+        return "No files selected."
+    }
+    let out: str = ""
+    if s.accepted > 0u64 {
+        let word = if s.accepted == 1u64 { "file" } else { "files" }
+        out.push("Added ${s.accepted} ${word}.")
+    }
+    if s.duplicates > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${s.duplicates} already in library.")
+    }
+    if s.rejected > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${s.rejected} rejected.")
+    }
+    if s.full > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("Library is full (${LIBRARY_MAX_ITEMS} items).")
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum LibraryLoadStatus {
+    Loaded
+    MissingFile
+    CorruptBackedUp
+}
+
+pub struct LoadedLibrary {
+    pub library: Library
+    pub status: LibraryLoadStatus
+}
+
+pub fn save_library_at(path: str, lib: Library) -> Result<(), str> needs { std.sys.Fs } {
+    write_text_atomic(path, serialize_library(lib), "library")
+}
+
+fn corrupt_library(path: str) -> LoadedLibrary needs { std.sys.Fs } {
+    backup_corrupt_file(path)
+    let _ = save_library_at(path, Library { items: [] })
+    LoadedLibrary { library: Library { items: [] }, status: .CorruptBackedUp }
+}
+
+pub fn load_library_at(path: str) -> LoadedLibrary needs { std.sys.Fs } {
+    let text = match read_config_text(path, LIBRARY_MAX_BYTES) {
+        .Missing => return LoadedLibrary { library: Library { items: [] }, status: .MissingFile },
+        .Invalid => return corrupt_library(path),
+        .Text(t) => t,
+    }
+    match parse_library(text) {
+        .Ok(library) => LoadedLibrary { library, status: .Loaded }
+        .Err(_) => corrupt_library(path),
+    }
+}
+
+pub fn kind_label(kind: MediaKind) -> str {
+    match kind {
+        .Video => "Video",
+        .Gif => "GIF",
+        .Picture => "Picture",
+    }
+}
+
+/// Gif and the video containers the wallpaper command accepts are media; anything else is a picture.
+pub fn kind_for_path(path: str) -> MediaKind {
+    if ends_with_ci(path, ".gif") {
+        return .Gif
+    }
+    if ends_with_ci(path, ".mp4") || ends_with_ci(path, ".webm") || ends_with_ci(path, ".mkv") {
+        return .Video
+    }
+    .Picture
+}
+
+/// File name without its last extension, e.g. `C:\pics\red_dusk.jpg` -> `red_dusk`.
+pub fn item_name(path: str) -> str {
+    let file = wallpaper_name(path)
+    let dot: u64 = 0u64
+    let found = false
+    for i in 0..file.len() {
+        if file.byte(i) == '.' {
+            dot = i
+            found = true
+        }
+    }
+    if found && dot > 0u64 {
+        return file[0..dot].clone()
+    }
+    file
+}
+
+@derive(Copy, Eq)
+pub enum ImageJob {
+    Hero(u64)
+    Preview(u64)
+    Thumb(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThumbState {
+    Pending
+    Loaded
+    Failed
+}
+
+@derive(Eq)
+pub struct LibraryItem {
+    pub path: str
+    pub name: str
+    pub kind: MediaKind = .Picture
+    pub missing: bool = false
+    pub thumb: ThumbState = .Pending
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum LibraryFilter {
+    All
+    Videos
+    Pictures
+}
+
+@derive(Copy, Eq, Show)
+pub enum LibraryMsg {
+    Tick
+    Poll
+    ClickItem { ix: u64, at_ms: u64 }
+    SetFilter(LibraryFilter)
+    ClickPause
+    ClickApply
+    AddFiles
+    SetMonitor(u64)
+    ToggleSound
+    ToggleAutoPause
+    Volume(f32)
+    VolumeCommit(f32)
+}
+
+/// Side effects the window asks for, handled by the caller outside the pure update.
+@derive(Eq, Show)
+pub enum LibraryAction {
+    AddFiles
+    SetPaused { paused: bool }
+    SetWallpaper { path: str }
+    ChangeSettings { change: SettingsChange }
+    RemoveItem { path: str }
+}
+
+@derive(Eq)
+pub struct LibraryState {
+    pub items: Vec<LibraryItem> = []
+    pub current: str = ""
+    pub selected: u64 = 0u64
+    pub filter: LibraryFilter = .All
+    pub paused: bool = false
+    pub manager_running: bool = false
+    pub picking: bool = false
+    pub notice: str = ""
+    pub monitor_count: u64 = 0u64
+    pub monitor: MonitorChoice = .All
+    pub muted: bool = false
+    pub volume: u32 = DEFAULT_VOLUME
+    pub auto_pause: bool = true
+    pub click_ix: Option<u64> = .None
+    pub click_ms: u64 = 0u64
+    pub now_ms: u64 = 0u64
+}
+
+pub fn filter_title(filter: LibraryFilter) -> str {
+    match filter {
+        .All => "Your library",
+        .Videos => "Videos and GIFs",
+        .Pictures => "Pictures",
+    }
+}
+
+pub fn filter_matches(filter: LibraryFilter, kind: MediaKind) -> bool {
+    match filter {
+        .All => true,
+        .Videos => !(kind is .Picture),
+        .Pictures => kind is .Picture,
+    }
+}
+
+pub fn regular_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    stat.kind == .File
+}
+
+/// Item row for a path not yet in the window list.
+pub fn new_library_item(path: str) -> LibraryItem needs { std.sys.Fs } {
+    LibraryItem {
+        path: path.clone()
+        name: item_name(path)
+        kind: kind_for_path(path)
+        missing: !regular_file_exists(path)
+        thumb: .Pending
+        width: 0u32
+        height: 0u32
+    }
+}
+
+/// Builds window state from the library file, settings and the detected monitor count.
+/// The current wallpaper is added as the first item when the library does not list it, so
+/// a fresh install is not empty. A saved monitor beyond `monitor_count` falls back to All.
+pub fn library_state_from(lib: Library, settings: Settings, monitor_count: u64) -> LibraryState needs { std.sys.Fs } {
+    let s = LibraryState {
+        current: settings.wallpaper.clone()
+        monitor: normalize_monitor_choice(settings.monitor, monitor_count)
+        monitor_count
+        muted: settings.muted
+        volume: settings.volume
+        auto_pause: settings.auto_pause
+    }
+    let paths: Vec<str> = []
+    if path_is_valid(settings.wallpaper) && !library_contains(lib.items, settings.wallpaper) {
+        paths.push(settings.wallpaper.clone())
+    }
+    for i in 0..lib.items.len() {
+        paths.push(lib.items[i].clone())
+    }
+    for i in 0..paths.len() {
+        let path: str = paths[i].clone()
+        let missing = !regular_file_exists(path)
+        s.items.push(LibraryItem {
+            path: path.clone()
+            name: item_name(path)
+            kind: kind_for_path(path)
+            missing
+            thumb: .Pending
+            width: 0u32
+            height: 0u32
+        })
+    }
+    s.selected = initial_selection(s)
+    s
+}
+
+/// First item that is not the current wallpaper, so opening on an existing wallpaper
+/// preselects another one; otherwise the first item (or 0 when empty).
+fn initial_selection(s: LibraryState) -> u64 {
+    for i in 0..s.items.len() {
+        if !same_path(s.items[i].path, s.current) {
+            return i
+        }
+    }
+    0u64
+}
+
+pub fn item_status_label(s: LibraryState, ix: u64) -> str {
+    if ix >= s.items.len() {
+        return ""
+    }
+    let it = s.items[ix]
+    if it.missing {
+        return "File not found"
+    }
+    if same_path(it.path, s.current) {
+        return "On your desktop"
+    }
+    kind_label(it.kind)
+}
+
+/// Detail line under the preview: kind and original resolution, or the missing-file note.
+pub fn item_detail_label(it: LibraryItem) -> str {
+    if it.missing {
+        return "File moved or deleted"
+    }
+    let k = kind_label(it.kind)
+    if it.width > 0u32 && it.height > 0u32 {
+        return "${k} · ${it.width} × ${it.height}"
+    }
+    k
+}
+
+pub fn apply_button_label(s: LibraryState) -> str {
+    if s.selected >= s.items.len() {
+        return ""
+    }
+    let it = s.items[s.selected]
+    if it.missing {
+        return "Remove from library"
+    }
+    if same_path(it.path, s.current) {
+        return "On your desktop"
+    }
+    "Set as wallpaper"
+}
+
+/// The apply button works for a missing item (removes it) and for another present item.
+pub fn apply_button_enabled(s: LibraryState) -> bool {
+    if s.selected >= s.items.len() {
+        return false
+    }
+    if s.items[s.selected].missing {
+        return true
+    }
+    !same_path(s.items[s.selected].path, s.current)
+}
+
+pub fn pause_label(s: LibraryState) -> str {
+    if s.paused { "Resume" } else { "Pause" }
+}
+
+/// Pause can only be requested from a running manager.
+pub fn pause_enabled(s: LibraryState) -> bool {
+    s.manager_running && s.items.len() > 0u64
+}
+
+/// The status dot is lit only when the wallpaper is actually playing.
+pub fn status_dot_on(s: LibraryState) -> bool {
+    s.manager_running && !s.paused
+}
+
+pub fn set_notice(mut s: LibraryState, text: str) {
+    s.notice = text.clone()
+}
+
+pub fn clear_notice(mut s: LibraryState) {
+    s.notice = ""
+}
+
+/// Reflects a manager reply (or no manager) in the window state; returns whether it changed.
+pub fn apply_manager_state(mut s: LibraryState, state: Option<ManagerState>) -> bool {
+    match state {
+        .Some(ms) => {
+            let changed = !s.manager_running || s.paused != ms.paused
+            s.manager_running = true
+            s.paused = ms.paused
+            changed
+        },
+        .None => {
+            let changed = s.manager_running || s.paused
+            s.manager_running = false
+            s.paused = false
+            changed
+        },
+    }
+}
+
+/// Copies saved settings into the window after a save, or after a failure to show the real values.
+pub fn sync_state_settings(mut s: LibraryState, settings: Settings) {
+    s.current = settings.wallpaper.clone()
+    s.monitor = normalize_monitor_choice(settings.monitor, s.monitor_count)
+    s.muted = settings.muted
+    s.volume = settings.volume
+    s.auto_pause = settings.auto_pause
+}
+
+pub fn volume_label(volume: u32) -> str {
+    "${volume}%"
+}
+
+/// Saved Number(n) or Primary that no longer exists in the detected count falls back to All.
+pub fn normalize_monitor_choice(choice: MonitorChoice, count: u64) -> MonitorChoice {
+    match choice {
+        .All => .All,
+        .Primary => if count >= 1u64 { .Primary } else { .All },
+        .Number(n) => {
+            if count >= 1u64 && n >= 1u32 && n.to_u64() <= count { .Number(n) } else { .All }
+        },
+    }
+}
+
+/// Whether picking files is allowed; Add files is disabled while the picker is open.
+pub fn add_files_enabled(s: LibraryState) -> bool {
+    !s.picking
+}
+
+pub fn active_monitor_button(choice: MonitorChoice, count: u64) -> u64 {
+    match choice {
+        .All => 0u64,
+        .Primary => if count >= 1u64 { 1u64 } else { 0u64 },
+        .Number(n) => {
+            if n >= 1u32 && n.to_u64() <= count { n.to_u64() } else { 0u64 }
+        },
+    }
+}
+
+pub fn playing_status(s: LibraryState) -> str {
+    if !s.manager_running {
+        return "Not running"
+    }
+    let base = if s.paused { "Paused" } else { "Playing" }
+    match s.monitor {
+        .All => {
+            if s.monitor_count == 0u64 {
+                base
+            } else if s.monitor_count == 1u64 {
+                "${base} on 1 monitor"
+            } else {
+                "${base} on ${s.monitor_count} monitors"
+            }
+        },
+        .Primary => "${base} on the primary monitor",
+        .Number(n) => "${base} on monitor ${n}",
+    }
+}
+
+pub fn clamp_volume(v: f32) -> u32 {
+    if !std.f32.is_finite(v) {
+        return 0u32
+    }
+    let rounded = std.f32.round(v)
+    if rounded <= 0.0 {
+        0u32
+    } else if rounded >= 100.0 {
+        100u32
+    } else {
+        rounded.to_u32()
+    }
+}
+
+/// Shortens `text` until `prefix + …` fits `max_w`, cutting on UTF-8 boundaries.
+pub fn ellipsis(text: str, max_w: f32, measure: |str| -> f32) -> str {
+    if !std.f32.is_finite(max_w) || max_w <= 0.0 {
+        return ""
+    }
+    if measure(text) <= max_w {
+        return text.clone()
+    }
+    let dots = "…"
+    let best: str = ""
+    let n = text.len()
+    for i in 1..n + 1u64 {
+        if i < n && !text.is_char_boundary(i) {
+            continue
+        }
+        let prefix = text[0..i]
+        let candidate = "${prefix}${dots}"
+        if measure(candidate) <= max_w {
+            best = candidate
+        } else {
+            break
+        }
+    }
+    best
+}
+
+/// Two clicks on the same item within 400 ms, with the time supplied by the caller.
+pub fn double_click(prev_ix: Option<u64>, prev_at_ms: u64, ix: u64, at_ms: u64) -> bool {
+    let .Some(prev) = prev_ix else { return false }
+    if prev != ix || at_ms < prev_at_ms {
+        return false
+    }
+    at_ms - prev_at_ms <= DOUBLE_CLICK_MS
+}
+
+/// Next thumbnail job in priority order: hero and preview first, then visible grid items
+/// (matching the active filter), then hidden items. Missing and failed items are skipped.
+priv fn next_image_job(s: LibraryState, hero_pending: bool, preview_pending: bool) -> Option<ImageJob> {
+    if hero_pending && !s.current.is_empty() {
+        for i in 0..s.items.len() {
+            if same_path(s.items[i].path, s.current) && !s.items[i].missing {
+                return .Some(.Hero(i))
+            }
+        }
+    }
+    if preview_pending && s.selected < s.items.len() && !s.items[s.selected].missing {
+        return .Some(.Preview(s.selected))
+    }
+    for i in 0..s.items.len() {
+        let it = s.items[i]
+        if !it.missing && it.thumb == .Pending && filter_matches(s.filter, it.kind) {
+            return .Some(.Thumb(i))
+        }
+    }
+    for i in 0..s.items.len() {
+        let it = s.items[i]
+        if !it.missing && it.thumb == .Pending && !filter_matches(s.filter, it.kind) {
+            return .Some(.Thumb(i))
+        }
+    }
+    .None
+}
+
+pub fn set_item_thumb(mut s: LibraryState, ix: u64, state: ThumbState, width: u32, height: u32) {
+    if ix < s.items.len() {
+        s.items[ix].thumb = state
+        if state == .Loaded {
+            s.items[ix].width = width
+            s.items[ix].height = height
+        }
+    }
+}
+
+fn remove_index(mut s: LibraryState, ix: u64) -> str {
+    let removed: str = s.items[ix].path.clone()
+    let old = move s.items
+    let out: Vec<LibraryItem> = []
+    for i in 0..old.len() {
+        if i != ix {
+            let item = old[i]
+            out.push(LibraryItem {
+                path: item.path.clone()
+                name: item.name.clone()
+                kind: item.kind
+                missing: item.missing
+                thumb: item.thumb
+                width: item.width
+                height: item.height
+            })
+        }
+    }
+    s.items = move out
+    if s.items.len() == 0u64 {
+        s.selected = 0u64
+    } else if ix >= s.items.len() {
+        s.selected = s.items.len() - 1u64
+    } else {
+        s.selected = ix
+    }
+    if same_path(removed, s.current) {
+        s.current = ""
+    }
+    s.click_ix = .None
+    removed
+}
+
+fn apply_current(mut s: LibraryState, ix: u64) -> Option<LibraryAction> {
+    let path: str = s.items[ix].path.clone()
+    let changed = !same_path(path, s.current)
+    s.current = path.clone()
+    if changed {
+        .Some(.SetWallpaper { path })
+    } else {
+        .None
+    }
+}
+
+/// Pure update: changes the window state and returns the side effect to request, if any.
+pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<LibraryAction> {
+    match move msg {
+        .Tick => .None,
+        .Poll => .None,
+        .ClickItem { ix, at_ms } => {
+            if ix >= s.items.len() {
+                return .None
+            }
+            if double_click(s.click_ix, s.click_ms, ix, at_ms) {
+                s.click_ix = .None
+                s.selected = ix
+                if s.items[ix].missing {
+                    return .None
+                }
+                return apply_current(mut s, ix)
+            }
+            s.selected = ix
+            s.click_ix = .Some(ix)
+            s.click_ms = at_ms
+            .None
+        },
+        .SetFilter(f) => {
+            s.filter = f
+            .None
+        },
+        .ClickPause => {
+            if !s.manager_running || s.items.len() == 0u64 {
+                return .None
+            }
+            s.paused = !s.paused
+            .Some(.SetPaused { paused: s.paused })
+        },
+        .ClickApply => {
+            let ix = s.selected
+            if ix >= s.items.len() {
+                return .None
+            }
+            if s.items[ix].missing {
+                let removed = remove_index(mut s, ix)
+                return .Some(.RemoveItem { path: removed })
+            }
+            if same_path(s.items[ix].path, s.current) {
+                return .None
+            }
+            apply_current(mut s, ix)
+        },
+        .AddFiles => if s.picking { .None } else { .Some(.AddFiles) },
+        .SetMonitor(button) => {
+            s.monitor = if button == 0u64 { .All } else { .Number(button.to_u32()) }
+            .Some(.ChangeSettings { change: .Monitor(s.monitor) })
+        },
+        .ToggleSound => {
+            s.muted = !s.muted
+            .Some(.ChangeSettings { change: .Muted(s.muted) })
+        },
+        .ToggleAutoPause => {
+            s.auto_pause = !s.auto_pause
+            .Some(.ChangeSettings { change: .AutoPause(s.auto_pause) })
+        },
+        .Volume(v) => {
+            s.volume = clamp_volume(v)
+            .None
+        },
+        .VolumeCommit(v) => {
+            s.volume = clamp_volume(v)
+            .Some(.ChangeSettings { change: .Volume(s.volume) })
+        },
+    }
+}

@@ -90,6 +90,12 @@ static int enumerate_monitors(FbMonInfo *out, int cap) {
     return ctx.count;
 }
 
+// Monitor count with the same filtering and cap as --monitor N selection.
+int32_t fb_library_monitor_count(void) {
+    FbMonInfo buf[FB_MAX_TARGETS];
+    return enumerate_monitors(buf, FB_MAX_TARGETS);
+}
+
 static void pack_monitor_facts(const FbMonitorFact *facts, int count, int32_t *out) {
     for (int i = 0; i < count; i++) {
         const FbMonitorFact *f = &facts[i];

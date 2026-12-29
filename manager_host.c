@@ -19,6 +19,9 @@
 #define FB_MGR_EVENT_CHILD_FAILED 4u
 #define FB_MGR_EVENT_CHILD_EXITED 5u
 #define FB_MGR_EVENT_RELOAD 6u
+#define FB_MGR_EVENT_MENU_OPEN_LIBRARY 7u
+#define FB_MGR_EVENT_REQUEST_PAUSE 8u
+#define FB_MGR_EVENT_REQUEST_RESUME 9u
 
 typedef struct FbMgrEvent {
     uint32_t code;
@@ -47,8 +50,11 @@ static UINT g_msg_pause;
 static UINT g_msg_resume;
 static UINT g_msg_quit;
 static UINT g_msg_reload;
+static UINT g_msg_state;
+static uint64_t g_state_reply = FB_MGR_STATE_REPLY_TAG;
 static UINT g_msg_taskbar;
 static HANDLE g_single_mutex;
+static HANDLE g_settings_mutex;
 static HANDLE g_done_event;
 static int g_console_handler_installed;
 static int g_tray_added;
@@ -204,6 +210,8 @@ static void show_tray_menu(HWND hwnd) {
     if (!menu) {
         return;
     }
+    AppendMenuW(menu, MF_STRING, 3u, L"Open library");
+    AppendMenuW(menu, MF_SEPARATOR, 0u, NULL);
     AppendMenuW(menu, MF_STRING, 1u, g_tray_paused ? L"Resume" : L"Pause");
     AppendMenuW(menu, MF_SEPARATOR, 0u, NULL);
     AppendMenuW(menu, MF_STRING, 2u, L"Quit");
@@ -218,6 +226,8 @@ static void show_tray_menu(HWND hwnd) {
         push_event(FB_MGR_EVENT_MENU_PAUSE, 0u, 0u);
     } else if (cmd == 2u) {
         push_event(FB_MGR_EVENT_MENU_QUIT, 0u, 0u);
+    } else if (cmd == 3u) {
+        push_event(FB_MGR_EVENT_MENU_OPEN_LIBRARY, 0u, 0u);
     }
 }
 
@@ -271,9 +281,26 @@ static LRESULT CALLBACK mgr_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         child_message_to_event(msg, wp, 1);
         return 0;
     }
+    if (g_msg_state != 0u && msg == g_msg_state) {
+        uint64_t request = (uint64_t)wp;
+        if (request == FB_MGR_REQUEST_PAUSE) {
+            push_event(FB_MGR_EVENT_REQUEST_PAUSE, 0u, 0u);
+            return (LRESULT)g_state_reply;
+        }
+        if (request == FB_MGR_REQUEST_RESUME) {
+            push_event(FB_MGR_EVENT_REQUEST_RESUME, 0u, 0u);
+            return (LRESULT)g_state_reply;
+        }
+        if (request == FB_MGR_REQUEST_QUERY) {
+            return (LRESULT)g_state_reply;
+        }
+        return 0;
+    }
     switch (msg) {
         case FB_MGR_TRAY_CB:
-            if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+            if (lp == WM_LBUTTONDBLCLK) {
+                push_event(FB_MGR_EVENT_MENU_OPEN_LIBRARY, 0u, 0u);
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
                 show_tray_menu(hwnd);
             }
             return 0;
@@ -303,6 +330,7 @@ static void register_manager_messages(void) {
         g_msg_resume = RegisterWindowMessageW(FB_MGR_MSG_RESUME_NAME);
         g_msg_quit = RegisterWindowMessageW(FB_MGR_MSG_QUIT_NAME);
         g_msg_reload = RegisterWindowMessageW(FB_MGR_MSG_RELOAD_NAME);
+        g_msg_state = RegisterWindowMessageW(FB_MGR_MSG_STATE_NAME);
         g_msg_taskbar = RegisterWindowMessageW(L"TaskbarCreated");
     }
 }
@@ -333,6 +361,7 @@ int32_t fb_mgr_init(void) {
     g_done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_event_head = 0;
     g_event_count = 0;
+    g_state_reply = FB_MGR_STATE_REPLY_TAG;
     g_tray_added = 0;
     g_tray_wanted = 0;
     g_tray_paused = 0;
@@ -715,6 +744,88 @@ int32_t fb_mgr_notify_running(void) {
         return 0;
     }
     return PostMessageW(hwnd, g_msg_reload, 0u, 0u) ? 1 : 0;
+}
+
+int64_t fb_mgr_find_window(void) {
+    register_manager_messages();
+    return (int64_t)(uintptr_t)FindWindowW(FB_MGR_CLASS, NULL);
+}
+
+// Sends one state request synchronously. Returns the raw LPARAM reply, 0 for an unknown
+// request, or -1 when no window answers within the timeout.
+int64_t fb_mgr_send_state(uint64_t hwnd_value, uint32_t request, uint32_t timeout_ms) {
+    register_manager_messages();
+    if (g_msg_state == 0u || hwnd_value == 0u) {
+        return -1;
+    }
+    HWND hwnd = (HWND)(uintptr_t)hwnd_value;
+    if (!IsWindow(hwnd)) {
+        return -1;
+    }
+    DWORD_PTR result = 0;
+    LRESULT ok = SendMessageTimeoutW(hwnd, g_msg_state, (WPARAM)request, 0,
+                                     SMTO_ABORTIFHUNG | SMTO_BLOCK, (UINT)timeout_ms, &result);
+    if (ok == 0) {
+        return -1;
+    }
+    return (int64_t)result;
+}
+
+void fb_mgr_publish_state(uint64_t reply) {
+    g_state_reply = reply;
+}
+
+// Spawns the library window as its own process, outside every job object, with no
+// inherited handles. Handles are closed at once so nothing leaks.
+int64_t fb_mgr_spawn_library(const uint8_t *cmd, size_t cmd_len) {
+    if (!cmd || cmd_len == 0) {
+        return 0;
+    }
+    wchar_t *wcmd = utf8_to_wide(cmd, cmd_len);
+    if (!wcmd) {
+        return 0;
+    }
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    HeapFree(GetProcessHeap(), 0, wcmd);
+    if (!ok) {
+        return 0;
+    }
+    DWORD pid = pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int64_t)pid;
+}
+
+// Named settings mutex shared by the window and `set`. Bounded wait.
+int32_t fb_settings_lock(uint32_t timeout_ms) {
+    if (g_settings_mutex) {
+        return 0;
+    }
+    HANDLE m = CreateMutexW(NULL, FALSE, L"Local\\frame-blood-settings");
+    if (!m) {
+        return -1;
+    }
+    DWORD waited = WaitForSingleObject(m, (DWORD)timeout_ms);
+    if (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED) {
+        g_settings_mutex = m;
+        return 1;
+    }
+    CloseHandle(m);
+    return waited == WAIT_TIMEOUT ? 0 : -1;
+}
+
+void fb_settings_unlock(void) {
+    if (!g_settings_mutex) {
+        return;
+    }
+    (void)ReleaseMutex(g_settings_mutex);
+    CloseHandle(g_settings_mutex);
+    g_settings_mutex = NULL;
 }
 
 static BOOL WINAPI mgr_console_ctrl(DWORD ctrl_type) {

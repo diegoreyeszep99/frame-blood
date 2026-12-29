@@ -5,6 +5,7 @@
 
 #include "host_internal.h"
 #include "manager_protocol.h"
+#include <objbase.h>
 #include <psapi.h>
 #include <shellapi.h>
 #include <stdio.h>
@@ -2682,3 +2683,203 @@ int32_t fb_test_manager_killed(const uint8_t *pidfile, size_t pidfile_len) {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Library tests: a hidden window on a thread that does not pump messages (hung
+// target for SendMessageTimeout), and a hidden library window for single-window focus.
+static HANDLE g_hung_thread;
+static HANDLE g_hung_ready;
+static HANDLE g_hung_stop;
+static HWND g_hung_hwnd;
+
+static LRESULT CALLBACK fb_hung_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static DWORD WINAPI fb_hung_thread_proc(LPVOID arg) {
+    (void)arg;
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = fb_hung_wnd_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"FrameBloodHungTestWnd";
+    (void)RegisterClassExW(&wc);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"frame-blood hung test", WS_OVERLAPPED,
+                                0, 0, 10, 10, NULL, NULL, wc.hInstance, NULL);
+    g_hung_hwnd = hwnd;
+    SetEvent(g_hung_ready);
+    WaitForSingleObject(g_hung_stop, INFINITE);
+    if (hwnd) {
+        DestroyWindow(hwnd);
+    }
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    return 0;
+}
+
+uint64_t fb_test_hung_window(void) {
+    if (g_hung_hwnd) {
+        return (uint64_t)(uintptr_t)g_hung_hwnd;
+    }
+    g_hung_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_hung_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_hung_ready || !g_hung_stop) {
+        return 0;
+    }
+    g_hung_thread = CreateThread(NULL, 0, fb_hung_thread_proc, NULL, 0, NULL);
+    if (!g_hung_thread) {
+        return 0;
+    }
+    (void)WaitForSingleObject(g_hung_ready, 2000u);
+    return (uint64_t)(uintptr_t)g_hung_hwnd;
+}
+
+void fb_test_hung_window_close(void) {
+    if (g_hung_thread) {
+        SetEvent(g_hung_stop);
+        (void)WaitForSingleObject(g_hung_thread, 2000u);
+        CloseHandle(g_hung_thread);
+        g_hung_thread = NULL;
+    }
+    if (g_hung_ready) {
+        CloseHandle(g_hung_ready);
+        g_hung_ready = NULL;
+    }
+    if (g_hung_stop) {
+        CloseHandle(g_hung_stop);
+        g_hung_stop = NULL;
+    }
+    g_hung_hwnd = NULL;
+}
+
+static HWND g_test_lib_hwnd;
+static int g_test_lib_class;
+
+static LRESULT CALLBACK fb_test_lib_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+uint64_t fb_test_library_window(void) {
+    if (g_test_lib_hwnd) {
+        return (uint64_t)(uintptr_t)g_test_lib_hwnd;
+    }
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = fb_test_lib_wnd_proc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"BloodUiWindowClass";
+    ATOM a = RegisterClassExW(&wc);
+    if (a != 0) {
+        g_test_lib_class = 1;
+    } else if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return 0;
+    }
+    g_test_lib_hwnd = CreateWindowExW(0, wc.lpszClassName, L"frame-blood", WS_OVERLAPPED,
+                                      0, 0, 320, 200, NULL, NULL, inst, NULL);
+    return (uint64_t)(uintptr_t)g_test_lib_hwnd;
+}
+
+void fb_test_library_window_close(void) {
+    if (g_test_lib_hwnd) {
+        DestroyWindow(g_test_lib_hwnd);
+        g_test_lib_hwnd = NULL;
+    }
+    if (g_test_lib_class) {
+        UnregisterClassW(L"BloodUiWindowClass", GetModuleHandleW(NULL));
+        g_test_lib_class = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake picker thread for the async-picker test: a separate STA thread disables/
+// re-enables the hidden owner window (cross-thread EnableWindow) and sends
+// SendMessageTimeout pings to the owner while the picker is pending.
+static HANDLE g_fake_pick_thread;
+static HANDLE g_fake_pick_stop;
+static HANDLE g_fake_pick_enabled;
+static volatile LONG g_fake_pick_enable_done;
+static volatile LONG g_fake_pick_pings;
+
+static DWORD WINAPI fb_fake_pick_thread_proc(LPVOID arg) {
+    HWND owner = (HWND)(uintptr_t)arg;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    EnableWindow(owner, FALSE);
+    InterlockedExchange(&g_fake_pick_enable_done, 1);
+    SetEvent(g_fake_pick_enabled);
+    for (;;) {
+        if (WaitForSingleObject(g_fake_pick_stop, 0u) == WAIT_OBJECT_0) {
+            break;
+        }
+        DWORD_PTR result = 0;
+        if (SendMessageTimeoutW(owner, WM_NULL, 0u, 0u, SMTO_ABORTIFHUNG, 200u, &result) != 0) {
+            (void)InterlockedIncrement(&g_fake_pick_pings);
+        }
+    }
+    EnableWindow(owner, TRUE);
+    if (SUCCEEDED(hr)) {
+        CoUninitialize();
+    }
+    return 0;
+}
+
+int32_t fb_test_fake_picker_begin(uint64_t owner_hwnd) {
+    if (g_fake_pick_thread) {
+        return 0;
+    }
+    InterlockedExchange(&g_fake_pick_enable_done, 0);
+    InterlockedExchange(&g_fake_pick_pings, 0);
+    g_fake_pick_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_fake_pick_enabled = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_fake_pick_stop || !g_fake_pick_enabled) {
+        return 0;
+    }
+    g_fake_pick_thread = CreateThread(NULL, 0, fb_fake_pick_thread_proc, (LPVOID)(uintptr_t)owner_hwnd, 0, NULL);
+    if (!g_fake_pick_thread) {
+        return 0;
+    }
+    return 1;
+}
+
+int32_t fb_test_fake_picker_enable_done(void) {
+    return (int32_t)InterlockedCompareExchange(&g_fake_pick_enable_done, 0, 0);
+}
+
+int32_t fb_test_fake_picker_pings(void) {
+    return (int32_t)InterlockedCompareExchange(&g_fake_pick_pings, 0, 0);
+}
+
+void fb_test_fake_picker_end(void) {
+    if (g_fake_pick_thread) {
+        SetEvent(g_fake_pick_stop);
+        for (;;) {
+            if (WaitForSingleObject(g_fake_pick_thread, 10u) == WAIT_OBJECT_0) {
+                break;
+            }
+            MSG msg;
+            while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        CloseHandle(g_fake_pick_thread);
+        g_fake_pick_thread = NULL;
+    }
+    if (g_fake_pick_stop) {
+        CloseHandle(g_fake_pick_stop);
+        g_fake_pick_stop = NULL;
+    }
+    if (g_fake_pick_enabled) {
+        CloseHandle(g_fake_pick_enabled);
+        g_fake_pick_enabled = NULL;
+    }
+}
+
+void fb_test_pump_messages(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}

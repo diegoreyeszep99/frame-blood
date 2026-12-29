@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Library file helpers: validate added files, pick files and make video thumbnails.
+// The Win32 and Media Foundation work lives in library_host.c.
+
+namespace frame_blood
+
+extern service LibraryHost {
+    fn thumbnail(path: [u8], w: u32, h: u32, mut pixels: [u8], mut err: [u8]) -> i32 = "fb_thumb_frame"
+    fn pick_start(owner_hwnd: u64, filter_name: [u8], filter_pattern: [u8], mut err: [u8]) -> i32 = "fb_pick_start"
+    fn pick_status() -> i32 = "fb_pick_status"
+    fn pick_finish(mut out_count: u32, mut out_bytes: u64, mut err: [u8]) -> u64 = "fb_pick_finish"
+    fn pick_cancel() = "fb_pick_cancel"
+    fn pick_copy(handle: u64, mut out: [u8]) -> i32 = "fb_pick_copy"
+    fn free_result(handle: u64) = "fb_library_free"
+    fn process_stats(mut handles: u32, mut private_kb: u64) -> i32 = "fb_library_process_stats"
+    fn focus_existing() -> i32 = "fb_library_focus_existing"
+    fn monitor_count() -> u32 = "fb_library_monitor_count"
+    fn acquire_single() -> i32 = "fb_library_acquire_single"
+    fn release_single() = "fb_library_release_single"
+    fn thumb_worker_start() -> i32 = "fb_thumb_worker_start"
+    fn thumb_worker_submit(id: u64, path: [u8], w: u32, h: u32) -> i32 = "fb_thumb_worker_submit"
+    fn thumb_worker_poll(mut id: u64, mut w: u32, mut h: u32, mut ok: i32) -> i32 = "fb_thumb_worker_poll"
+    fn thumb_worker_copy(mut pixels: [u8]) -> i32 = "fb_thumb_worker_copy"
+    fn thumb_worker_clear() = "fb_thumb_worker_clear"
+    fn thumb_worker_busy() -> i32 = "fb_thumb_worker_busy"
+    fn thumb_worker_stop() = "fb_thumb_worker_stop"
+    fn test_library_window() -> u64 = "fb_test_library_window"
+    fn test_library_window_close() = "fb_test_library_window_close"
+    fn test_fake_picker_begin(owner_hwnd: u64) -> i32 = "fb_test_fake_picker_begin"
+    fn test_fake_picker_enable_done() -> i32 = "fb_test_fake_picker_enable_done"
+    fn test_fake_picker_pings() -> i32 = "fb_test_fake_picker_pings"
+    fn test_fake_picker_end() = "fb_test_fake_picker_end"
+    fn test_pump_messages() = "fb_test_pump_messages"
+}
+
+@derive(Copy, Eq, Show)
+pub enum AddedFileKind {
+    Picture
+    Gif
+    Video
+}
+
+pub const PICK_FILTER_NAME: str = "Videos, GIFs and pictures"
+pub const PICK_FILTER_PATTERN: str =
+    "*.mp4;*.webm;*.mkv;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.qoi;*.ppm"
+
+priv fn c_error_text(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 {
+        n += 1
+    }
+    std.text.from_utf8_slice(buf[0..n]) ?? "the file dialog failed"
+}
+
+priv fn image_add_error(err: ImageError) -> str {
+    match err {
+        .Empty => "file is empty",
+        .TooLarge => "file is too large",
+        .BadDimensions { w: _, h: _ } => "image dimensions are not supported",
+        .Decode => "not a supported video or picture",
+    }
+}
+
+/// Checks a candidate library file with the existing media and image guards.
+/// Returns the accepted kind and a short user-facing reason on failure.
+priv fn validate_added_file(path: str) -> Result<AddedFileKind, str> needs { std.sys.Fs } {
+    match validate_media_path(path) {
+        .Ok(_) => {
+            match validate_media_content(path) {
+                .Ok(.Gif) => return .Ok(.Gif),
+                .Ok(.Video) => return .Ok(.Video),
+                .Ok(.Picture) => return .Ok(.Picture),
+                .Err(.Missing) => return .Err("file not found"),
+                .Err(.NotRegular) => return .Err("not a regular file"),
+                .Err(_) => {},
+            }
+        },
+        .Err(.Empty) => return .Err("missing file path"),
+        .Err(.Url) => return .Err("only local files can be added"),
+        .Err(.NetworkPath) => return .Err("only local files can be added"),
+        .Err(.Missing) => return .Err("file not found"),
+        .Err(.NotRegular) => return .Err("not a regular file"),
+        .Err(.UnsupportedFormat) => {},
+        .Err(.NotVideo) => {},
+    }
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => {
+            return .Err("file not found")
+        }
+    }
+    if stat.kind != .File {
+        return .Err("not a regular file")
+    }
+    if stat.len == 0 {
+        return .Err("file is empty")
+    }
+    if !file_size_ok(stat.len) {
+        return .Err("file is too large")
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            return .Err("file not found")
+        }
+    }
+    let decoded = decode_image(bytes) catch {
+        err => {
+            return .Err(image_add_error(err))
+        }
+    }
+    let _ = decoded
+    .Ok(.Picture)
+}
+
+/// Splits the NUL-separated path buffer produced by the file dialog host.
+priv fn parse_pick_list(bytes: [u8], count: u32) -> Result<Vec<str>, str> {
+    if count.to_u64() > LIBRARY_MAX_ITEMS {
+        return .Err("select at most 500 files")
+    }
+    let paths: Vec<str> = Vec.with_capacity(count.to_u64())
+    let at: u64 = 0
+    for _ in 0..count.to_u64() {
+        let start = at
+        while at < bytes.len() && bytes[at] != 0 {
+            at += 1
+        }
+        if at >= bytes.len() {
+            return .Err("the selected file list is incomplete")
+        }
+        let text = std.text.from_utf8_slice(bytes[start..at]) catch {
+            std.Malformed { .. } => {
+                return .Err("a selected path is not valid text")
+            }
+        }
+        paths.push(text.clone())
+        at += 1
+    }
+    if at != bytes.len() {
+        return .Err("the selected file list is malformed")
+    }
+    .Ok(paths)
+}
+
+/// Maps a host picker result: zero with no paths is a cancel, other codes are errors.
+priv fn map_pick_result(rc: i32, count: u32, bytes: [u8], err: [u8]) -> Result<Vec<str>, str> {
+    if rc != 0 {
+        let text = c_error_text(err)
+        if text.is_empty() {
+            return .Err("the file dialog failed")
+        }
+        return .Err(text)
+    }
+    if count == 0 {
+        if bytes.len() != 0 {
+            return .Err("the selected file list is malformed")
+        }
+        return .Ok(Vec.new())
+    }
+    parse_pick_list(bytes, count)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PickerStatus {
+    Idle
+    Pending
+    Ready
+}
+
+/// Starts the native file picker on its own single-threaded apartment thread and returns
+/// at once. The runner keeps pumping and polls pick_status, then calls pick_finish.
+/// One picker at a time.
+pub fn pick_start(owner_hwnd: u64) -> Result<(), str> needs { LibraryHost } {
+    let name_bytes = std.bytes.of_str(PICK_FILTER_NAME)
+    let pattern_bytes = std.bytes.of_str(PICK_FILTER_PATTERN)
+    let err_buf: Vec<u8> = std.Vec.filled(512, 0)
+    let rc = LibraryHost.pick_start(
+        owner_hwnd,
+        name_bytes.view_of(),
+        pattern_bytes.view_of(),
+        mut err_buf.view_of_mut(),
+    )
+    if rc == 0 {
+        let text = c_error_text(err_buf.view_of())
+        if text.is_empty() {
+            return .Err("the file dialog failed")
+        }
+        return .Err(text)
+    }
+    .Ok(())
+}
+
+pub fn pick_status() -> PickerStatus needs { LibraryHost } {
+    match LibraryHost.pick_status() {
+        1 => .Pending,
+        2 => .Ready,
+        _ => .Idle,
+    }
+}
+
+/// Collects the finished picker result. Returns an empty list on cancel.
+pub fn pick_finish() -> Result<Vec<str>, str> needs { LibraryHost } {
+    let max_bytes: u64 = LIBRARY_MAX_ITEMS * (4u64 * 32768u64)
+    let err_buf: Vec<u8> = std.Vec.filled(512, 0)
+    let out_count: u32 = 0
+    let out_bytes: u64 = 0
+    let handle = LibraryHost.pick_finish(
+        mut out_count,
+        mut out_bytes,
+        mut err_buf.view_of_mut(),
+    )
+    if handle == 0 {
+        let text = c_error_text(err_buf.view_of())
+        if text.is_empty() {
+            return .Err("the file dialog failed")
+        }
+        return .Err(text)
+    }
+    if out_bytes > max_bytes {
+        LibraryHost.free_result(handle)
+        return .Err("the selected file list is too large")
+    }
+    let bytes: Vec<u8> = std.Vec.filled(out_bytes, 0)
+    if out_bytes > 0 {
+        let copy_rc = LibraryHost.pick_copy(handle, mut bytes.view_of_mut())
+        LibraryHost.free_result(handle)
+        if copy_rc != 0 {
+            return .Err("the selected file list could not be read")
+        }
+    } else {
+        LibraryHost.free_result(handle)
+    }
+    map_pick_result(0, out_count, bytes.view_of(), err_buf.view_of())
+}
+
+/// Closes an open picker (used when the window closes).
+pub fn pick_cancel() needs { LibraryHost } {
+    LibraryHost.pick_cancel()
+}
+/// Decodes one early frame of a video, cover-cropped and resized to `w x h`,
+/// as straight RGBA pixels. Synchronous and blocking, so it may be called off
+/// the UI thread. The host tries CoInitializeEx(MTA) and MFStartup for the
+/// call and releases both before returning; an existing apartment is reused.
+priv fn video_thumbnail(path: str, w: u32, h: u32) -> Result<image.Image, str> needs { LibraryHost } {
+    if !dimensions_ok(w, h) {
+        return .Err("invalid thumbnail size")
+    }
+    let len = w.to_u64() * h.to_u64() * 4
+    let path_bytes = std.bytes.of_str(path)
+    let pixels: Vec<u8> = std.Vec.filled(len, 0)
+    let err_buf: Vec<u8> = std.Vec.filled(512, 0)
+    let rc = LibraryHost.thumbnail(
+        path_bytes.view_of(),
+        w,
+        h,
+        mut pixels.view_of_mut(),
+        mut err_buf.view_of_mut(),
+    )
+    if rc != 0 {
+        let text = c_error_text(err_buf.view_of())
+        if text.is_empty() {
+            return .Err("the video thumbnail could not be made")
+        }
+        return .Err(text)
+    }
+    .Ok(image.Image { w, h, pixels })
+}
+
+
