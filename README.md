@@ -24,6 +24,17 @@ in place. The app icon, the GUI-subsystem build without a console window and
 optional start with Windows are also in place. A different wallpaper per
 monitor uses one child process and decoder per distinct file.
 
+## Download
+
+Windows 10 or 11, 64-bit. From the
+[latest release](https://github.com/diegoreyeszep99/frame-blood/releases/latest)
+take the installer (`-setup.exe`, no administrator rights needed) or the
+portable `.zip`. Closing the window keeps the wallpaper running; quit from the
+tray icon.
+
+The files are not signed, so SmartScreen may warn before the first start and an
+antivirus may flag them by mistake. Compare your download with `SHA256SUMS.txt`
+in the release, or build it yourself from this repository.
 ## Usage
 
 ```powershell

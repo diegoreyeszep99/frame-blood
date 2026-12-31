@@ -71,3 +71,9 @@ Copyright (c) 2026 frame-rust Contributors
 
 Licensed under the Apache License, Version 2.0:
 https://www.apache.org/licenses/LICENSE-2.0
+
+## Blood
+
+The executable contains the Blood runtime and standard packages (MIT, Copyright
+(c) 2026 Anomaly) and the third-party code they include. Their full texts are in
+`licenses/BLOOD-LICENSE.txt` and `licenses/BLOOD-THIRD-PARTY-NOTICES.md`.

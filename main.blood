@@ -2,7 +2,7 @@ namespace frame_blood
 
 // Commands: manager (no arguments), set, library, version, help, image and video.
 
-priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path> [--monitor all|primary|N|list]\n                              Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N|list]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n  frame-blood scene <folder> [--monitor all|primary|N|list] [--no-pause]\n                              Animate a Wallpaper Engine scene folder behind the desktop icons until Ctrl+C (needs Wallpaper Engine installed for its stock shaders; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. A list like 1,2 selects several monitors. Monitors are numbered from 1 left to right, then top to bottom.\n"
+priv const HELP: str = "frame-blood 0.2.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path> [--monitor all|primary|N|list]\n                              Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N|list]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n  frame-blood scene <folder> [--monitor all|primary|N|list] [--no-pause]\n                              Animate a Wallpaper Engine scene folder behind the desktop icons until Ctrl+C (needs Wallpaper Engine installed for its stock shaders; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. A list like 1,2 selects several monitors. Monitors are numbered from 1 left to right, then top to bottom.\n"
 
 priv const USAGE: str = "Usage: frame-blood [--version | --help | set <path> [--monitor all|primary|N|list] | library | image <path> [--monitor all|primary|N|list] | video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause] | scene <folder> [--monitor all|primary|N|list] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
 
@@ -126,7 +126,7 @@ pub fn parse(args: [str]) -> Command {
 pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Desktop } fails { std.sys.IoError } {
     match parse(args) {
         .Version => {
-            std.sys.Stdio.write_out("frame-blood 0.1.0\n")?
+            std.sys.Stdio.write_out("frame-blood 0.2.0\n")?
             0
         },
         .Help => {
