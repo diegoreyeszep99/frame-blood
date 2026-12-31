@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/scene/src/flex.rs tests, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+test "tolerates bound objects strings and null arrays" {
+    let raw = r#"{
+        "a": {"user": "p", "value": "32.5 16.0"},
+        "b": {"user": "flag", "value": 1},
+        "c": "4.0",
+        "d": "sounds/rain.mp3",
+        "e": null
+    }"#
+    let doc = std.json.Doc.parse_with(
+        raw, std.json.ParseOptions { max_depth: JSON_MAX_DEPTH },
+    )?
+    let root = doc.root()
+    match json_opt_f32_field(root, "a") {
+        .Some(v) => assert v == 32.5f32,
+        .None => assert false,
+    }
+    assert json_opt_bool_field(root, "b") == .Some(true)
+    match json_opt_u32_field(root, "c") {
+        .Some(v) => assert v == 4u32,
+        .None => assert false,
+    }
+    let d = json_vec_string_or_single_field(root, "d", 64u64)
+    assert d.len() == 1u64
+    assert d[0] == "sounds/rain.mp3"
+    assert json_opt_string_field(root, "e") is .None
+    assert json_opt_f32_field(root, "missing") is .None
+}
+
+test "treats non-finite floats and vectors as missing" {
+    let raw = r#"{
+        "nanf": "nan",
+        "inff": "inf",
+        "ninf": "-inf",
+        "huge": "1e999",
+        "bignum": 1e39,
+        "pad": "1e999",
+        "vecnan": "nan 1 2",
+        "vecinf": "1 inf 2",
+        "vechuge": "1 2 1e999",
+        "u": "4294967296",
+        "uneg": "-1",
+        "i": "2147483648",
+        "ineg": "-2147483649"
+    }"#
+    let doc = std.json.Doc.parse_with(
+        raw, std.json.ParseOptions { max_depth: JSON_MAX_DEPTH },
+    )?
+    let root = doc.root()
+    assert json_opt_f32_field(root, "nanf") is .None
+    assert json_opt_f32_field(root, "inff") is .None
+    assert json_opt_f32_field(root, "ninf") is .None
+    assert json_opt_f32_field(root, "huge") is .None
+    assert json_opt_f32_field(root, "bignum") is .None
+    assert json_padding_px_field(root, "pad") == 0.0f32
+    assert parse_vec3_str("nan 1 2") is .None
+    assert parse_vec3_str("1 inf 2") is .None
+    assert parse_vec3_str("1 2 1e999") is .None
+    assert parse_vec2_str("1 inf") is .None
+    assert json_opt_u32_field(root, "u") == .Some(4294967295u32)
+    assert json_opt_u32_field(root, "uneg") is .None
+    assert json_opt_i32_field(root, "i") == .Some(2147483647i32)
+    assert json_opt_i32_field(root, "ineg") == .Some(-2147483648i32)
+}
+
+test "rejects deeply nested json cleanly" {
+    let deep = ""
+    for _ in 0..140u64 {
+        deep.push("{\"a\":")
+    }
+    deep.push("1")
+    for _ in 0..140u64 {
+        deep.push("}")
+    }
+    assert parse_project(deep) is .Err(.BadJson)
+    assert parse_scene(deep) is .Err(.BadJson)
+    assert parse_material(deep) is .Err(.BadJson)
+}
+
+test "bounds scene object count and project property count" {
+    let scene = "{\"objects\":["
+    for i in 0..4097u64 {
+        if i > 0u64 {
+            scene.push(",")
+        }
+        scene.push("{}")
+    }
+    scene.push("]}")
+    assert parse_scene(scene) is .Err(.TooMany)
+
+    let proj = "{\"general\":{\"properties\":{"
+    for i in 0..4097u64 {
+        if i > 0u64 {
+            proj.push(",")
+        }
+        proj.push("\"p")
+        std.text.push_u64(mut proj, i)
+        proj.push("\":{}")
+    }
+    proj.push("}}}")
+    assert parse_project(proj) is .Err(.TooMany)
+}

@@ -624,6 +624,237 @@ test "texb0003 and texb0004 free image formats are read and not decoded" {
     assert result4 is .Err(.ImageCodec)
 }
 
+test "decodes embedded png tex with the real image size" {
+    let pixels: Vec<u8> = []
+    for _ in 0..6u64 {
+        pixels.push(12u8)
+        pixels.push(34u8)
+        pixels.push(56u8)
+        pixels.push(255u8)
+    }
+    let png = image.png_encode(image.Image { w: 3u32, h: 2u32, pixels })?
+    // Padded GPU texture 8x8, visible image 3x2, embedded PNG already real size 3x2.
+    let tex = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 8u32, 8u32, 3u32, 2u32, 13i32, false, png,
+    )?)?
+    let decoded = tex_decode_rgba(tex, 0u64)?
+    assert decoded.decoded_via_embedded_codec
+    assert decoded.width == 3u32 && decoded.height == 2u32
+    assert decoded.pixels.len() == 3u64 * 2u64 * 4u64
+    assert std.bytes.eq(decoded.pixels.view_of()[0..4], [12u8, 34u8, 56u8, 255u8])
+}
+
+priv fn png_header_only(w: u32, h: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let data = std.bytes.Bytes.new()
+    data.push_u32_be(w)
+    data.push_u32_be(h)
+    data.push_byte(8u8)
+    data.push_byte(6u8)
+    data.push_byte(0u8)
+    data.push_byte(0u8)
+    data.push_byte(0u8)
+    let crc_input = std.bytes.Bytes.new()
+    crc_input.push_bytes(b"IHDR")
+    crc_input.push_bytes(data.view_of())
+    out.push_u32_be(13u32)
+    out.push_bytes(b"IHDR")
+    out.push_bytes(data.view_of())
+    out.push_u32_be(std.hash.crc32(crc_input.view_of()))
+    out.push_u32_be(0u32)
+    out.push_bytes(b"IDAT")
+    out.push_u32_be(std.hash.crc32(b"IDAT"))
+    out.push_u32_be(0u32)
+    out.push_bytes(b"IEND")
+    out.push_u32_be(std.hash.crc32(b"IEND"))
+    out.into_vec()
+}
+
+test "embedded png over the 16384 side limit is rejected" {
+    let pixels: Vec<u8> = std.Vec.filled(16384u64 * 2u64 * 4u64, 0u8)
+    let wide_png = image.png_encode(image.Image {
+        w: 16384u32, h: 2u32, pixels,
+    })?
+    let wide = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 16384u32, 2u32, 16384u32, 2u32, 13i32, false, wide_png,
+    )?)?
+    assert tex_decode_rgba(wide, 0u64)?.width == 16384u32
+
+    let too_wide_payload = png_header_only(16385u32, 2u32)
+    let too_wide = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 16385u32, 2u32, 16385u32, 2u32, 13i32, false, too_wide_payload,
+    )?)?
+    let result: Result<DecodedRgbaImage, PkgError> = try {
+        .Ok(tex_decode_rgba(too_wide, 0u64)?)
+    } catch { err => .Err(err) }
+    assert result is .Err(.ImageCodec)
+}
+
+test "embedded png over the 64M pixel ceiling is rejected" {
+    let huge_payload = png_header_only(16384u32, 8192u32)
+    let huge = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 16384u32, 8192u32, 16384u32, 8192u32, 13i32, false, huge_payload,
+    )?)?
+    let result: Result<DecodedRgbaImage, PkgError> = try {
+        .Ok(tex_decode_rgba(huge, 0u64)?)
+    } catch { err => .Err(err) }
+    assert result is .Err(.ImageCodec)
+}
+
+test "embedded tga payload stays unsupported" {
+    // An 18-byte TGA header alone promises 1 GiB; the package has no TGA codec.
+    let tga: [u8; 18] = [
+        0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 64, 0, 64, 32, 8,
+    ]
+    let tga_tex = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 4u32, 4u32, 4u32, 4u32, 17i32, false, tga,
+    )?)?
+    let result: Result<DecodedRgbaImage, PkgError> = try {
+        .Ok(tex_decode_rgba(tga_tex, 0u64)?)
+    } catch { err => .Err(err) }
+    assert result is .Err(.ImageCodec)
+}
+
+test "decodes embedded jpeg tex and ignores a wrong format field" {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(16u64 * 16u64 * 4u64)
+    for _ in 0..256u64 {
+        pixels.push(220u8)
+        pixels.push(30u8)
+        pixels.push(20u8)
+        pixels.push(255u8)
+    }
+    let jpeg = image.jpeg_encode(image.Image { w: 16u32, h: 16u32, pixels }, 92)?
+    // FreeImageFormat 2 (JPEG) but a PNG payload must still be guessed by its bytes.
+    let png_pixels: Vec<u8> = []
+    for _ in 0..4u64 {
+        png_pixels.push(12u8)
+        png_pixels.push(34u8)
+        png_pixels.push(56u8)
+        png_pixels.push(255u8)
+    }
+    let png = image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: png_pixels })?
+
+    let jpeg_tex = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 16u32, 16u32, 16u32, 16u32, 2i32, false, jpeg,
+    )?)?
+    let decoded_jpeg = tex_decode_rgba(jpeg_tex, 0u64)?
+    assert decoded_jpeg.decoded_via_embedded_codec
+    assert decoded_jpeg.width == 16u32 && decoded_jpeg.height == 16u32
+    assert decoded_jpeg.pixels[0] > 150u8 && decoded_jpeg.pixels[1] < 100u8
+    assert decoded_jpeg.pixels[3] == 255u8
+
+    let wrong_field = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 2u32, 2u32, 2u32, 2u32, 2i32, false, png,
+    )?)?
+    let decoded_png = tex_decode_rgba(wrong_field, 0u64)?
+    assert decoded_png.decoded_via_embedded_codec
+    assert decoded_png.width == 2u32 && decoded_png.height == 2u32
+    assert std.bytes.eq(decoded_png.pixels.view_of()[0..4], [12u8, 34u8, 56u8, 255u8])
+
+    // Raw format field (-1) but PNG magic bytes: still decoded as an embedded picture.
+    let magic_only = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 2u32, 2u32, 2u32, 2u32, -1i32, false, png,
+    )?)?
+    let decoded_magic = tex_decode_rgba(magic_only, 0u64)?
+    assert decoded_magic.decoded_via_embedded_codec
+    assert std.bytes.eq(decoded_magic.pixels.view_of()[0..4], [12u8, 34u8, 56u8, 255u8])
+}
+
+test "embedded png keeps straight alpha and decodes lz4 wrapped payloads" {
+    let png = image.png_encode(image.Image {
+        w: 2u32, h: 1u32, pixels: [40u8, 80u8, 120u8, 128u8, 200u8, 100u8, 50u8, 0u8],
+    })?
+    let tex = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 2u32, 1u32, 2u32, 1u32, 13i32, true, png,
+    )?)?
+    assert tex.images[0].mipmaps[0].was_lz4_compressed
+    let decoded = tex_decode_rgba(tex, 0u64)?
+    assert decoded.decoded_via_embedded_codec
+    assert decoded.width == 2u32 && decoded.height == 1u32
+    assert std.bytes.eq(decoded.pixels.view_of(), [40u8, 80u8, 120u8, 128u8, 200u8, 100u8, 50u8, 0u8])
+}
+
+test "embedded tex decodes the first mipmap" {
+    let top_png = image.png_encode(image.Image {
+        w: 1u32, h: 1u32, pixels: [10u8, 20u8, 30u8, 255u8],
+    })?
+    let lower_png = image.png_encode(image.Image {
+        w: 1u32, h: 1u32, pixels: [90u8, 90u8, 70u8, 255u8],
+    })?
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"TEXV0005\0")
+    out.push_bytes(b"TEXI0001\0")
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(b"TEXB0003\0")
+    out.push_u32_le(1u32)
+    out.push_u32_le(13u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(top_png.len().to_u32())
+    out.push_bytes(top_png)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(lower_png.len().to_u32())
+    out.push_bytes(lower_png)
+
+    let tex = parse_tex(out.into_vec())?
+    assert tex.images[0].mipmaps.len() == 2u64
+    let decoded = tex_decode_rgba(tex, 0u64)?
+    assert decoded.decoded_via_embedded_codec
+    assert std.bytes.eq(decoded.pixels.view_of(), [10u8, 20u8, 30u8, 255u8])
+}
+
+test "embedded image size must match the texture header" {
+    let pixels: Vec<u8> = []
+    for _ in 0..6u64 {
+        pixels.push(12u8)
+        pixels.push(34u8)
+        pixels.push(56u8)
+        pixels.push(255u8)
+    }
+    let png = image.png_encode(image.Image { w: 3u32, h: 2u32, pixels })?
+    let tex = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 3u32, 2u32, 4u32, 2u32, 13i32, false, png,
+    )?)?
+    let result: Result<DecodedRgbaImage, PkgError> = try {
+        .Ok(tex_decode_rgba(tex, 0u64)?)
+    } catch { err => .Err(err) }
+    assert result is .Err(.ImageCodec)
+}
+
+test "embedded image uses its own size when the texture header has none" {
+    let pixels: Vec<u8> = []
+    for _ in 0..6u64 {
+        pixels.push(12u8)
+        pixels.push(34u8)
+        pixels.push(56u8)
+        pixels.push(255u8)
+    }
+    let png = image.png_encode(image.Image { w: 3u32, h: 2u32, pixels })?
+    // Padded mip 8x8 with no visible image size in the TEXI header.
+    let tex = parse_tex(build_synthetic_tex_v3(
+        0u32, 0u32, 8u32, 8u32, 0u32, 0u32, 13i32, false, png,
+    )?)?
+    let decoded = tex_decode_rgba(tex, 0u64)?
+    assert decoded.decoded_via_embedded_codec
+    assert decoded.width == 3u32 && decoded.height == 2u32
+    assert std.bytes.eq(decoded.pixels.view_of()[0..4], [12u8, 34u8, 56u8, 255u8])
+}
+
 test "lz4 mip sanity check is skipped for unsupported formats and ftyp payloads" {
     // Unsupported format 99 on 8x8 would exceed the 4352-byte pixel bound, but is not plain pixels.
     let unsupported = lz4_tex_of(99u32, 1u32, 8u32, 5000u32)?
@@ -743,4 +974,45 @@ test "arbitrary pkg and tex buffers never trap" (seed: u64, mut t: std.Tape) {
         0u32, 0u32, 4u32, 4u32, 4u32, 4u32, -1i32, false, [1u8, 2, 3, 4],
     )?
     inspect_tex(mutate_bytes(move empty_tex, mut t))
+
+    let embedded_png_tex = build_synthetic_tex_v3(
+        0u32, 0u32, 2u32, 2u32, 2u32, 2u32, 13i32, false,
+        image.png_encode(image.Image {
+            w: 2u32, h: 2u32,
+            pixels: [12u8, 34, 56, 255, 78, 90, 12, 128, 34, 56, 78, 255, 90, 12, 34, 0],
+        })?,
+    )?
+    inspect_tex(mutate_bytes(move embedded_png_tex, mut t))
+
+    let jpeg_pixels: Vec<u8> = Vec.with_capacity_u8(16u64 * 16u64 * 4u64)
+    for _ in 0..256u64 {
+        jpeg_pixels.push(220u8)
+        jpeg_pixels.push(30u8)
+        jpeg_pixels.push(20u8)
+        jpeg_pixels.push(255u8)
+    }
+    let embedded_jpeg_tex = build_synthetic_tex_v3(
+        0u32, 0u32, 16u32, 16u32, 16u32, 16u32, 2i32, true,
+        image.jpeg_encode(image.Image { w: 16u32, h: 16u32, pixels: jpeg_pixels }, 92)?,
+    )?
+    inspect_tex(mutate_bytes(move embedded_jpeg_tex, mut t))
+}
+
+test "tex parser rejects a sprite table with too many frames" {
+    let raw: [u8; 64] = [255u8; 64]
+    let base = build_synthetic_tex_v3(
+        0u32, 0u32, 4u32, 4u32, 4u32, 4u32, -1i32, false, raw,
+    )?
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(base.view_of())
+    bytes.push_bytes(b"TEXS0002\0")
+    bytes.push_u32_le(16385u32)
+    assert tex_result(bytes.into_vec(), std.u64.MAX) is .Err(.OutOfBounds)
+}
+
+test "tex header size reads dimensions without decoding pixels" {
+    let raw: [u8; 64] = [255u8; 64]
+    let bytes = build_synthetic_tex_v3(0u32, 0u32, 8u32, 4u32, 8u32, 4u32, -1i32, false, raw)?
+    assert tex_header_size(bytes.view_of()) == .Some((8u32, 4u32))
+    assert tex_header_size(b"not a tex file") is .None
 }

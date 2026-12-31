@@ -34,13 +34,18 @@ priv fn lib_lower_byte(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
 }
 
-/// Case-insensitive comparison for paths (Windows paths are not case sensitive).
+priv fn lib_path_byte(b: u8) -> u8 {
+    if b == '/' { '\\' } else { lib_lower_byte(b) }
+}
+
+/// Case-insensitive comparison for paths (Windows paths are not case sensitive and accept
+/// both separators).
 pub fn same_path(a: str, b: str) -> bool {
     if a.len() != b.len() {
         return false
     }
     for i in 0..a.len() {
-        if lib_lower_byte(a.byte(i)) != lib_lower_byte(b.byte(i)) {
+        if lib_path_byte(a.byte(i)) != lib_path_byte(b.byte(i)) {
             return false
         }
     }
@@ -185,6 +190,51 @@ pub fn add_files_summary_text(s: AddFilesSummary) -> str {
 }
 
 @derive(Copy, Eq, Show)
+pub struct WorkshopAddSummary {
+    pub scenes: u64 = 0u64
+    pub videos: u64 = 0u64
+    pub duplicates: u64 = 0u64
+    pub rejected: u64 = 0u64
+    pub web: u64 = 0u64
+    pub other: u64 = 0u64
+    pub full: u64 = 0u64
+}
+
+/// One short result sentence group for a Wallpaper Engine workshop scan.
+pub fn workshop_summary_text(s: WorkshopAddSummary) -> str {
+    let out: str = ""
+    let added = s.scenes + s.videos
+    if added > 0u64 {
+        out.push("Added ${added} (${s.scenes} scenes, ${s.videos} videos).")
+    }
+    if s.duplicates > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${s.duplicates} already added.")
+    }
+    if s.rejected > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${s.rejected} could not be read.")
+    }
+    if s.web > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        let word = if s.web == 1u64 { "project" } else { "projects" }
+        out.push("${s.web} web ${word} left out (web wallpapers are not supported).")
+    }
+    if s.other > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${s.other} other types left out (not scene or video).")
+    }
+    if s.full > 0u64 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("Library full (${LIBRARY_MAX_ITEMS} items); ${s.full} not added.")
+    }
+    if out.is_empty() {
+        out.push("No Wallpaper Engine scenes or videos found.")
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
 pub enum LibraryLoadStatus {
     Loaded
     MissingFile
@@ -223,6 +273,7 @@ pub fn kind_label(kind: MediaKind) -> str {
         .Video => "Video",
         .Gif => "GIF",
         .Picture => "Picture",
+        .Scene => "Scene",
     }
 }
 
@@ -277,6 +328,10 @@ pub struct LibraryItem {
     pub thumb: ThumbState = .Pending
     pub width: u32 = 0u32
     pub height: u32 = 0u32
+    /// Project preview picture (jpg, png or gif first frame), empty for plain files.
+    pub preview: str = ""
+    /// Short reason a scene is partial, empty when complete.
+    pub partial: str = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -284,6 +339,7 @@ pub enum LibraryFilter {
     All
     Videos
     Pictures
+    Scenes
 }
 
 @derive(Copy, Eq, Show)
@@ -295,6 +351,8 @@ pub enum LibraryMsg {
     ClickPause
     ClickApply
     AddFiles
+    AddFolder
+    AddWorkshop
     SetMonitor(u64)
     ToggleSound
     ToggleAutoPause
@@ -307,6 +365,8 @@ pub enum LibraryMsg {
 @derive(Eq, Show)
 pub enum LibraryAction {
     AddFiles
+    AddFolder
+    AddWorkshop
     SetPaused { paused: bool }
     SetWallpaper { path: str, target: MonitorChoice }
     ChangeSettings { change: SettingsChange }
@@ -327,6 +387,7 @@ pub struct LibraryState {
     pub manager_running: bool = false
     pub picking: bool = false
     pub pending_active: bool = false
+    pub scanning: bool = false
     pub notice: str = ""
     pub monitor_count: u64 = 0u64
     pub monitor: MonitorChoice = .All
@@ -344,14 +405,16 @@ pub fn filter_title(filter: LibraryFilter) -> str {
         .All => "Your library",
         .Videos => "Videos and GIFs",
         .Pictures => "Pictures",
+        .Scenes => "Scenes",
     }
 }
 
 pub fn filter_matches(filter: LibraryFilter, kind: MediaKind) -> bool {
     match filter {
         .All => true,
-        .Videos => !(kind is .Picture),
-        .Pictures => kind is .Picture,
+        .Videos => kind == .Video || kind == .Gif,
+        .Pictures => kind == .Picture,
+        .Scenes => kind == .Scene,
     }
 }
 
@@ -364,14 +427,52 @@ pub fn regular_file_exists(path: str) -> bool needs { std.sys.Fs } {
 
 /// Item row for a path not yet in the window list.
 pub fn new_library_item(path: str) -> LibraryItem needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return LibraryItem {
+            path: path.clone()
+            name: item_name(path)
+            kind: kind_for_path(path)
+            missing: true
+            thumb: .Pending
+            width: 0u32
+            height: 0u32
+        },
+    }
+    if stat.kind == .Dir {
+        return LibraryItem {
+            path: path.clone()
+            name: item_name(path)
+            kind: .Scene
+            missing: false
+            thumb: .Pending
+            width: 0u32
+            height: 0u32
+        }
+    }
     LibraryItem {
         path: path.clone()
         name: item_name(path)
         kind: kind_for_path(path)
-        missing: !regular_file_exists(path)
+        missing: stat.kind != .File
         thumb: .Pending
         width: 0u32
         height: 0u32
+    }
+}
+
+/// Builds an item from resolved Wallpaper Engine project metadata.
+pub fn project_library_item(path: str, is_scene: bool, title: str, preview: str, partial: str) -> LibraryItem needs { std.sys.Fs } {
+    let base = new_library_item(path)
+    LibraryItem {
+        path: base.path
+        name: if title.is_empty() { base.name } else { title.clone() }
+        kind: if is_scene { .Scene } else if base.kind == .Gif { .Gif } else { .Video }
+        missing: base.missing
+        thumb: .Pending
+        width: 0u32
+        height: 0u32
+        preview: preview.clone()
+        partial: partial.clone()
     }
 }
 
@@ -510,6 +611,9 @@ pub fn item_status_label(s: LibraryState, ix: u64) -> str {
     if !badge.is_empty() {
         return badge
     }
+    if !it.partial.is_empty() {
+        return "Partial: ${it.partial}"
+    }
     kind_label(it.kind)
 }
 
@@ -540,6 +644,9 @@ pub fn item_detail_label(it: LibraryItem) -> str {
         return "File moved or deleted"
     }
     let k = kind_label(it.kind)
+    if !it.partial.is_empty() {
+        return "${k} · partial: ${it.partial}"
+    }
     if it.width > 0u32 && it.height > 0u32 {
         return "${k} · ${it.width} × ${it.height}"
     }
@@ -641,10 +748,10 @@ pub fn normalize_monitor_choice(choice: MonitorChoice, count: u64) -> MonitorCho
     }
 }
 
-/// Whether picking files is allowed; Add files is disabled while the picker is open
-/// or a previous add batch is still being validated.
+/// Whether picking files is allowed; Add files is disabled while the picker is open,
+/// a previous add batch is still being validated or a Wallpaper Engine scan runs.
 pub fn add_files_enabled(s: LibraryState) -> bool {
-    !s.picking && !s.pending_active
+    !s.picking && !s.pending_active && !s.scanning
 }
 
 pub fn active_monitor_button(choice: MonitorChoice, count: u64) -> u64 {
@@ -851,7 +958,9 @@ pub fn library_update(mut s: LibraryState, move msg: LibraryMsg) -> Option<Libra
             }
             apply_wallpaper_at(mut s, ix)
         },
-        .AddFiles => if s.picking || s.pending_active { .None } else { .Some(.AddFiles) },
+        .AddFiles => if s.picking || s.pending_active || s.scanning { .None } else { .Some(.AddFiles) },
+        .AddFolder => if s.picking || s.pending_active || s.scanning { .None } else { .Some(.AddFolder) },
+        .AddWorkshop => if s.picking || s.pending_active || s.scanning { .None } else { .Some(.AddWorkshop) },
         .SetMonitor(button) => {
             s.monitor = if button == 0u64 { .All } else { .Number(button.to_u32()) }
             .None

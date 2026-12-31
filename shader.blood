@@ -1,0 +1,2821 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Translates Wallpaper Engine's GLSL-like scene shader dialect into HLSL for D3D11.
+// Pure text translation: no FFI, no capabilities. Shader text comes from the caller.
+//
+// Conventions kept from WE's HLSL branches (see the probe notes in odd/):
+// - `#ifdef HLSL` / `#if HLSL` branches are selected (HLSL = 1, GLSL = 0).
+// - `matCxR` becomes `floatCxR`; HLSL rows are GLSL columns, so the matrix is the
+//   transpose of the GLSL one. Constructors fill rows in HLSL and columns in GLSL,
+//   and `mul(a, b)` stays `mul(a, b)`; uploading the same 16 floats as a column-major
+//   GLSL matrix gives the same result in both languages (proved by asymmetric tests).
+// - Attributes and varyings become struct fields with semantics matched by name.
+
+namespace frame_blood
+
+@derive(Copy, Eq, Show)
+pub enum ShaderStage {
+    Vertex
+    Fragment
+}
+
+@derive(Eq, Show)
+pub enum ShaderError {
+    MissingInclude
+    UnsupportedRequire
+    Malformed
+    IncludeTooDeep(str)
+}
+
+// Limits for untrusted shader text, measured against the user's Wallpaper Engine
+// install (largest real shader about 31 KB, all 23 stock headers about 98 KB).
+pub const MAX_SHADER_SOURCE_BYTES: u64 = 256u64 * 1024u64
+pub const MAX_INCLUDE_DEPTH: u64 = 16u64
+pub const MAX_EXPANDED_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_PP_DEFINES: u64 = 256u64
+pub const MAX_PP_REQUIRED: u64 = 16u64
+pub const MAX_PP_EXPR_DEPTH: u64 = 64u64
+pub const MAX_SEMANTIC_ARRAY: u64 = 16u64
+pub const MAX_SEMANTIC_REGS: u64 = 32u64
+
+pub struct ComboValue {
+    pub name: str = ""
+    pub value: i64 = 0i64
+}
+
+pub struct ShaderFile {
+    pub name: str = ""
+    pub text: str = ""
+}
+
+pub struct UniformInfo {
+    pub name: str = ""
+    pub glsl_type: str = ""
+    pub hlsl_type: str = ""
+    pub array_suffix: str = ""
+    pub material: str = ""
+    pub has_default: bool = false
+    pub default_is_text: bool = false
+    pub default_text: str = ""
+    pub default_number: f64 = 0.0f64
+}
+
+pub struct SamplerInfo {
+    pub name: str = ""
+    pub hlsl_type: str = ""
+    pub is_cube: bool = false
+    pub is_3d: bool = false
+    pub is_comparison: bool = false
+    pub texture_slot: u32 = 0u32
+    pub sampler_slot: u32 = 0u32
+    pub default_texture: str = ""
+    pub combo: str = ""
+}
+
+pub struct SemanticField {
+    pub name: str = ""
+    pub hlsl_type: str = ""
+    pub semantic: str = ""
+    pub array_suffix: str = ""
+}
+
+pub struct TranslatedStage {
+    pub hlsl: str = ""
+    pub uniforms: Vec<UniformInfo> = []
+    pub samplers: Vec<SamplerInfo> = []
+    pub inputs: Vec<SemanticField> = []
+    pub outputs: Vec<SemanticField> = []
+    pub combos: Vec<ComboValue> = []
+}
+
+pub struct TranslatedPair {
+    pub vert: TranslatedStage = TranslatedStage {}
+    pub frag: TranslatedStage = TranslatedStage {}
+    pub combos: Vec<ComboValue> = []
+}
+
+// ---------------------------------------------------------------------------
+// Small text helpers (all ASCII-oriented; shader sources are UTF-8 text).
+// ---------------------------------------------------------------------------
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn ident_len(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && is_ident(s.byte(i)) {
+        i += 1u64
+    }
+    i - start
+}
+
+priv fn find_byte_from(s: str, from: u64, ch: u8) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn last_byte_index(s: str, ch: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == ch {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    let at = s.find(needle) catch {
+        std.NotFound {} => return .None,
+    }
+    .Some(at)
+}
+
+priv fn strip_cr(line: str) -> str {
+    let n = line.len()
+    if n > 0u64 && line.byte(n - 1u64) == '\r' {
+        return line[0..n - 1u64].clone()
+    }
+    line.clone()
+}
+
+priv fn split_lines(s: str) -> Vec<str> {
+    let raw = s.lines()
+    let out: Vec<str> = []
+    for line in raw {
+        out.push(strip_cr(line))
+    }
+    out
+}
+
+priv fn code_of(line: str) -> str {
+    match find_opt(line, "//") {
+        .Some(at) => line[0..at].clone(),
+        .None => line.clone(),
+    }
+}
+
+/// True when `name` appears as a whole identifier outside `//` comments.
+priv fn contains_ident(src: str, name: str) -> bool {
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            while i < n && src.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if is_alpha(b) {
+            let start = i
+            while i < n && is_ident(src.byte(i)) {
+                i += 1u64
+            }
+            if src[start..i] == name {
+                return true
+            }
+            continue
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Combo annotations: `// [COMBO] {"combo":"NAME","default":N}`
+// ---------------------------------------------------------------------------
+
+pub fn parse_combo_defaults(text: str) -> Vec<ComboValue> {
+    let out: Vec<ComboValue> = []
+    for line in split_lines(text) {
+        let at = match find_opt(line, "[COMBO]") {
+            .Some(v) => v,
+            .None => match find_opt(line, "[COMBO_OFF]") {
+                .Some(v) => v,
+                .None => continue,
+            },
+        }
+        let .Some(brace) = find_byte_from(line, at, '{') else { continue }
+        let .Some(end) = last_byte_index(line, '}') else { continue }
+        if end <= brace {
+            continue
+        }
+        let json = line[brace..end + 1u64].clone()
+        let doc = std.json.Doc.new()
+        doc.parse_into_with(json, std.json.ParseOptions { max_depth: 16u64 }) catch {
+            std.json.Bad { .. } => continue,
+        }
+        let root = doc.root()
+        if !root.is_object() {
+            continue
+        }
+        let .Some(name) = json_opt_string_field(root, "combo") else { continue }
+        if name.is_empty() {
+            continue
+        }
+        let value = json_opt_i32_field(root, "default") ?? 0i32
+        let known = false
+        for i in 0..out.len() {
+            if out[i].name == name {
+                known = true
+            }
+        }
+        if !known {
+            out.push(ComboValue { name, value: value.to_i64() })
+        }
+    }
+    out
+}
+
+priv fn combo_ci_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn combo_name_upper(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? name.clone()
+}
+
+priv fn combo_merge(a: [ComboValue], b: [ComboValue]) -> Vec<ComboValue> {
+    let out: Vec<ComboValue> = []
+    for c in a {
+        let known = false
+        for i in 0..out.len() {
+            if combo_ci_eq(out[i].name, c.name) {
+                known = true
+            }
+        }
+        if !known {
+            out.push(ComboValue { name: c.name.clone(), value: c.value })
+        }
+    }
+    for c in b {
+        let known = false
+        for i in 0..out.len() {
+            if combo_ci_eq(out[i].name, c.name) {
+                known = true
+            }
+        }
+        if !known {
+            out.push(ComboValue { name: c.name.clone(), value: c.value })
+        }
+    }
+    out
+}
+
+priv fn combo_apply(mut list: Vec<ComboValue>, overrides: [ComboValue]) {
+    for o in overrides {
+        let found = false
+        for i in 0..list.len() {
+            if combo_ci_eq(list[i].name, o.name) {
+                list[i].value = o.value
+                found = true
+            }
+        }
+        if !found {
+            list.push(ComboValue { name: combo_name_upper(o.name), value: o.value })
+        }
+    }
+}
+
+priv fn combo_get(list: [ComboValue], name: str) -> Option<i64> {
+    for c in list {
+        if combo_ci_eq(c.name, name) {
+            return .Some(c.value)
+        }
+    }
+    .None
+}
+
+priv fn clone_combos(list: [ComboValue]) -> Vec<ComboValue> {
+    let out: Vec<ComboValue> = []
+    for c in list {
+        out.push(ComboValue { name: c.name.clone(), value: c.value })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Include expansion.
+// ---------------------------------------------------------------------------
+
+priv fn find_include_file(includes: [ShaderFile], name: str) -> Option<str> {
+    for f in includes {
+        if f.name == name {
+            return .Some(f.text.clone())
+        }
+    }
+    // Include paths are written relative to the shader's own directory or its shaders root.
+    let suffix = "/${name}"
+    for f in includes {
+        if f.name.ends_with(suffix) {
+            return .Some(f.text.clone())
+        }
+    }
+    .None
+}
+
+priv fn include_name(line: str) -> str {
+    let t = line.trim()
+    let .Some(quote_at) = find_byte_from(t, 0u64, '"') else { return "" }
+    let .Some(close_at) = find_byte_from(t, quote_at + 1u64, '"') else { return "" }
+    t[quote_at + 1u64..close_at].clone()
+}
+
+priv fn expand_includes(
+    source: str, includes: [ShaderFile], mut visited: Vec<str>, depth: u64,
+) -> Result<str, ShaderError> {
+    expand_includes_limited(source, includes, mut visited, depth, MAX_EXPANDED_BYTES)
+}
+
+priv fn expand_includes_limited(
+    source: str, includes: [ShaderFile], mut visited: Vec<str>, depth: u64, cap: u64,
+) -> Result<str, ShaderError> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return .Err(.Malformed)
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(source.len() + 64u64)
+    for line in split_lines(source) {
+        let trimmed = line.trim()
+        if trimmed.starts_with("#include") {
+            let name = include_name(trimmed)
+            if name.is_empty() || visited.contains(name.clone()) {
+                continue
+            }
+            let .Some(text) = find_include_file(includes, name) else {
+                return .Err(.MissingInclude)
+            }
+            if depth + 1u64 > MAX_INCLUDE_DEPTH {
+                return .Err(.IncludeTooDeep(name))
+            }
+            visited.push(name.clone())
+            let expanded = expand_includes_limited(text, includes, mut visited, depth + 1u64, cap)?
+            out.push_bytes("// begin include ")
+            out.push_bytes(name)
+            out.push_bytes("\n")
+            out.push_bytes(expanded)
+            out.push_bytes("\n// end include\n")
+            if out.len() > cap {
+                return .Err(.Malformed)
+            }
+            continue
+        }
+        out.push_bytes(line)
+        out.push_bytes("\n")
+        if out.len() > cap {
+            return .Err(.Malformed)
+        }
+    }
+    let text = std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => return .Err(.Malformed),
+    }
+    .Ok(text)
+}
+
+priv fn strip_block_comments(src: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len())
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 1u64 < n && src.byte(i) == '/' && src.byte(i + 1u64) == '/' {
+            // A line comment wins over `/*` inside it (e.g. `//*`), so copy it whole.
+            while i < n && src.byte(i) != '\n' {
+                out.push(src.byte(i))
+                i += 1u64
+            }
+            continue
+        }
+        if i + 1u64 < n && src.byte(i) == '/' && src.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(src.byte(i) == '*' && src.byte(i + 1u64) == '/') {
+                if src.byte(i) == '\n' {
+                    out.push(10u8)
+                } else {
+                    out.push(' ')
+                }
+                i += 1u64
+            }
+            if i + 1u64 < n {
+                i += 2u64
+            } else {
+                i = n
+            }
+            continue
+        }
+        out.push(src.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Preprocessor: #define / #if / #ifdef / #elif / #else / #endif / #require
+// ---------------------------------------------------------------------------
+
+struct DefEntry {
+    name: str = ""
+    value: i64 = 0i64
+    defined: bool = false
+}
+
+struct Defs {
+    entries: Vec<DefEntry> = []
+}
+
+priv fn def_find(defs: Defs, name: str) -> Option<u64> {
+    for i in 0..defs.entries.len() {
+        let e = defs.entries[i]
+        if e.defined && e.name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn def_is_defined(defs: Defs, name: str) -> bool {
+    def_find(defs, name) is .Some(_)
+}
+
+priv fn def_value(defs: Defs, name: str) -> i64 {
+    match def_find(defs, name) {
+        .Some(i) => defs.entries[i].value,
+        .None => 0i64,
+    }
+}
+
+priv fn def_set(mut defs: Defs, name: str, value: i64) -> bool {
+    match def_find(defs, name) {
+        .Some(i) => {
+            defs.entries[i].value = value
+            true
+        },
+        .None => {
+            if defs.entries.len() >= MAX_PP_DEFINES {
+                return false
+            }
+            defs.entries.push(DefEntry { name: name.clone(), value, defined: true })
+            true
+        },
+    }
+}
+
+priv fn def_undef(mut defs: Defs, name: str) {
+    for i in 0..defs.entries.len() {
+        if defs.entries[i].name == name {
+            defs.entries[i].defined = false
+        }
+    }
+}
+
+struct ExprState {
+    s: str = ""
+    pos: u64 = 0u64
+    depth: u64 = 0u64
+    failed: bool = false
+}
+
+priv fn ex_enter(mut p: ExprState) -> bool {
+    if p.failed {
+        return false
+    }
+    if p.depth >= MAX_PP_EXPR_DEPTH {
+        p.failed = true
+        return false
+    }
+    p.depth += 1u64
+    true
+}
+
+priv fn ex_leave(mut p: ExprState) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+priv fn ex_skip_ws(mut p: ExprState) {
+    while p.pos < p.s.len() && is_ws(p.s.byte(p.pos)) {
+        p.pos += 1u64
+    }
+}
+
+priv fn ex_peek(mut p: ExprState) -> u8 {
+    ex_skip_ws(mut p)
+    if p.pos < p.s.len() {
+        return p.s.byte(p.pos)
+    }
+    0u8
+}
+
+priv fn ex_starts(mut p: ExprState, tok: str) -> bool {
+    ex_skip_ws(mut p)
+    if p.pos + tok.len() > p.s.len() {
+        return false
+    }
+    for i in 0..tok.len() {
+        if p.s.byte(p.pos + i) != tok.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ex_eval_or(mut p: ExprState, defs: Defs) -> i64 {
+    if p.failed {
+        return 0i64
+    }
+    let v = ex_eval_and(mut p, defs)
+    while ex_starts(mut p, "||") {
+        p.pos += 2u64
+        let r = ex_eval_and(mut p, defs)
+        if v != 0i64 || r != 0i64 {
+            v = 1i64
+        } else {
+            v = 0i64
+        }
+    }
+    v
+}
+
+priv fn ex_eval_and(mut p: ExprState, defs: Defs) -> i64 {
+    let v = ex_eval_bitor(mut p, defs)
+    while ex_starts(mut p, "&&") {
+        p.pos += 2u64
+        let r = ex_eval_bitor(mut p, defs)
+        if v != 0i64 && r != 0i64 {
+            v = 1i64
+        } else {
+            v = 0i64
+        }
+    }
+    v
+}
+
+priv fn ex_eval_bitor(mut p: ExprState, defs: Defs) -> i64 {
+    let v = ex_eval_bitxor(mut p, defs)
+    loop {
+        if ex_starts(mut p, "||") {
+            break
+        }
+        if ex_peek(mut p) != '|' {
+            break
+        }
+        p.pos += 1u64
+        let r = ex_eval_bitxor(mut p, defs)
+        v = v | r
+    }
+    v
+}
+
+priv fn ex_eval_bitxor(mut p: ExprState, defs: Defs) -> i64 {
+    let v = ex_eval_bitand(mut p, defs)
+    while ex_peek(mut p) == '^' {
+        p.pos += 1u64
+        let r = ex_eval_bitand(mut p, defs)
+        v = v ^ r
+    }
+    v
+}
+
+priv fn ex_eval_bitand(mut p: ExprState, defs: Defs) -> i64 {
+    let v = ex_eval_eq(mut p, defs)
+    loop {
+        if ex_starts(mut p, "&&") {
+            break
+        }
+        if ex_peek(mut p) != '&' {
+            break
+        }
+        p.pos += 1u64
+        let r = ex_eval_eq(mut p, defs)
+        v = v & r
+    }
+    v
+}
+
+priv fn ex_eval_eq(mut p: ExprState, defs: Defs) -> i64 {
+    let v = ex_eval_rel(mut p, defs)
+    loop {
+        if ex_starts(mut p, "==") {
+            p.pos += 2u64
+            let r = ex_eval_rel(mut p, defs)
+            if v == r {
+                v = 1i64
+            } else {
+                v = 0i64
+            }
+        } else if ex_starts(mut p, "!=") {
+            p.pos += 2u64
+            let r = ex_eval_rel(mut p, defs)
+            if v != r {
+                v = 1i64
+            } else {
+                v = 0i64
+            }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ex_eval_rel(mut p: ExprState, defs: Defs) -> i64 {
+    let v = ex_eval_add(mut p, defs)
+    loop {
+        if ex_starts(mut p, "<=") {
+            p.pos += 2u64
+            let r = ex_eval_add(mut p, defs)
+            if v <= r {
+                v = 1i64
+            } else {
+                v = 0i64
+            }
+        } else if ex_starts(mut p, ">=") {
+            p.pos += 2u64
+            let r = ex_eval_add(mut p, defs)
+            if v >= r {
+                v = 1i64
+            } else {
+                v = 0i64
+            }
+        } else if ex_peek(mut p) == '<' {
+            p.pos += 1u64
+            let r = ex_eval_add(mut p, defs)
+            if v < r {
+                v = 1i64
+            } else {
+                v = 0i64
+            }
+        } else if ex_peek(mut p) == '>' {
+            p.pos += 1u64
+            let r = ex_eval_add(mut p, defs)
+            if v > r {
+                v = 1i64
+            } else {
+                v = 0i64
+            }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ex_eval_add(mut p: ExprState, defs: Defs) -> i64 {
+    let v = ex_eval_mul(mut p, defs)
+    loop {
+        let c = ex_peek(mut p)
+        if c == '+' {
+            p.pos += 1u64
+            let r = ex_eval_mul(mut p, defs)
+            v = std.i64.wrapping_add(v, r)
+        } else if c == '-' {
+            p.pos += 1u64
+            let r = ex_eval_mul(mut p, defs)
+            v = std.i64.wrapping_sub(v, r)
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ex_eval_mul(mut p: ExprState, defs: Defs) -> i64 {
+    let v = ex_eval_unary(mut p, defs)
+    loop {
+        let c = ex_peek(mut p)
+        if c == '*' {
+            p.pos += 1u64
+            let r = ex_eval_unary(mut p, defs)
+            v = std.i64.wrapping_mul(v, r)
+        } else if c == '/' {
+            p.pos += 1u64
+            let r = ex_eval_unary(mut p, defs)
+            v = std.i64.checked_div(v, r) catch {
+                std.DivByZero { .. } => 0i64,
+                std.Overflow { .. } => std.i64.MIN,
+            }
+        } else if c == '%' {
+            p.pos += 1u64
+            let r = ex_eval_unary(mut p, defs)
+            v = std.i64.checked_rem(v, r) catch {
+                std.DivByZero { .. } => 0i64,
+                std.Overflow { .. } => 0i64,
+            }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ex_eval_unary(mut p: ExprState, defs: Defs) -> i64 {
+    if p.failed {
+        return 0i64
+    }
+    let c = ex_peek(mut p)
+    if c == '!' {
+        p.pos += 1u64
+        if !ex_enter(mut p) {
+            return 0i64
+        }
+        let v = ex_eval_unary(mut p, defs)
+        ex_leave(mut p)
+        if v == 0i64 {
+            return 1i64
+        }
+        return 0i64
+    }
+    if c == '~' {
+        p.pos += 1u64
+        if !ex_enter(mut p) {
+            return 0i64
+        }
+        let v = ex_eval_unary(mut p, defs)
+        ex_leave(mut p)
+        return ~v
+    }
+    if c == '-' {
+        p.pos += 1u64
+        if !ex_enter(mut p) {
+            return 0i64
+        }
+        let v = ex_eval_unary(mut p, defs)
+        ex_leave(mut p)
+        return std.i64.wrapping_neg(v)
+    }
+    if c == '+' {
+        p.pos += 1u64
+        if !ex_enter(mut p) {
+            return 0i64
+        }
+        let v = ex_eval_unary(mut p, defs)
+        ex_leave(mut p)
+        return v
+    }
+    ex_eval_primary(mut p, defs)
+}
+
+priv fn ex_eval_primary(mut p: ExprState, defs: Defs) -> i64 {
+    if p.failed {
+        return 0i64
+    }
+    let c = ex_peek(mut p)
+    if c == '(' {
+        p.pos += 1u64
+        if !ex_enter(mut p) {
+            return 0i64
+        }
+        let v = ex_eval_or(mut p, defs)
+        ex_leave(mut p)
+        if ex_peek(mut p) == ')' {
+            p.pos += 1u64
+        }
+        return v
+    }
+    if is_digit(c) {
+        let hex = c == '0' && p.pos + 1u64 < p.s.len()
+            && (p.s.byte(p.pos + 1u64) == 'x' || p.s.byte(p.pos + 1u64) == 'X')
+        if hex {
+            p.pos += 2u64
+        }
+        let digits_start = p.pos
+        while p.pos < p.s.len() {
+            let b = p.s.byte(p.pos)
+            let ok = is_digit(b) || (hex && b >= 'a' && b <= 'f')
+                || (hex && b >= 'A' && b <= 'F')
+            if !ok {
+                break
+            }
+            p.pos += 1u64
+        }
+        let text = p.s[digits_start..p.pos].clone()
+        while p.pos < p.s.len() {
+            let b = p.s.byte(p.pos)
+            if b == 'u' || b == 'U' || b == 'l' || b == 'L' {
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+        if hex {
+            if text.is_empty() {
+                p.failed = true
+                return 0i64
+            }
+            let acc: u64 = 0u64
+            for i in 0..text.len() {
+                let b = text.byte(i)
+                let d: u64 = if b >= '0' && b <= '9' {
+                    (b - '0').to_u64()
+                } else if b >= 'a' && b <= 'f' {
+                    (b - 'a').to_u64() + 10u64
+                } else {
+                    (b - 'A').to_u64() + 10u64
+                }
+                if acc > (std.u64.MAX - d) / 16u64 {
+                    p.failed = true
+                    return 0i64
+                }
+                acc = acc * 16u64 + d
+            }
+            if acc > std.i64.MAX.to_u64() {
+                p.failed = true
+                return 0i64
+            }
+            return acc.to_i64()
+        }
+        return std.num.parse_i64(text) catch {
+            std.Malformed { .. } => {
+                p.failed = true
+                return 0i64
+            },
+            std.Overflow { .. } => {
+                p.failed = true
+                return 0i64
+            },
+        }
+    }
+    if is_alpha(c) {
+        let start = p.pos
+        let n = ident_len(p.s, start)
+        p.pos = start + n
+        let ident = p.s[start..p.pos].clone()
+        if ident == "defined" {
+            let has_paren = ex_peek(mut p) == '('
+            if has_paren {
+                p.pos += 1u64
+            }
+            ex_skip_ws(mut p)
+            let s2 = p.pos
+            let n2 = ident_len(p.s, s2)
+            p.pos = s2 + n2
+            let sym = p.s[s2..p.pos].clone()
+            if has_paren && ex_peek(mut p) == ')' {
+                p.pos += 1u64
+            }
+            if def_is_defined(defs, sym) {
+                return 1i64
+            }
+            return 0i64
+        }
+        return def_value(defs, ident)
+    }
+    0i64
+}
+
+priv fn eval_pp_expr(expr: str, defs: Defs) -> Option<i64> {
+    let p = ExprState { s: expr.clone(), pos: 0u64 }
+    let v = ex_eval_or(mut p, defs)
+    if p.failed {
+        return .None
+    }
+    .Some(v)
+}
+
+@derive(Copy)
+struct PpFrame {
+    parent_active: bool = false
+    branch_taken: bool = false
+    active: bool = false
+}
+
+struct PpResult {
+    text: str = ""
+    required: Vec<str> = []
+}
+
+priv fn first_token(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() || !is_alpha(t.byte(0u64)) {
+        return ""
+    }
+    let n = ident_len(t, 0u64)
+    t[0..n].clone()
+}
+
+priv fn first_token_or_number(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() {
+        return ""
+    }
+    let b = t.byte(0u64)
+    if is_alpha(b) {
+        let n = ident_len(t, 0u64)
+        return t[0..n].clone()
+    }
+    let n = t.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = t.byte(i)
+        if is_ws(c) || c == ';' || c == '/' {
+            break
+        }
+        i += 1u64
+    }
+    t[0..i].clone()
+}
+
+priv fn preprocess(expanded: str, combos: [ComboValue]) -> Result<PpResult, ShaderError> {
+    let defs = Defs {}
+    for c in combos {
+        if !def_set(mut defs, c.name, c.value) {
+            return .Err(.Malformed)
+        }
+    }
+    let _ = def_set(mut defs, "HLSL", 1i64)
+    let _ = def_set(mut defs, "GLSL", 0i64)
+    let _ = def_set(mut defs, "HIGHPRECISION", 1i64)
+    let cleaned = strip_block_comments(expanded)
+    let out: Vec<u8> = Vec.with_capacity_u8(cleaned.len() + 64u64)
+    let stack: Vec<PpFrame> = []
+    let required: Vec<str> = []
+    for raw_line in split_lines(cleaned) {
+        let trimmed = raw_line.trim().clone()
+        if trimmed.starts_with("#") {
+            // Trailing `//` comments must not enter #if expressions (`1 // x` would divide by zero).
+            let directive = code_of(trimmed).trim().clone()
+            let rest = directive[1u64..directive.len()].trim().clone()
+            let word = first_token(rest)
+            let args = if rest.len() > word.len() {
+                rest[word.len()..rest.len()].trim().clone()
+            } else {
+                ""
+            }
+            let active = if stack.len() == 0u64 {
+                true
+            } else {
+                stack[stack.len() - 1u64].active
+            }
+            if word == "if" {
+                if !active {
+                    stack.push(PpFrame { parent_active: false, branch_taken: false, active: false })
+                    continue
+                }
+                let .Some(v) = eval_pp_expr(args, defs) else { return .Err(.Malformed) }
+                let cond = v != 0i64
+                stack.push(PpFrame { parent_active: active, branch_taken: cond, active: cond })
+                continue
+            }
+            if word == "ifdef" {
+                let sym = first_token(args)
+                let cond = active && def_is_defined(defs, sym)
+                stack.push(PpFrame { parent_active: active, branch_taken: cond, active: cond })
+                continue
+            }
+            if word == "ifndef" {
+                let sym = first_token(args)
+                let cond = active && !def_is_defined(defs, sym)
+                stack.push(PpFrame { parent_active: active, branch_taken: cond, active: cond })
+                continue
+            }
+            if word == "elif" {
+                let top = stack.pop() catch {
+                    std.NotFound {} => continue,
+                }
+                if top.parent_active && !top.branch_taken {
+                    let .Some(v) = eval_pp_expr(args, defs) else { return .Err(.Malformed) }
+                    let cond = v != 0i64
+                    top.active = cond
+                    if cond {
+                        top.branch_taken = true
+                    }
+                } else {
+                    top.active = false
+                }
+                stack.push(top)
+                continue
+            }
+            if word == "else" {
+                let top = stack.pop() catch {
+                    std.NotFound {} => continue,
+                }
+                top.active = top.parent_active && !top.branch_taken
+                if top.active {
+                    top.branch_taken = true
+                }
+                stack.push(top)
+                continue
+            }
+            if word == "endif" {
+                let _ = stack.pop() catch {
+                    std.NotFound {} => continue,
+                }
+                continue
+            }
+            if !active {
+                continue
+            }
+            if word == "define" {
+                let name = first_token(args)
+                if !name.is_empty() {
+                    let after = if args.len() > name.len() {
+                        args[name.len()..args.len()].clone()
+                    } else {
+                        ""
+                    }
+                    if !after.starts_with("(") {
+                        let tok = first_token_or_number(after)
+                        let value: i64 = if tok.is_empty() {
+                            1i64
+                        } else {
+                            std.num.parse_i64(tok) catch {
+                                std.Malformed { .. } => 1i64,
+                                std.Overflow { .. } => 1i64,
+                            }
+                        }
+                        if !def_set(mut defs, name, value) {
+                            return .Err(.Malformed)
+                        }
+                    }
+                }
+                out.push_bytes(raw_line)
+                out.push_bytes("\n")
+                continue
+            }
+            if word == "undef" {
+                let name = first_token(args)
+                if !name.is_empty() {
+                    def_undef(mut defs, name)
+                }
+                out.push_bytes(raw_line)
+                out.push_bytes("\n")
+                continue
+            }
+            if word == "require" {
+                let name = first_token(args)
+                if !name.is_empty() && !required.contains(name.clone()) {
+                    if required.len() >= MAX_PP_REQUIRED {
+                        return .Err(.Malformed)
+                    }
+                    required.push(name)
+                }
+                continue
+            }
+            // #include was expanded earlier; #region/#endregion/#version/#pragma are dropped.
+            continue
+        }
+        let active = if stack.len() == 0u64 {
+            true
+        } else {
+            stack[stack.len() - 1u64].active
+        }
+        if !active {
+            continue
+        }
+        if trimmed.starts_with("precision ") {
+            continue
+        }
+        out.push_bytes(raw_line)
+        out.push_bytes("\n")
+    }
+    let text = std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => return .Err(.Malformed),
+    }
+    // Engine-supplied modules (`#require LightingV1`) are unsupported; only report them
+    // as failures when this combo actually calls into the module.
+    for r in required {
+        if r == "LightingV1" {
+            if contains_ident(text, "PerformLighting_V1") {
+                return .Err(.UnsupportedRequire)
+            }
+        } else {
+            return .Err(.UnsupportedRequire)
+        }
+    }
+    .Ok(PpResult { text, required })
+}
+
+// ---------------------------------------------------------------------------
+// Type mapping and keyword tables.
+// ---------------------------------------------------------------------------
+
+pub fn glsl_to_hlsl_type(t: str) -> str {
+    if t == "vec2" { return "float2" }
+    if t == "vec3" { return "float3" }
+    if t == "vec4" { return "float4" }
+    if t == "ivec2" { return "int2" }
+    if t == "ivec3" { return "int3" }
+    if t == "ivec4" { return "int4" }
+    if t == "uvec2" { return "uint2" }
+    if t == "uvec3" { return "uint3" }
+    if t == "uvec4" { return "uint4" }
+    if t == "bvec2" { return "bool2" }
+    if t == "bvec3" { return "bool3" }
+    if t == "bvec4" { return "bool4" }
+    if t == "mat2" || t == "mat2x2" { return "float2x2" }
+    if t == "mat3" || t == "mat3x3" { return "float3x3" }
+    if t == "mat4" || t == "mat4x4" { return "float4x4" }
+    if t == "mat2x3" { return "float2x3" }
+    if t == "mat2x4" { return "float2x4" }
+    if t == "mat3x2" { return "float3x2" }
+    if t == "mat3x4" { return "float3x4" }
+    if t == "mat4x2" { return "float4x2" }
+    if t == "mat4x3" { return "float4x3" }
+    t.clone()
+}
+
+priv fn is_vec_type_name(t: str) -> bool {
+    if t == "vec2" || t == "vec3" || t == "vec4" { return true }
+    if t == "ivec2" || t == "ivec3" || t == "ivec4" { return true }
+    if t == "uvec2" || t == "uvec3" || t == "uvec4" { return true }
+    t == "bvec2" || t == "bvec3" || t == "bvec4"
+}
+
+priv fn is_precision_token(t: str) -> bool {
+    t == "mediump" || t == "highp" || t == "lowp"
+}
+
+priv fn strip_precision(s: str) -> str {
+    let out: str = ""
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if is_alpha(b) {
+            let start = i
+            while i < n && is_ident(s.byte(i)) {
+                i += 1u64
+            }
+            let tok = s[start..i].clone()
+            if !is_precision_token(tok) {
+                out.push(tok)
+            }
+            continue
+        }
+        out.push(s[i..i + 1u64].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_type_name(t: str) -> bool {
+    if t == "vec2" || t == "vec3" || t == "vec4" { return true }
+    if t == "ivec2" || t == "ivec3" || t == "ivec4" { return true }
+    if t == "uvec2" || t == "uvec3" || t == "uvec4" { return true }
+    if t == "bvec2" || t == "bvec3" || t == "bvec4" { return true }
+    if t == "mat2" || t == "mat3" || t == "mat4" { return true }
+    if t == "mat2x2" || t == "mat2x3" || t == "mat2x4" { return true }
+    if t == "mat3x2" || t == "mat3x3" || t == "mat3x4" { return true }
+    if t == "mat4x2" || t == "mat4x3" || t == "mat4x4" { return true }
+    false
+}
+
+priv fn is_hlsl_reserved(name: str) -> bool {
+    if name == "sample" || name == "matrix" || name == "vector" || name == "string" {
+        return true
+    }
+    if name == "pass" || name == "technique" || name == "pixelshader" || name == "vertexshader" {
+        return true
+    }
+    if name == "compile" || name == "shared" || name == "stateblock" || name == "line" {
+        return true
+    }
+    if name == "point" || name == "linear" || name == "centroid" || name == "triangle" {
+        return true
+    }
+    if name == "nointerpolation" || name == "noperspective" || name == "register" {
+        return true
+    }
+    if name == "packoffset" || name == "default" || name == "unsigned" || name == "volatile" {
+        return true
+    }
+    if name == "double" || name == "half" || name == "fixed" || name == "namespace" {
+        return true
+    }
+    if name == "template" || name == "try" || name == "catch" || name == "throw" {
+        return true
+    }
+    if name == "public" || name == "private" || name == "protected" || name == "virtual" {
+        return true
+    }
+    if name == "operator" || name == "this" || name == "using" || name == "typedef" {
+        return true
+    }
+    if name == "goto" || name == "union" || name == "enum" || name == "class" {
+        return true
+    }
+    name == "interface"
+}
+
+priv fn is_sampler_glsl_type(t: str) -> bool {
+    if t == "sampler2D" || t == "samplerCube" || t == "sampler3D" { return true }
+    t == "sampler2DBackBuffer" || t == "sampler2DComparison"
+}
+
+priv fn sampler_hlsl_type(t: str) -> str {
+    if t == "samplerCube" { return "TextureCube" }
+    if t == "sampler3D" { return "Texture3D" }
+    "Texture2D"
+}
+
+// ---------------------------------------------------------------------------
+// Declarations: uniforms, samplers, attributes, varyings, builtins.
+// ---------------------------------------------------------------------------
+
+struct Alias {
+    name: str = ""
+    target: str = ""
+}
+
+struct Decls {
+    uniforms: Vec<UniformInfo> = []
+    samplers: Vec<SamplerInfo> = []
+    attributes: Vec<SemanticField> = []
+    varyings: Vec<SemanticField> = []
+    builtins: Vec<str> = []
+    defines: Vec<str> = []
+    moved: Vec<str> = []
+    body: Vec<str> = []
+}
+
+struct SimpleDecl {
+    ty: str = ""
+    name: str = ""
+    array_suffix: str = ""
+    ok: bool = false
+}
+
+priv fn parse_simple_decl(rest: str) -> SimpleDecl {
+    let s = rest.trim()
+    if s.is_empty() || !is_alpha(s.byte(0u64)) {
+        return SimpleDecl {}
+    }
+    let tlen = ident_len(s, 0u64)
+    let ty = s[0..tlen].clone()
+    let after_ty = s[tlen..s.len()].trim()
+    if after_ty.is_empty() || !is_alpha(after_ty.byte(0u64)) {
+        return SimpleDecl {}
+    }
+    let nlen = ident_len(after_ty, 0u64)
+    let name = after_ty[0..nlen].clone()
+    let tail = after_ty[nlen..after_ty.len()].trim()
+    let tail2 = tail.clone()
+    // Stray swizzle in a varying declaration: `varying vec4 v_Size.xy;`.
+    if tail2.starts_with(".") {
+        let .Some(semi) = find_byte_from(tail2, 0u64, ';') else {
+            return SimpleDecl {}
+        }
+        tail2 = tail2[semi..tail2.len()].trim().clone()
+    }
+    let suffix = ""
+    if tail2.starts_with("[") {
+        let .Some(close) = find_byte_from(tail2, 0u64, ']') else {
+            return SimpleDecl {}
+        }
+        suffix = tail2[0..close + 1u64].clone()
+    } else if !tail2.starts_with(";") && !tail2.is_empty() {
+        return SimpleDecl {}
+    }
+    SimpleDecl { ty, name, array_suffix: suffix, ok: true }
+}
+
+struct Annotation {
+    material: str = ""
+    combo: str = ""
+    has_default: bool = false
+    default_is_text: bool = false
+    default_text: str = ""
+    default_number: f64 = 0.0f64
+}
+
+priv fn parse_annotation(line: str) -> Annotation {
+    let ann = Annotation {}
+    let .Some(comment_at) = find_opt(line, "//") else { return ann }
+    let .Some(brace) = find_byte_from(line, comment_at, '{') else { return ann }
+    let .Some(end) = last_byte_index(line, '}') else { return ann }
+    if end < brace {
+        return ann
+    }
+    let json = line[brace..end + 1u64].clone()
+    let doc = std.json.Doc.new()
+    doc.parse_into_with(json, std.json.ParseOptions { max_depth: 32u64 }) catch {
+        std.json.Bad { .. } => return ann,
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return ann
+    }
+    ann.material = json_opt_string_field(root, "material") ?? ""
+    ann.combo = json_opt_string_field(root, "combo") ?? ""
+    match root.get("default") {
+        .Some(node) => {
+            ann.has_default = true
+            if node.is_str() {
+                ann.default_is_text = true
+                ann.default_text = node.as_str() ?? ""
+            } else if node.is_number() {
+                ann.default_number = node.as_f64() ?? 0.0f64
+                ann.default_text = json_scalar(node).number_text.clone()
+            } else if node.is_bool() {
+                let b = node.as_bool() ?? false
+                ann.default_number = if b { 1.0f64 } else { 0.0f64 }
+                ann.default_text = if b { "true" } else { "false" }
+            }
+        },
+        .None => {},
+    }
+    ann
+}
+
+struct GlobalInit {
+    ty: str = ""
+    name: str = ""
+    suffix: str = ""
+    init_expr: str = ""
+    is_const: bool = false
+    ok: bool = false
+}
+
+priv fn is_value_type(t: str) -> bool {
+    if t == "float" || t == "int" || t == "uint" || t == "bool" {
+        return true
+    }
+    is_type_name(t)
+}
+
+/// Recognizes a top-level `[const] <type> <name>[N] = <expr>;` declaration.
+priv fn parse_global_init(trimmed: str) -> GlobalInit {
+    let s = trimmed.trim().clone()
+    let is_const = false
+    if s.starts_with("const ") {
+        is_const = true
+        s = s[6u64..s.len()].trim().clone()
+    }
+    if s.is_empty() || !is_alpha(s.byte(0u64)) {
+        return GlobalInit {}
+    }
+    let tlen = ident_len(s, 0u64)
+    let ty = s[0..tlen].clone()
+    if !is_value_type(ty) {
+        return GlobalInit {}
+    }
+    let after_ty = s[tlen..s.len()].trim()
+    if after_ty.is_empty() || !is_alpha(after_ty.byte(0u64)) {
+        return GlobalInit {}
+    }
+    let nlen = ident_len(after_ty, 0u64)
+    let name = after_ty[0..nlen].clone()
+    let rest = after_ty[nlen..after_ty.len()].trim().clone()
+    let suffix = ""
+    if rest.starts_with("[") {
+        let .Some(close) = find_byte_from(rest, 0u64, ']') else {
+            return GlobalInit {}
+        }
+        suffix = rest[0..close + 1u64].clone()
+        rest = rest[close + 1u64..rest.len()].trim().clone()
+    }
+    if !rest.starts_with("=") || rest.starts_with("==") {
+        return GlobalInit {}
+    }
+    let expr = rest[1u64..rest.len()].trim().clone()
+    if expr.ends_with(";") {
+        expr = expr[0..expr.len() - 1u64].trim().clone()
+    }
+    if expr.is_empty() || expr.contains(";") {
+        return GlobalInit {}
+    }
+    GlobalInit { ty, name, suffix, init_expr: expr, is_const, ok: true }
+}
+
+priv fn is_literal_expr(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if is_alpha(b) {
+            let start = i
+            while i < n && is_ident(s.byte(i)) {
+                i += 1u64
+            }
+            let tok = s[start..i].clone()
+            let ok = is_type_name(tok) || tok == "float" || tok == "int"
+                || tok == "uint" || tok == "bool" || tok == "CAST2" || tok == "CAST3"
+                || tok == "CAST4" || tok == "CAST3X3" || tok == "CASTF" || tok == "CASTI"
+                || tok == "CASTU" || tok == "true" || tok == "false"
+            if !ok {
+                return false
+            }
+            continue
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_stmt_end(code: str) -> bool {
+    let paren: i64 = 0i64
+    let i: u64 = 0u64
+    while i < code.len() {
+        let b = code.byte(i)
+        if b == '(' || b == '[' {
+            paren += 1i64
+        } else if b == ')' || b == ']' {
+            if paren > 0i64 {
+                paren -= 1i64
+            }
+        } else if b == ';' && paren == 0i64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Joins multi-line top-level global initialisers (e.g. `const mat3 m = mat3(` ... `);`)
+/// into single lines so parse_decls sees complete declarations.
+priv fn join_global_inits(text: str) -> str {
+    let lines = split_lines(text)
+    let out: Vec<u8> = Vec.with_capacity_u8(text.len() + 64u64)
+    let depth: i64 = 0i64
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line = lines[li].clone()
+        let code = code_of(line)
+        let trimmed = strip_precision(code.trim().clone())
+        let g = parse_global_init(trimmed)
+        if depth == 0i64 && g.ok && !has_stmt_end(code) {
+            let combined = code.trim().clone()
+            while !has_stmt_end(combined) && li + 1u64 < lines.len() {
+                li += 1u64
+                let nxt = lines[li].clone()
+                let ncode = code_of(nxt)
+                combined.push(" ")
+                combined.push(ncode.trim())
+            }
+            out.push_bytes(combined)
+            out.push_bytes("\n")
+            li += 1u64
+            continue
+        }
+        out.push_bytes(line)
+        out.push_bytes("\n")
+        let i: u64 = 0u64
+        while i < code.len() {
+            let b = code.byte(i)
+            if b == '{' {
+                depth += 1i64
+            } else if b == '}' {
+                if depth > 0i64 {
+                    depth -= 1i64
+                }
+            }
+            i += 1u64
+        }
+        li += 1u64
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn g_texture_slot(name: str) -> Option<u32> {
+    if !name.starts_with("g_Texture") || name.len() <= 9u64 {
+        return .None
+    }
+    let rest = name[9u64..name.len()].clone()
+    let value = 0u64
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        value = value * 10u64 + (c - '0').to_u64()
+        if value > 15u64 {
+            return .None
+        }
+    }
+    .Some(value.to_u32())
+}
+
+priv fn parse_decls(text: str) -> Decls {
+    let decls = Decls {}
+    let depth: i64 = 0i64
+    let joined = join_global_inits(text)
+    for line in split_lines(joined) {
+        let code = code_of(line)
+        let trimmed = strip_precision(code.trim().clone())
+        if depth == 0i64 {
+            if trimmed.starts_with("uniform ") {
+                let rest = trimmed[8u64..trimmed.len()].clone()
+                let sd = parse_simple_decl(rest)
+                if sd.ok {
+                    let ann = parse_annotation(line)
+                    if is_sampler_glsl_type(sd.ty) {
+                        let seq = decls.samplers.len().to_u32()
+                        let .Some(named) = g_texture_slot(sd.name) else {
+                            let slot = seq
+                            decls.samplers.push(SamplerInfo {
+                                name: sd.name
+                                hlsl_type: sampler_hlsl_type(sd.ty).clone()
+                                is_cube: sd.ty == "samplerCube"
+                                is_3d: sd.ty == "sampler3D"
+                                is_comparison: sd.ty == "sampler2DComparison"
+                                texture_slot: slot
+                                sampler_slot: slot
+                                default_texture: if ann.has_default && ann.default_is_text {
+                                    ann.default_text.clone()
+                                } else {
+                                    ""
+                                }
+                                combo: ann.combo
+                            })
+                            continue
+                        }
+                        let slot = named
+                        decls.samplers.push(SamplerInfo {
+                            name: sd.name
+                            hlsl_type: sampler_hlsl_type(sd.ty).clone()
+                            is_cube: sd.ty == "samplerCube"
+                            is_3d: sd.ty == "sampler3D"
+                            is_comparison: sd.ty == "sampler2DComparison"
+                            texture_slot: slot
+                            sampler_slot: slot
+                            default_texture: if ann.has_default && ann.default_is_text {
+                                ann.default_text.clone()
+                            } else {
+                                ""
+                            }
+                            combo: ann.combo
+                        })
+                    } else {
+                        decls.uniforms.push(UniformInfo {
+                            name: sd.name
+                            glsl_type: sd.ty.clone()
+                            hlsl_type: glsl_to_hlsl_type(sd.ty).clone()
+                            array_suffix: sd.array_suffix
+                            material: ann.material
+                            has_default: ann.has_default
+                            default_is_text: ann.default_is_text
+                            default_text: ann.default_text
+                            default_number: ann.default_number
+                        })
+                    }
+                    continue
+                }
+            } else if trimmed.starts_with("attribute ") {
+                let rest = trimmed[10u64..trimmed.len()].clone()
+                let sd = parse_simple_decl(rest)
+                if sd.ok {
+                    decls.attributes.push(SemanticField {
+                        name: sd.name
+                        hlsl_type: glsl_to_hlsl_type(sd.ty).clone()
+                        array_suffix: sd.array_suffix
+                    })
+                    continue
+                }
+            } else if trimmed.starts_with("varying ") {
+                let rest = trimmed[8u64..trimmed.len()].clone()
+                let sd = parse_simple_decl(rest)
+                if sd.ok {
+                    decls.varyings.push(SemanticField {
+                        name: sd.name
+                        hlsl_type: glsl_to_hlsl_type(sd.ty).clone()
+                        array_suffix: sd.array_suffix
+                    })
+                    continue
+                }
+            } else if (trimmed.starts_with("in ") || trimmed.starts_with("out "))
+                && trimmed.contains("gl_")
+            {
+                let rest = trimmed[3u64..trimmed.len()].clone()
+                let sd = parse_simple_decl(rest)
+                if sd.ok && sd.name.starts_with("gl_") {
+                    if !decls.builtins.contains(sd.name.clone()) {
+                        decls.builtins.push(sd.name)
+                    }
+                    continue
+                }
+            } else if trimmed.starts_with("#define") {
+                decls.defines.push(trimmed.clone())
+                continue
+            }
+        }
+        let handled_global = false
+        if depth == 0i64 {
+            let g = parse_global_init(trimmed)
+            if g.ok {
+                handled_global = true
+                if g.is_const && (is_literal_expr(g.init_expr) || g.init_expr.starts_with("{")) {
+                    decls.body.push("static const ${g.ty} ${g.name}${g.suffix} = ${g.init_expr};")
+                } else {
+                    decls.body.push("${g.ty} ${g.name}${g.suffix};")
+                    decls.moved.push("${g.name} = ${g.init_expr};")
+                }
+            }
+        }
+        if !handled_global {
+            decls.body.push(line.clone())
+        }
+        let n = code.len()
+        let i: u64 = 0u64
+        while i < n {
+            let b = code.byte(i)
+            if b == '{' {
+                depth += 1i64
+            } else if b == '}' {
+                if depth > 0i64 {
+                    depth -= 1i64
+                }
+            }
+            i += 1u64
+        }
+    }
+    decls
+}
+
+priv fn collect_aliases(defines: [str], samplers: [SamplerInfo]) -> Vec<Alias> {
+    let aliases: Vec<Alias> = []
+    for line in defines {
+        let t = line.trim()
+        if !t.starts_with("#define") {
+            continue
+        }
+        let rest = t[7u64..t.len()].trim().clone()
+        let name = first_token(rest)
+        if name.is_empty() {
+            continue
+        }
+        let after = if rest.len() > name.len() {
+            rest[name.len()..rest.len()].trim().clone()
+        } else {
+            ""
+        }
+        if after.is_empty() || after.starts_with("(") {
+            continue
+        }
+        let target = first_token_or_number(after)
+        if target.is_empty() || target == name {
+            continue
+        }
+        let is_sampler = false
+        for s in samplers {
+            if s.name == target {
+                is_sampler = true
+            }
+        }
+        if is_sampler {
+            aliases.push(Alias { name, target })
+        }
+    }
+    for _ in 0..4u64 {
+        for i in 0..aliases.len() {
+            let target = aliases[i].target.clone()
+            for j in 0..aliases.len() {
+                if aliases[j].name == target {
+                    aliases[i].target = aliases[j].target.clone()
+                }
+            }
+        }
+    }
+    aliases
+}
+
+priv fn resolve_sampler(name: str, samplers: [SamplerInfo], aliases: [Alias]) -> str {
+    for s in samplers {
+        if s.name == name {
+            return name.clone()
+        }
+    }
+    for a in aliases {
+        if a.name == name {
+            return a.target.clone()
+        }
+    }
+    name.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Rewriting to HLSL.
+// ---------------------------------------------------------------------------
+
+struct RewriteCtx {
+    is_vertex: bool = false
+    samplers: Vec<SamplerInfo> = []
+    aliases: Vec<Alias> = []
+}
+
+priv fn is_tex_call(name: str) -> bool {
+    if name == "texSample2D" || name == "texSample2DLod" || name == "texSample2DGrad" {
+        return true
+    }
+    if name == "texSample2DBias" || name == "texSample2DCompare" || name == "texSampleCube" {
+        return true
+    }
+    if name == "texSample3D" || name == "texSample2DBackBuffer" || name == "texLoad2D" {
+        return true
+    }
+    name == "texture2D" || name == "texture"
+}
+
+priv fn find_matching_paren(s: str, open: u64) -> u64 {
+    let depth: i64 = 0i64
+    let i = open
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '(' {
+            depth += 1i64
+        } else if b == ')' {
+            depth -= 1i64
+            if depth == 0i64 {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    s.len()
+}
+
+priv fn split_args(inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = inner.len()
+    let depth: i64 = 0i64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = inner.byte(i)
+        if b == '(' || b == '[' {
+            depth += 1i64
+        } else if b == ')' || b == ']' {
+            depth -= 1i64
+        } else if b == ',' && depth == 0i64 {
+            out.push(inner[start..i].trim().clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let last = inner[start..n].trim().clone()
+    if !last.is_empty() || out.len() > 0u64 {
+        out.push(last)
+    }
+    out
+}
+
+priv fn rewrite_body(src: str, ctx: RewriteCtx) -> str {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len() + 64u64)
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            while i < n && src.byte(i) != '\n' {
+                out.push(src.byte(i))
+                i += 1u64
+            }
+            continue
+        }
+        if is_alpha(b) {
+            let start = i
+            while i < n && is_ident(src.byte(i)) {
+                i += 1u64
+            }
+            let ident = src[start..i].clone()
+            let prev_dot = start > 0u64 && src.byte(start - 1u64) == '.'
+            if prev_dot {
+                out.push_bytes(ident)
+                continue
+            }
+            let k = i
+            while k < n && is_ws(src.byte(k)) {
+                k += 1u64
+            }
+            let has_paren = k < n && src.byte(k) == '('
+            if is_precision_token(ident) {
+                continue
+            }
+            if has_paren && is_vec_type_name(ident) {
+                let close = find_matching_paren(src, k)
+                if close < n {
+                    let inner = src[k + 1u64..close].clone()
+                    let args = split_args(inner)
+                    if args.len() == 1u64 {
+                        out.push_bytes("(")
+                        out.push_bytes(glsl_to_hlsl_type(ident))
+                        out.push_bytes(")(")
+                        out.push_bytes(rewrite_body(args[0].clone(), ctx))
+                        out.push_bytes(")")
+                        i = close + 1u64
+                        continue
+                    }
+                }
+            }
+            if has_paren && is_tex_call(ident) {
+                let close = find_matching_paren(src, k)
+                if close < n {
+                    let inner = src[k + 1u64..close].clone()
+                    let args = split_args(inner)
+                    let call = build_tex_call(ident, args, ctx)
+                    out.push_bytes(call)
+                    i = close + 1u64
+                    continue
+                }
+            }
+            if has_paren && ident == "atan" {
+                let close = find_matching_paren(src, k)
+                if close < n {
+                    let inner = src[k + 1u64..close].clone()
+                    let args = split_args(inner)
+                    if args.len() == 2u64 {
+                        let a0 = rewrite_body(args[0].clone(), ctx)
+                        let a1 = rewrite_body(args[1].clone(), ctx)
+                        out.push_bytes("atan2(")
+                        out.push_bytes(a0)
+                        out.push_bytes(", ")
+                        out.push_bytes(a1)
+                        out.push_bytes(")")
+                        i = close + 1u64
+                        continue
+                    }
+                }
+            }
+            if is_type_name(ident) {
+                out.push_bytes(glsl_to_hlsl_type(ident))
+                continue
+            }
+            if is_hlsl_reserved(ident) {
+                out.push_bytes("_we_")
+                out.push_bytes(ident)
+                continue
+            }
+            out.push_bytes(ident)
+            continue
+        }
+        out.push(b)
+        i += 1u64
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn build_tex_call(name: str, args: Vec<str>, ctx: RewriteCtx) -> str {
+    if args.len() == 0u64 {
+        return ""
+    }
+    let raw_tex = rewrite_body(args[0].clone(), ctx)
+    let canon = resolve_sampler(raw_tex, ctx.samplers, ctx.aliases)
+    let method = ""
+    let drop_third = false
+    let add_zero_lod = false
+    let force_level_zero = false
+    if name == "texSample2DLod" {
+        method = "SampleLevel"
+    } else if name == "texSample2DGrad" {
+        method = "SampleGrad"
+    } else if name == "texSample2DBias" {
+        method = "SampleBias"
+    } else if name == "texSample2DCompare" {
+        if ctx.is_vertex {
+            method = "SampleCmpLevelZero"
+        } else {
+            method = "SampleCmp"
+        }
+    } else if name == "texSample2DBackBuffer" {
+        if ctx.is_vertex {
+            method = "SampleLevel"
+            add_zero_lod = true
+        } else {
+            method = "Sample"
+        }
+        drop_third = true
+    } else if name == "texLoad2D" {
+        method = "SampleLevel"
+        drop_third = true
+        force_level_zero = true
+    } else {
+        if ctx.is_vertex {
+            method = "SampleLevel"
+            add_zero_lod = true
+        } else {
+            method = "Sample"
+        }
+    }
+    let out: str = ""
+    out.push(canon)
+    out.push(".")
+    out.push(method)
+    out.push("(")
+    out.push(canon)
+    out.push("_s")
+    let count = args.len()
+    if drop_third && count > 2u64 {
+        count = 2u64
+    }
+    for ai in 1..count {
+        out.push(", ")
+        out.push(rewrite_body(args[ai].clone(), ctx))
+    }
+    if add_zero_lod {
+        out.push(", 0.0")
+    }
+    if force_level_zero {
+        out.push(", 0.0")
+    }
+    out.push(")")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stage assembly.
+// ---------------------------------------------------------------------------
+
+pub fn hlsl_prelude() -> str {
+    let out: Vec<u8> = Vec.with_capacity_u8(1024u64)
+    out.push_bytes("#define CAST2(x) ((float2)(x))\n")
+    out.push_bytes("#define CAST3(x) ((float3)(x))\n")
+    out.push_bytes("#define CAST4(x) ((float4)(x))\n")
+    out.push_bytes("#define CAST3X3(x) float3x3((x)[0].xyz, (x)[1].xyz, (x)[2].xyz)\n")
+    out.push_bytes("#define CASTF(x) ((float)(x))\n")
+    out.push_bytes("#define CASTI(x) ((int)(x))\n")
+    out.push_bytes("#define CASTU(x) ((uint)(x))\n")
+    out.push_bytes("#define mix lerp\n")
+    out.push_bytes("#define fract frac\n")
+    out.push_bytes("#define inversesqrt rsqrt\n")
+    out.push_bytes("#define dFdx ddx\n")
+    out.push_bytes("#define dFdy ddy\n")
+    out.push_bytes("float mod(float x, float y) { return x - y * floor(x / y); }\n")
+    out.push_bytes("float2 mod(float2 x, float2 y) { return x - y * floor(x / y); }\n")
+    out.push_bytes("float3 mod(float3 x, float3 y) { return x - y * floor(x / y); }\n")
+    out.push_bytes("float4 mod(float4 x, float4 y) { return x - y * floor(x / y); }\n")
+    out.push_bytes("float2 mod(float2 x, float y) { return x - y * floor(x / y); }\n")
+    out.push_bytes("float3 mod(float3 x, float y) { return x - y * floor(x / y); }\n")
+    out.push_bytes("float4 mod(float4 x, float y) { return x - y * floor(x / y); }\n")
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn array_count(suffix: str, combos: [ComboValue]) -> u64 {
+    if suffix.len() < 3u64 {
+        return 1u64
+    }
+    let inner = suffix[1u64..suffix.len() - 1u64].trim().clone()
+    if inner.is_empty() {
+        return 1u64
+    }
+    let n = std.num.parse_u64(inner) catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    if n > 0u64 {
+        return n
+    }
+    match combo_get(combos, inner) {
+        .Some(v) => {
+            if v > 0i64 {
+                return v.to_u64()
+            }
+        },
+        .None => {},
+    }
+    1u64
+}
+
+priv fn attribute_semantic(name: str, counter: u64) -> str {
+    if name == "a_Position" { return "POSITION" }
+    if name == "a_TexCoord" { return "TEXCOORD0" }
+    if name == "a_Normal" { return "NORMAL" }
+    if name == "a_Color" { return "COLOR" }
+    if name == "a_BlendIndices" { return "BLENDINDICES" }
+    if name == "a_BlendWeights" { return "BLENDWEIGHT" }
+    if name == "a_Tangent4" { return "TANGENT" }
+    if name == "a_TexCoordVec4" { return "TEXCOORD1" }
+    if name == "a_TexCoordVec4C1" { return "TEXCOORD2" }
+    if name == "a_TexCoordC2" { return "TEXCOORD3" }
+    if name == "a_PositionVec4" { return "TEXCOORD4" }
+    "TEXCOORD${counter}"
+}
+
+priv fn zero_literal(hlsl_type: str) -> str {
+    if hlsl_type.starts_with("bool") {
+        return "false"
+    }
+    if hlsl_type == "int" {
+        return "0"
+    }
+    if hlsl_type == "uint" {
+        return "0u"
+    }
+    if hlsl_type.starts_with("int") || hlsl_type.starts_with("uint") {
+        return "(${hlsl_type})(0)"
+    }
+    if hlsl_type == "float" {
+        return "0.0"
+    }
+    "(${hlsl_type})(0.0)"
+}
+
+priv fn emit_field(mut out: Vec<u8>, f: SemanticField, has_semantic: bool) {
+    out.push_bytes("    ")
+    out.push_bytes(f.hlsl_type)
+    out.push_bytes(" ")
+    out.push_bytes(f.name)
+    out.push_bytes(f.array_suffix)
+    if has_semantic {
+        out.push_bytes(" : ")
+        out.push_bytes(f.semantic)
+    }
+    out.push_bytes(";\n")
+}
+
+priv fn clone_field(f: SemanticField) -> SemanticField {
+    SemanticField {
+        name: f.name.clone()
+        hlsl_type: f.hlsl_type.clone()
+        semantic: f.semantic.clone()
+        array_suffix: f.array_suffix.clone()
+    }
+}
+
+priv fn clone_fields(list: [SemanticField]) -> Vec<SemanticField> {
+    let out: Vec<SemanticField> = []
+    for f in list {
+        out.push(clone_field(f))
+    }
+    out
+}
+
+priv fn rename_main(rewritten: str, wrap: str) -> Result<str, ShaderError> {
+    let n = rewritten.len()
+    let i: u64 = 0u64
+    let void_at: u64 = n
+    let lparen: u64 = n
+    while i < n {
+        if is_alpha(rewritten.byte(i)) {
+            let start = i
+            while i < n && is_ident(rewritten.byte(i)) {
+                i += 1u64
+            }
+            if rewritten[start..i] == "void" {
+                let k = i
+                while k < n && is_ws(rewritten.byte(k)) {
+                    k += 1u64
+                }
+                if k + 4u64 <= n && rewritten[k..k + 4u64] == "main" {
+                    let after = k + 4u64
+                    if after >= n || !is_ident(rewritten.byte(after)) {
+                        let m = after
+                        while m < n && is_ws(rewritten.byte(m)) {
+                            m += 1u64
+                        }
+                        if m < n && rewritten.byte(m) == '(' {
+                            void_at = start
+                            lparen = m
+                            break
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    if void_at >= n {
+        return .Err(.Malformed)
+    }
+    let rparen = find_matching_paren(rewritten, lparen)
+    if rparen >= n {
+        return .Err(.Malformed)
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(rewritten.len() + wrap.len() + 64u64)
+    out.push_bytes(rewritten[0..void_at].clone())
+    out.push_bytes("void _we_main()")
+    out.push_bytes(rewritten[rparen + 1u64..n].clone())
+    out.push_bytes("\n")
+    out.push_bytes(wrap)
+    let text = std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => return .Err(.Malformed),
+    }
+    .Ok(text)
+}
+
+priv fn suffix_count(suffix: str) -> str {
+    if suffix.len() < 3u64 {
+        return "1"
+    }
+    suffix[1u64..suffix.len() - 1u64].trim().clone()
+}
+
+priv fn suffix_count_num(suffix: str) -> Option<u64> {
+    let inner = suffix_count(suffix)
+    let n = std.num.parse_u64(inner) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(n)
+}
+
+priv fn push_zero_global(mut out: Vec<u8>, f: SemanticField) {
+    if f.array_suffix.is_empty() {
+        out.push_bytes("    ")
+        out.push_bytes(f.name)
+        out.push_bytes(" = ")
+        out.push_bytes(zero_literal(f.hlsl_type))
+        out.push_bytes(";\n")
+        return
+    }
+    match suffix_count_num(f.array_suffix) {
+        .Some(n) => {
+            for i in 0..n {
+                out.push_bytes("    ")
+                out.push_bytes(f.name)
+                out.push_bytes("[${i}] = ")
+                out.push_bytes(zero_literal(f.hlsl_type))
+                out.push_bytes(";\n")
+            }
+        },
+        .None => {
+            out.push_bytes("    for (int _we_i = 0; _we_i < ")
+            out.push_bytes(suffix_count(f.array_suffix))
+            out.push_bytes("; _we_i++) ")
+            out.push_bytes(f.name)
+            out.push_bytes("[_we_i] = ")
+            out.push_bytes(zero_literal(f.hlsl_type))
+            out.push_bytes(";\n")
+        },
+    }
+}
+
+priv fn convert_in_expr(src_type: str, dst_type: str, expr: str) -> str {
+    if src_type == dst_type || src_type.contains("x") || dst_type.contains("x") {
+        return expr.clone()
+    }
+    let base = type_base(dst_type)
+    if base.is_empty() || type_base(src_type) != base {
+        return expr.clone()
+    }
+    let ws = type_width(src_type)
+    let wd = type_width(dst_type)
+    if wd < ws {
+        let sw = "xyzw"
+        let cut = sw[0u64..wd].clone()
+        return "${expr}.${cut}"
+    }
+    if wd > ws {
+        let zero = if base == "bool" {
+            "false"
+        } else if base == "int" {
+            "0"
+        } else if base == "uint" {
+            "0u"
+        } else {
+            "0.0"
+        }
+        let buf: Vec<u8> = Vec.with_capacity_u8(64u64)
+        buf.push_bytes(dst_type)
+        buf.push_bytes("(")
+        buf.push_bytes(expr)
+        let extra = wd - ws
+        for _ in 0..extra {
+            buf.push_bytes(", ")
+            buf.push_bytes(zero)
+        }
+        buf.push_bytes(")")
+        return std.text.from_utf8_slice(buf.view_of()) ?? expr.clone()
+    }
+    expr.clone()
+}
+
+priv fn field_type(fields: [SemanticField], name: str, fallback: str) -> str {
+    for f in fields {
+        if f.name == name {
+            return f.hlsl_type.clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn push_copy_in(mut out: Vec<u8>, f: SemanticField, src_type: str) {
+    if f.array_suffix.is_empty() {
+        out.push_bytes("    ")
+        out.push_bytes(f.name)
+        out.push_bytes(" = ")
+        out.push_bytes(convert_in_expr(src_type, f.hlsl_type, "IN.${f.name}"))
+        out.push_bytes(";\n")
+        return
+    }
+    match suffix_count_num(f.array_suffix) {
+        .Some(n) => {
+            for i in 0..n {
+                out.push_bytes("    ")
+                out.push_bytes(f.name)
+                out.push_bytes("[${i}] = ")
+                out.push_bytes(convert_in_expr(
+                    src_type, f.hlsl_type, "IN.${f.name}[${i}]"
+                ))
+                out.push_bytes(";\n")
+            }
+        },
+        .None => {
+            out.push_bytes("    for (int _we_i = 0; _we_i < ")
+            out.push_bytes(suffix_count(f.array_suffix))
+            out.push_bytes("; _we_i++) ")
+            out.push_bytes(f.name)
+            out.push_bytes("[_we_i] = ")
+            out.push_bytes(convert_in_expr(
+                src_type, f.hlsl_type, "IN.${f.name}[_we_i]"
+            ))
+            out.push_bytes(";\n")
+        },
+    }
+}
+
+priv fn push_copy_out(mut out: Vec<u8>, f: SemanticField) {
+    if f.array_suffix.is_empty() {
+        out.push_bytes("    OUT.")
+        out.push_bytes(f.name)
+        out.push_bytes(" = ")
+        out.push_bytes(f.name)
+        out.push_bytes(";\n")
+        return
+    }
+    match suffix_count_num(f.array_suffix) {
+        .Some(n) => {
+            for i in 0..n {
+                out.push_bytes("    OUT.")
+                out.push_bytes(f.name)
+                out.push_bytes("[${i}] = ")
+                out.push_bytes(f.name)
+                out.push_bytes("[${i}];\n")
+            }
+        },
+        .None => {
+            out.push_bytes("    for (int _we_i = 0; _we_i < ")
+            out.push_bytes(suffix_count(f.array_suffix))
+            out.push_bytes("; _we_i++) OUT.")
+            out.push_bytes(f.name)
+            out.push_bytes("[_we_i] = ")
+            out.push_bytes(f.name)
+            out.push_bytes("[_we_i];\n")
+        },
+    }
+}
+
+priv fn push_global_decl(mut out: Vec<u8>, f: SemanticField) {
+    out.push_bytes(f.hlsl_type)
+    out.push_bytes(" ")
+    out.push_bytes(f.name)
+    out.push_bytes(f.array_suffix)
+    out.push_bytes(";\n")
+}
+
+priv fn build_stage(
+    stage: ShaderStage,
+    move decls: Decls,
+    combos: [ComboValue],
+    move in_fields: Vec<SemanticField>,
+    move ps_fields: Vec<SemanticField>,
+    move out_fields: Vec<SemanticField>,
+    move unmatched: Vec<SemanticField>,
+) -> Result<TranslatedStage, ShaderError> {
+    let is_vertex = stage is .Vertex
+    let ctx = RewriteCtx {
+        is_vertex
+        samplers: decls.samplers.clone()
+        aliases: collect_aliases(decls.defines, decls.samplers)
+    }
+    let body_text = join_lines(decls.body)
+    let rewritten = rewrite_body(body_text, ctx)
+    let has_in = if is_vertex {
+        in_fields.len() > 0u64
+    } else {
+        ps_fields.len() > 0u64
+    }
+
+    let wrap: Vec<u8> = Vec.with_capacity_u8(2048u64)
+    if is_vertex {
+        wrap.push_bytes("VSOut main(")
+        if has_in {
+            wrap.push_bytes("VSIn IN")
+        }
+        wrap.push_bytes(") {\n    VSOut OUT;\n")
+        wrap.push_bytes("    gl_Position = float4(0.0, 0.0, 0.0, 0.0);\n")
+        for f in out_fields {
+            push_zero_global(mut wrap, clone_field(f))
+        }
+        for f in in_fields {
+            push_copy_in(mut wrap, clone_field(f), f.hlsl_type)
+        }
+        for line in decls.moved {
+            wrap.push_bytes("    ")
+            wrap.push_bytes(rewrite_body(line, ctx))
+            wrap.push_bytes("\n")
+        }
+        wrap.push_bytes("    _we_main();\n")
+        wrap.push_bytes("    OUT.gl_Position = gl_Position;\n")
+        for f in out_fields {
+            push_copy_out(mut wrap, clone_field(f))
+        }
+        wrap.push_bytes("    return OUT;\n}\n")
+    } else {
+        wrap.push_bytes("float4 main(")
+        if has_in {
+            wrap.push_bytes("PSIn IN")
+        }
+        wrap.push_bytes(") : SV_Target {\n    gl_FragColor = float4(0.0, 0.0, 0.0, 0.0);\n")
+        for f in in_fields {
+            let src = field_type(ps_fields, f.name, f.hlsl_type)
+            push_copy_in(mut wrap, clone_field(f), src)
+        }
+        for f in unmatched {
+            push_zero_global(mut wrap, clone_field(f))
+        }
+        for line in decls.moved {
+            wrap.push_bytes("    ")
+            wrap.push_bytes(rewrite_body(line, ctx))
+            wrap.push_bytes("\n")
+        }
+        wrap.push_bytes("    _we_main();\n    return gl_FragColor;\n}\n")
+    }
+    let wrap_text = std.text.from_utf8_slice(wrap.view_of()) catch {
+        std.Malformed { .. } => return .Err(.Malformed),
+    }
+    let main_text = rename_main(rewritten, wrap_text)?
+
+    let out: Vec<u8> = Vec.with_capacity_u8(main_text.len() + 4096u64)
+    out.push_bytes(hlsl_prelude())
+    for c in combos {
+        out.push_bytes("#define ")
+        out.push_bytes(c.name)
+        out.push_bytes(" ")
+        out.push_bytes("${c.value}")
+        out.push_bytes("\n")
+    }
+    for d in decls.defines {
+        out.push_bytes(rewrite_body(d, ctx))
+        out.push_bytes("\n")
+    }
+    if decls.uniforms.len() > 0u64 {
+        out.push_bytes("cbuffer _WeUniforms : register(b0) {\n")
+        for u in decls.uniforms {
+            out.push_bytes("    ")
+            if u.hlsl_type.contains("x") {
+                // HLSL rows are GLSL columns. row_major makes the cbuffer load the
+                // transpose of the column-major GLSL bytes, so mul() keeps its meaning.
+                out.push_bytes("row_major ")
+            }
+            out.push_bytes(u.hlsl_type)
+            out.push_bytes(" ")
+            out.push_bytes(u.name)
+            out.push_bytes(u.array_suffix)
+            out.push_bytes(";\n")
+        }
+        out.push_bytes("};\n")
+    }
+    for s in decls.samplers {
+        out.push_bytes(s.hlsl_type)
+        out.push_bytes(" ")
+        out.push_bytes(s.name)
+        out.push_bytes(" : register(t${s.texture_slot});\n")
+        if s.is_comparison {
+            out.push_bytes("SamplerComparisonState ")
+        } else {
+            out.push_bytes("SamplerState ")
+        }
+        out.push_bytes(s.name)
+        out.push_bytes("_s : register(s${s.sampler_slot});\n")
+    }
+    // Globals for the body. Compatibility mode lets the body write them and C-like
+    // scoping lets function parameters and locals shadow them as GLSL globals do.
+    if is_vertex {
+        for f in in_fields {
+            push_global_decl(mut out, clone_field(f))
+        }
+        out.push_bytes("float4 gl_Position;\n")
+        for f in out_fields {
+            push_global_decl(mut out, clone_field(f))
+        }
+    } else {
+        for f in in_fields {
+            push_global_decl(mut out, clone_field(f))
+        }
+        for f in unmatched {
+            push_global_decl(mut out, clone_field(f))
+        }
+        out.push_bytes("float4 gl_FragColor;\n")
+    }
+    if is_vertex {
+        if has_in {
+            out.push_bytes("struct VSIn {\n")
+            for f in in_fields {
+                emit_field(mut out, clone_field(f), true)
+            }
+            out.push_bytes("};\n")
+        }
+        out.push_bytes("struct VSOut {\n")
+        out.push_bytes("    float4 gl_Position : SV_POSITION;\n")
+        for f in out_fields {
+            emit_field(mut out, clone_field(f), true)
+        }
+        out.push_bytes("};\n")
+    } else if has_in {
+        out.push_bytes("struct PSIn {\n")
+        for f in ps_fields {
+            emit_field(mut out, clone_field(f), true)
+        }
+        out.push_bytes("};\n")
+    }
+    out.push_bytes(main_text)
+    let hlsl = std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => return .Err(.Malformed),
+    }
+    .Ok(TranslatedStage {
+        hlsl
+        uniforms: decls.uniforms
+        samplers: decls.samplers
+        inputs: in_fields
+        outputs: out_fields
+        combos: clone_combos(combos)
+    })
+}
+
+priv fn type_base(t: str) -> str {
+    if t.starts_with("float") { return "float" }
+    if t.starts_with("uint") { return "uint" }
+    if t.starts_with("int") { return "int" }
+    if t.starts_with("bool") { return "bool" }
+    ""
+}
+
+priv fn type_width(t: str) -> u64 {
+    if t.len() > 0u64 && !t.contains("x") {
+        let last = t.byte(t.len() - 1u64)
+        if last >= '2' && last <= '4' {
+            return (last - '0').to_u64()
+        }
+    }
+    1u64
+}
+
+priv fn widen_hlsl_type(a: str, b: str) -> str {
+    let base = type_base(b)
+    if base.is_empty() {
+        return b.clone()
+    }
+    if a.contains("x") || b.contains("x") {
+        return b.clone()
+    }
+    let wa = type_width(a)
+    let wb = type_width(b)
+    let w = if wa > wb { wa } else { wb }
+    if w <= 1u64 {
+        return base
+    }
+    "${base}${w}"
+}
+
+priv fn merge_builtins(from_decl: [str], scanned: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in from_decl {
+        if !out.contains(b.clone()) {
+            out.push(b.clone())
+        }
+    }
+    for b in scanned {
+        if !out.contains(b.clone()) {
+            out.push(b.clone())
+        }
+    }
+    out
+}
+
+priv fn join_lines(lines: [str]) -> str {
+    let out: Vec<u8> = Vec.with_capacity_u8(256u64)
+    for line in lines {
+        out.push_bytes(line)
+        out.push_bytes("\n")
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn collect_gl_builtins(body: str, stage: ShaderStage) -> Vec<str> {
+    let out: Vec<str> = []
+    let names: [str] = if stage is .Vertex {
+        ["gl_VertexID", "gl_InstanceID"]
+    } else {
+        ["gl_FragCoord", "gl_FrontFacing"]
+    }
+    for name in names {
+        if contains_ident(body, name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn builtin_field(name: str) -> SemanticField {
+    if name == "gl_VertexID" {
+        return SemanticField { name: name.clone(), hlsl_type: "uint", semantic: "SV_VertexID" }
+    }
+    if name == "gl_InstanceID" {
+        return SemanticField { name: name.clone(), hlsl_type: "uint", semantic: "SV_InstanceID" }
+    }
+    if name == "gl_FragCoord" {
+        return SemanticField { name: name.clone(), hlsl_type: "float4", semantic: "SV_Position" }
+    }
+    if name == "gl_FrontFacing" {
+        return SemanticField { name: name.clone(), hlsl_type: "bool", semantic: "SV_IsFrontFace" }
+    }
+    SemanticField { name: name.clone(), hlsl_type: "uint", semantic: "TEXCOORD0" }
+}
+
+priv fn find_semantic(fields: [SemanticField], name: str) -> Option<str> {
+    for f in fields {
+        if f.name == name {
+            return .Some(f.semantic.clone())
+        }
+    }
+    .None
+}
+
+priv fn semantic_array_ok(suffix: str, combos: [ComboValue]) -> bool {
+    suffix.is_empty() || array_count(suffix, combos) <= MAX_SEMANTIC_ARRAY
+}
+
+pub fn debug_preprocessed(
+    source: str, includes: [ShaderFile], overrides: [ComboValue],
+) -> Result<str, ShaderError> {
+    if source.len() > MAX_SHADER_SOURCE_BYTES {
+        return .Err(.Malformed)
+    }
+    let combos = parse_combo_defaults(source)
+    combo_apply(mut combos, overrides)
+    let visited: Vec<str> = []
+    let expanded = expand_includes(source, includes, mut visited, 0u64)?
+    let pp = preprocess(expanded, combos)?
+    .Ok(pp.text)
+}
+
+priv fn translate_stage(
+    stage: ShaderStage, source: str, includes: [ShaderFile], overrides: [ComboValue],
+) -> Result<TranslatedStage, ShaderError> {
+    if source.len() > MAX_SHADER_SOURCE_BYTES {
+        return .Err(.Malformed)
+    }
+    let combos = parse_combo_defaults(source)
+    combo_apply(mut combos, overrides)
+    let visited: Vec<str> = []
+    let expanded = expand_includes(source, includes, mut visited, 0u64)?
+    let pp = preprocess(expanded, combos)?
+    let decls = parse_decls(pp.text)
+    let body = join_lines(decls.body)
+    let gl_used = merge_builtins(decls.builtins, collect_gl_builtins(body, stage))
+    let in_fields: Vec<SemanticField> = []
+    let out_fields: Vec<SemanticField> = []
+    if stage is .Vertex {
+        let next_attr: u64 = 5u64
+        for a in decls.attributes {
+            if !semantic_array_ok(a.array_suffix, combos) {
+                return .Err(.Malformed)
+            }
+            let sem = attribute_semantic(a.name, next_attr)
+            if !is_known_attribute(a.name) {
+                next_attr += 1u64
+            }
+            in_fields.push(SemanticField {
+                name: a.name.clone()
+                hlsl_type: a.hlsl_type.clone()
+                semantic: sem.clone()
+                array_suffix: a.array_suffix.clone()
+            })
+        }
+        for b in gl_used {
+            in_fields.push(builtin_field(b))
+        }
+        let next_sem: u64 = 0u64
+        for v in decls.varyings {
+            let sem: str = ""
+            if !semantic_array_ok(v.array_suffix, combos) {
+                return .Err(.Malformed)
+            }
+            if v.name == "gl_ViewportIndex" {
+                sem = "SV_ViewportArrayIndex"
+            } else {
+                sem = "TEXCOORD${next_sem}"
+                next_sem += array_count(v.array_suffix, combos)
+                if next_sem > MAX_SEMANTIC_REGS {
+                    return .Err(.Malformed)
+                }
+            }
+            out_fields.push(SemanticField {
+                name: v.name.clone()
+                hlsl_type: v.hlsl_type.clone()
+                semantic: sem.clone()
+                array_suffix: v.array_suffix.clone()
+            })
+        }
+    } else {
+        let next_sem: u64 = 0u64
+        for v in decls.varyings {
+            if !semantic_array_ok(v.array_suffix, combos) {
+                return .Err(.Malformed)
+            }
+            let sem: str = ""
+            if v.name == "gl_ViewportIndex" {
+                sem = "SV_ViewportArrayIndex"
+            } else {
+                sem = "TEXCOORD${next_sem}"
+                next_sem += array_count(v.array_suffix, combos)
+                if next_sem > MAX_SEMANTIC_REGS {
+                    return .Err(.Malformed)
+                }
+            }
+            in_fields.push(SemanticField {
+                name: v.name.clone()
+                hlsl_type: v.hlsl_type.clone()
+                semantic: sem.clone()
+                array_suffix: v.array_suffix.clone()
+            })
+        }
+        for b in gl_used {
+            in_fields.push(builtin_field(b))
+        }
+    }
+    let ps_fields = clone_fields(in_fields)
+    build_stage(stage, decls, combos, in_fields, ps_fields, out_fields, Vec.new<SemanticField>())
+}
+
+priv fn is_known_attribute(name: str) -> bool {
+    if name == "a_Position" || name == "a_TexCoord" || name == "a_Normal" { return true }
+    if name == "a_Color" || name == "a_BlendIndices" || name == "a_BlendWeights" { return true }
+    if name == "a_Tangent4" || name == "a_TexCoordVec4" || name == "a_TexCoordVec4C1" {
+        return true
+    }
+    name == "a_TexCoordC2" || name == "a_PositionVec4"
+}
+
+pub fn translate_pair(
+    vert_source: str, frag_source: str, includes: [ShaderFile], overrides: [ComboValue],
+) -> Result<TranslatedPair, ShaderError> {
+    if vert_source.len() > MAX_SHADER_SOURCE_BYTES || frag_source.len() > MAX_SHADER_SOURCE_BYTES {
+        return .Err(.Malformed)
+    }
+    let combos = combo_merge(parse_combo_defaults(vert_source), parse_combo_defaults(frag_source))
+    combo_apply(mut combos, overrides)
+
+    let vs_visited: Vec<str> = []
+    let vs_expanded = expand_includes(vert_source, includes, mut vs_visited, 0u64)?
+    let fs_visited: Vec<str> = []
+    let fs_expanded = expand_includes(frag_source, includes, mut fs_visited, 0u64)?
+    let vs_pp = preprocess(vs_expanded, combos)?
+    let fs_pp = preprocess(fs_expanded, combos)?
+    let vs_decls = parse_decls(vs_pp.text)
+    let fs_decls = parse_decls(fs_pp.text)
+
+    let vs_body = join_lines(vs_decls.body)
+    let fs_body = join_lines(fs_decls.body)
+    let vs_gl = merge_builtins(vs_decls.builtins, collect_gl_builtins(vs_body, .Vertex))
+    let fs_gl = merge_builtins(fs_decls.builtins, collect_gl_builtins(fs_body, .Fragment))
+
+    // VS input: attributes and builtins.
+    let vs_in: Vec<SemanticField> = []
+    let next_attr: u64 = 5u64
+    for a in vs_decls.attributes {
+        if !semantic_array_ok(a.array_suffix, combos) {
+            return .Err(.Malformed)
+        }
+        let sem = attribute_semantic(a.name, next_attr)
+        if !is_known_attribute(a.name) {
+            next_attr += 1u64
+        }
+        vs_in.push(SemanticField {
+            name: a.name.clone()
+            hlsl_type: a.hlsl_type.clone()
+            semantic: sem.clone()
+            array_suffix: a.array_suffix.clone()
+        })
+    }
+    for b in vs_gl {
+        vs_in.push(builtin_field(b))
+    }
+
+    // VS outputs and semantics, shared by name with the FS inputs.
+    let vs_out: Vec<SemanticField> = []
+    let next_sem: u64 = 0u64
+    for v in vs_decls.varyings {
+        if !semantic_array_ok(v.array_suffix, combos) {
+            return .Err(.Malformed)
+        }
+        let sem: str = ""
+        if v.name == "gl_ViewportIndex" {
+            sem = "SV_ViewportArrayIndex"
+        } else {
+            sem = "TEXCOORD${next_sem}"
+            next_sem += array_count(v.array_suffix, combos)
+            if next_sem > MAX_SEMANTIC_REGS {
+                return .Err(.Malformed)
+            }
+        }
+        vs_out.push(SemanticField {
+            name: v.name.clone()
+            hlsl_type: v.hlsl_type.clone()
+            semantic: sem.clone()
+            array_suffix: v.array_suffix.clone()
+        })
+    }
+
+    // FS input: matched varyings take the VS semantic and the wider type; unmatched
+    // fragment varyings become zero-initialised globals.
+    let fs_in: Vec<SemanticField> = []
+    let fs_unmatched: Vec<SemanticField> = []
+    for v in fs_decls.varyings {
+        if !semantic_array_ok(v.array_suffix, combos) {
+            return .Err(.Malformed)
+        }
+        match find_field_opt(vs_out, v.name) {
+            .Some(vf) => {
+                fs_in.push(SemanticField {
+                    name: v.name.clone()
+                    hlsl_type: widen_hlsl_type(vf.hlsl_type, v.hlsl_type)
+                    semantic: vf.semantic.clone()
+                    array_suffix: v.array_suffix.clone()
+                })
+            },
+            .None => {
+                fs_unmatched.push(SemanticField {
+                    name: v.name.clone()
+                    hlsl_type: v.hlsl_type.clone()
+                    semantic: ""
+                    array_suffix: v.array_suffix.clone()
+                })
+            },
+        }
+    }
+    for b in fs_gl {
+        fs_in.push(builtin_field(b))
+    }
+
+    // Fragment input struct mirrors the vertex output signature: SV_Position first, then
+    // every vertex varying in output order with its vertex type, then other fragment
+    // builtins. D3D11 links stages by hardware register, not by semantic name, so a
+    // dropped or reordered field shifts later inputs and they read as zero.
+    let ps_fields: Vec<SemanticField> = []
+    if fs_in.len() > 0u64 {
+        if fs_gl.contains("gl_FragCoord") {
+            ps_fields.push(builtin_field("gl_FragCoord"))
+        } else {
+            ps_fields.push(SemanticField {
+                name: "_we_position"
+                hlsl_type: "float4"
+                semantic: "SV_Position"
+                array_suffix: ""
+            })
+        }
+        for f in vs_out {
+            ps_fields.push(clone_field(f))
+        }
+        for b in fs_gl {
+            if b != "gl_FragCoord" {
+                ps_fields.push(builtin_field(b))
+            }
+        }
+    }
+
+    let vert = build_stage(
+        .Vertex, vs_decls, combos, vs_in, Vec.new<SemanticField>(), vs_out, Vec.new<SemanticField>()
+    )?
+    let frag = build_stage(.Fragment, fs_decls, combos, fs_in, ps_fields, Vec.new<SemanticField>(), fs_unmatched)?
+    .Ok(TranslatedPair { vert, frag, combos: clone_combos(combos) })
+}
+
+priv fn find_field_opt(fields: [SemanticField], name: str) -> Option<SemanticField> {
+    for f in fields {
+        if f.name == name {
+            return .Some(clone_field(f))
+        }
+    }
+    .None
+}

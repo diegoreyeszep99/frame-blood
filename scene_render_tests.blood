@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Offscreen scene render check with the real files. Set FRAME_BLOOD_TEST_SCENE to a
+// scene folder (and optionally FRAME_BLOOD_TEST_SCENE_PNG to a reference picture); the
+// test is skipped (passes) when the variable is absent.
+
+namespace frame_blood
+
+priv fn render_diff(a: [u8], b: [u8]) -> (u64, u64, f64) {
+    let n = std.num.min(a.len(), b.len())
+    let changed: u64 = 0u64
+    let maxd: u64 = 0u64
+    let sum: u64 = 0u64
+    for i in 0..n {
+        let d = if a[i] >= b[i] { (a[i] - b[i]).to_u64() } else { (b[i] - a[i]).to_u64() }
+        if d > 2u64 {
+            changed += 1u64
+        }
+        if d > maxd {
+            maxd = d
+        }
+        sum += d
+    }
+    let mean = if n == 0u64 { 0.0f64 } else { sum.to_f64() / n.to_f64() }
+    (changed, maxd, mean)
+}
+
+test "scene renderer draws frames at two times that differ and match a reference picture" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Desktop, std.sys.Random.Fixed } {
+        let folder = std.sys.Env.var("FRAME_BLOOD_TEST_SCENE")
+        if folder is .Some(dir) {
+            let assets = match find_we_assets() {
+                .Ok(a) => a,
+                .Err(msg) => {
+                    dbg(msg)
+                    assert false
+                    "".clone()
+                },
+            }
+            let key = std.crypto.SipKey.random() catch {
+                std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16]),
+            }
+            let plan = match load_scene_plan(dir, assets, key) {
+                .Ok(p) => p,
+                .Err(msg) => {
+                    dbg(msg)
+                    assert false
+                    ScenePlan {}
+                },
+            }
+            for note in plan.notes {
+                dbg("scene_note ${note.text}")
+            }
+            dbg("scene_partial ${partial_note_count(plan.notes)}")
+            let w = plan.width
+            let h = plan.height
+            let bytes = match encode_plan(plan) {
+                .Ok(b) => b,
+                .Err(msg) => {
+                    dbg(msg)
+                    assert false
+                    Vec.new<u8>()
+                },
+            }
+            let n = w.to_u64() * h.to_u64() * 4u64
+            let px0: Vec<u8> = std.Vec.filled(n, 0u8)
+            let px1: Vec<u8> = std.Vec.filled(n, 0u8)
+            let err: Vec<u8> = std.Vec.filled(512, 0)
+            let rc0 = Desktop.scene_render_offscreen(
+                bytes.view_of(), 0.0f32.to_bits(), 0u32, mut px0.view_of_mut(), mut err.view_of_mut())
+            if rc0 != 0 {
+                dbg("render0: ${c_message(err.view_of())}")
+                assert false
+            }
+            let rc1 = Desktop.scene_render_offscreen(
+                bytes.view_of(), 1.0f32.to_bits(), 0u32, mut px1.view_of_mut(), mut err.view_of_mut())
+            if rc1 != 0 {
+                dbg("render1: ${c_message(err.view_of())}")
+                assert false
+            }
+            let (changed, maxd, mean) = render_diff(px0.view_of(), px1.view_of())
+            dbg("scene_times changed=${changed} max=${maxd} mean=${std.text.show(mean)}")
+            assert changed > 100u64
+            assert maxd > 0u64
+            let reference = std.sys.Env.var("FRAME_BLOOD_TEST_SCENE_PNG")
+            if reference is .Some(ref_path) {
+                let ref_raw = std.sys.Fs.read(ref_path)?
+                let ref = decode_image(ref_raw) catch {
+                    err => {
+                        let _ = err
+                        assert false
+                        image.Image { w: 0u32, h: 0u32, pixels: Vec.new<u8>() }
+                    },
+                }
+                assert ref.w == w && ref.h == h
+                let (rc, rm, rmean) = render_diff(px1.view_of(), ref.pixels.view_of())
+                dbg("scene_ref changed=${rc} max=${rm} mean=${std.text.show(rmean)}")
+                assert rmean < 2.0f64
+                assert rc < n / 10u64
+            }
+        } else {
+            assert folder is .None
+        }
+    }
+}

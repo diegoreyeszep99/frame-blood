@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Scene plan format: limits, plan structs, validation and binary encoding.
+namespace frame_blood
+
+
+// Plan limits shared with scene_render.c; keep both sides in sync when changing one.
+// Uniform and texture names are identifiers of 1..=64 ASCII characters here; the encoder
+// writes the name length and scene_render.c stores up to 95 (SCENE_MAX_NAME - 1).
+// Shader text limits live in shader.blood (MAX_SHADER_SOURCE_BYTES = 256 KiB source,
+// MAX_EXPANDED_BYTES = 1 MiB after includes); MAX_SHADER_BYTES bounds translated HLSL.
+pub const PLAN_VERSION: u32 = 3u32
+
+pub const MAX_PLAN_PASSES: u64 = 256u64
+
+pub const MAX_PLAN_COMMANDS: u64 = 1024u64
+
+pub const MAX_PLAN_TARGETS: u64 = 48u64
+
+pub const MAX_PLAN_TEXTURES: u64 = 512u64
+
+pub const MAX_PLAN_SPRITE_FRAMES: u64 = 16384u64
+
+pub const MAX_PLAN_LAYERS: u64 = 128u64
+
+pub const MAX_RT_SIDE: u32 = 4096u32
+
+pub const MAX_PLAN_TARGET_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+pub const MAX_PASS_UNIFORMS: u64 = 128u64
+
+pub const MAX_PASS_TEXTURES: u64 = 16u64
+
+pub const MAX_SHADER_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+pub const MAX_SCENE_FILE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Largest scene package in the user's 168-scene folder is 755,298,580 bytes;
+/// allow 1 GiB (1,073,741,824 bytes), about 1.42x that, before reading the file whole.
+pub const MAX_PKG_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+
+pub fn pkg_size_allowed(size: u64) -> bool {
+    size <= MAX_PKG_BYTES
+}
+
+pub const MAX_PLAN_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+pub const MAX_PLAN_TEX_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+pub const MAX_INCLUDE_FILES: u64 = 512u64
+
+/// Total header text collected from the package and the stock assets. The stock
+/// assets hold 23 headers (about 98 KB); 1 MiB leaves about ten times headroom.
+pub const MAX_INCLUDE_BYTES: u64 = 1024u64 * 1024u64
+
+
+/// Effect caps chosen from the largest real effects in the 168-scene folder
+/// (16 passes, 8 FBOs, 3 binds per pass), with roughly 2x margin.
+pub const MAX_EFFECT_PASSES: u64 = 32u64
+
+pub const MAX_EFFECT_FBOS: u64 = 16u64
+
+pub const MAX_EFFECT_BINDS: u64 = 8u64
+
+pub struct UniformAssign {
+    pub name: str = ""
+    pub material: str = ""
+    pub kind: u32 = 0u32
+    pub vals: [f32; 16] = [0.0f32; 16]
+}
+
+
+/// A bound pass texture: a shared static texture (kind 0), a render target (kind 1)
+/// or the 1x1 white fallback (kind 2). `slot` is the shader texture/sampler slot and
+/// `sampler` selects wrap/clamp and linear/nearest (0 wrap linear, 1 clamp linear,
+/// 2 wrap nearest, 3 clamp nearest).
+pub struct TexBinding {
+    pub name: str = ""
+    pub kind: u32 = 0u32
+    pub index: u32 = 0u32
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub slot: u32 = 0u32
+    pub sampler: u32 = 1u32
+}
+
+pub struct ScenePass {
+    pub vs: str = ""
+    pub ps: str = ""
+    pub uniforms: Vec<UniformAssign> = []
+    pub textures: Vec<TexBinding> = []
+    pub group: u32 = 0u32
+}
+
+
+/// One frame of an animated (TEXS) texture, in page pixels and seconds.
+@derive(Copy)
+pub struct SpriteFrame {
+    pub frame_time: f32 = 0.0f32
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub width: f32 = 0.0f32
+    pub width_y: f32 = 0.0f32
+    pub height_x: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+}
+
+pub struct PlanTexture {
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub rgba: Vec<u8> = []
+    /// `.tex` header flags; bit 0x1 = nearest, bit 0x2 = clamp UVs.
+    pub flags: u32 = 0u32
+    /// Animated texture frames; empty for a normal still image.
+    pub frames: Vec<SpriteFrame> = []
+}
+
+
+/// One effect instance in the render graph. Group 0 is the base layer image/composites
+/// and cannot be skipped; group N maps its input target to its output target so a
+/// failed effect shader can be skipped with a copy.
+@derive(Copy)
+pub struct PlanGroup {
+    pub input: u32 = 0u32
+    pub output: u32 = 0u32
+}
+
+
+@derive(Copy)
+pub struct PlanTarget {
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    /// 0 = rgba8888 / rgba_backbuffer, 1 = rg88 (two channels).
+    pub format: u32 = 0u32
+}
+
+
+/// A render command: 0 draws a pass into a target, 1 copies one target to another,
+/// 2 composites a target onto another with a transform, tint and blend state.
+pub struct PlanCommand {
+    pub kind: u32 = 0u32
+    pub pass: u32 = 0u32
+    pub target: u32 = 0u32
+    pub source: u32 = 0u32
+    pub group: u32 = 0u32
+    pub mx: f32 = 1.0f32
+    pub my: f32 = 0.0f32
+    pub nx: f32 = 0.0f32
+    pub ny: f32 = 1.0f32
+    pub tx: f32 = 0.0f32
+    pub ty: f32 = 0.0f32
+    pub tint: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub alpha: f32 = 1.0f32
+    pub blend: u32 = 0u32
+    pub premul: u32 = 0u32
+}
+
+
+/// One thing the planner skipped or drew only approximately. Informational notes
+/// (for example an ignored camera object) do not count towards the partial line.
+pub struct SceneNote {
+    pub text: str = ""
+    pub partial: bool = true
+}
+
+pub struct ScenePlan {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub clear: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub targets: Vec<PlanTarget> = []
+    pub textures: Vec<PlanTexture> = []
+    pub passes: Vec<ScenePass> = []
+    pub commands: Vec<PlanCommand> = []
+    pub groups: Vec<PlanGroup> = []
+    pub notes: Vec<SceneNote> = []
+}
+
+pub fn partial_note_count(notes: [SceneNote]) -> u64 {
+    let n = 0u64
+    for note in notes {
+        if note.partial {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn note_partial(mut notes: Vec<SceneNote>, text: str) {
+    notes.push(SceneNote { text: text.clone(), partial: true })
+}
+
+priv fn note_info(mut notes: Vec<SceneNote>, text: str) {
+    notes.push(SceneNote { text: text.clone(), partial: false })
+}
+
+
+// ---------------------------------------------------------------------------
+// Uniform helpers (pure)
+// ---------------------------------------------------------------------------
+pub fn kind_of_type(t: str) -> u32 {
+    if t == "float" { return 0u32 }
+    if t == "float2" { return 1u32 }
+    if t == "float3" { return 2u32 }
+    if t == "float4" { return 3u32 }
+    if t == "float4x4" { return 4u32 }
+    if t == "float3x3" { return 5u32 }
+    if t == "int" || t == "uint" { return 6u32 }
+    0u32
+}
+
+pub fn kind_float_count(kind: u32) -> u64 {
+    if kind == 1u32 { return 2u64 }
+    if kind == 2u32 { return 3u64 }
+    if kind == 3u32 { return 4u64 }
+    if kind == 4u32 { return 16u64 }
+    if kind == 5u32 { return 9u64 }
+    1u64
+}
+
+priv fn parse_floats(text: str) -> Vec<f32> {
+    let cleaned = text.replace(",", " ").replace(";", " ")
+    let out: Vec<f32> = []
+    for tok in cleaned.split_whitespace() {
+        let v = std.num.parse_f32(tok) catch {
+            std.Malformed { .. } => continue,
+        }
+        out.push(if std.f32.is_finite(v) { v } else { 0.0f32 })
+    }
+    out
+}
+
+priv fn finite_ok(v: f32) -> bool {
+    std.f32.is_finite(v)
+}
+
+priv fn validate_plan(plan: ScenePlan) -> Result<(), str> {
+    if plan.targets.len() == 0u64 || plan.targets.len() > MAX_PLAN_TARGETS {
+        return .Err("scene has an invalid target count")
+    }
+    if !dimensions_ok(plan.width, plan.height) || plan.width > MAX_RT_SIDE || plan.height > MAX_RT_SIDE {
+        return .Err("scene has invalid dimensions")
+    }
+    if !finite_ok(plan.clear[0]) || !finite_ok(plan.clear[1]) || !finite_ok(plan.clear[2]) || !finite_ok(plan.clear[3]) {
+        return .Err("scene clear colour is not finite")
+    }
+    let t0 = plan.targets[0]
+    if t0.w != plan.width || t0.h != plan.height {
+        return .Err("scene target size differs from the scene canvas")
+    }
+    let target_total: u64 = 0u64
+    for t in plan.targets {
+        if t.format > 1u32 || t.w == 0u32 || t.h == 0u32 || t.w > MAX_RT_SIDE || t.h > MAX_RT_SIDE
+            || !dimensions_ok(t.w, t.h)
+        {
+            return .Err("scene has an invalid render target")
+        }
+        let b = target_bytes(t.w, t.h, t.format)
+        if target_total > MAX_PLAN_TARGET_BYTES || b > MAX_PLAN_TARGET_BYTES - target_total {
+            return .Err("scene render targets exceed the memory limit")
+        }
+        target_total += b
+    }
+    if plan.textures.len() > MAX_PLAN_TEXTURES {
+        return .Err("scene has too many textures")
+    }
+    let tex_total: u64 = 0u64
+    let sprite_total: u64 = 0u64
+    for t in plan.textures {
+        if !dimensions_ok(t.w, t.h) {
+            return .Err("scene texture has invalid dimensions")
+        }
+        let need = t.w.to_u64() * t.h.to_u64() * 4u64
+        if t.rgba.len() != need {
+            return .Err("scene texture pixel data has the wrong size")
+        }
+        if tex_total > MAX_PLAN_TEX_BYTES || need > MAX_PLAN_TEX_BYTES - tex_total {
+            return .Err("scene textures exceed the memory limit")
+        }
+        tex_total += need
+        sprite_total += t.frames.len()
+        if sprite_total > MAX_PLAN_SPRITE_FRAMES {
+            return .Err("scene sprite sheets have too many frames")
+        }
+        for f in t.frames {
+            if !finite_ok(f.frame_time) || f.frame_time < 0.0f32 || !finite_ok(f.x) || !finite_ok(f.y)
+                || !finite_ok(f.width) || !finite_ok(f.width_y) || !finite_ok(f.height_x) || !finite_ok(f.height)
+            {
+                return .Err("scene sprite sheet has invalid frame values")
+            }
+        }
+    }
+    if plan.passes.len() == 0u64 || plan.passes.len() > MAX_PLAN_PASSES {
+        return .Err("scene has an invalid pass count")
+    }
+    if plan.commands.len() == 0u64 || plan.commands.len() > MAX_PLAN_COMMANDS {
+        return .Err("scene has an invalid command count")
+    }
+    let group_count = if plan.groups.len() == 0u64 { 1u64 } else { plan.groups.len() }
+    for gi in 0..plan.groups.len() {
+        let g = plan.groups[gi]
+        if g.input.to_u64() >= plan.targets.len() || g.output.to_u64() >= plan.targets.len() {
+            return .Err("scene effect group target is out of range")
+        }
+    }
+    for p in plan.passes {
+        if p.vs.len() == 0u64 || p.vs.len() > MAX_SHADER_BYTES {
+            return .Err("scene shader text is empty or too large")
+        }
+        if p.ps.len() == 0u64 || p.ps.len() > MAX_SHADER_BYTES {
+            return .Err("scene shader text is empty or too large")
+        }
+        if p.uniforms.len() > MAX_PASS_UNIFORMS {
+            return .Err("scene pass has too many uniforms")
+        }
+        if p.textures.len() > MAX_PASS_TEXTURES {
+            return .Err("scene pass has too many textures")
+        }
+        if p.group.to_u64() >= group_count {
+            return .Err("scene pass group is out of range")
+        }
+        for u in p.uniforms {
+            if !identifier_ok(u.name) {
+                return .Err("scene pass has an invalid uniform name")
+            }
+            if u.kind > 6u32 {
+                return .Err("scene pass has an invalid uniform type")
+            }
+            for k in 0..16u64 {
+                if !finite_ok(u.vals[k]) {
+                    return .Err("scene pass uniform value is not finite")
+                }
+            }
+        }
+        for t in p.textures {
+            if !identifier_ok(t.name) {
+                return .Err("scene pass has an invalid texture name")
+            }
+            if t.kind > 2u32 {
+                return .Err("scene pass has an invalid texture source")
+            }
+            if t.kind == 0u32 {
+                if t.index.to_u64() >= plan.textures.len() {
+                    return .Err("scene pass texture index is out of range")
+                }
+                let st = plan.textures[t.index.to_u64()]
+                if t.w != st.w || t.h != st.h {
+                    return .Err("scene pass texture dimensions do not match")
+                }
+            }
+            if t.kind == 1u32 {
+                if t.index.to_u64() >= plan.targets.len() {
+                    return .Err("scene pass target index is out of range")
+                }
+                let tt = plan.targets[t.index.to_u64()]
+                if t.w != tt.w || t.h != tt.h {
+                    return .Err("scene pass target dimensions do not match")
+                }
+            }
+            if t.kind == 2u32 && (t.w != 1u32 || t.h != 1u32 || t.index != 0u32) {
+                return .Err("scene fallback texture has invalid dimensions")
+            }
+            if t.slot > 15u32 || t.sampler > 3u32 {
+                return .Err("scene pass texture sampler is invalid")
+            }
+        }
+    }
+    for c in plan.commands {
+        if c.kind > 3u32 {
+            return .Err("scene command has an invalid kind")
+        }
+        if c.kind == 0u32 {
+            if c.pass.to_u64() >= plan.passes.len() || c.target.to_u64() >= plan.targets.len()
+                || c.group.to_u64() >= group_count
+            {
+                return .Err("scene draw command is out of range")
+            }
+            let dp = plan.passes[c.pass.to_u64()]
+            for tb in dp.textures {
+                if tb.kind == 1u32 && tb.index == c.target {
+                    return .Err("scene pass reads the target it writes")
+                }
+            }
+        } else if c.kind == 1u32 || c.kind == 3u32 {
+            if c.source.to_u64() >= plan.targets.len() || c.target.to_u64() >= plan.targets.len()
+                || c.source == c.target || c.group.to_u64() >= group_count
+            {
+                return .Err("scene copy command is out of range")
+            }
+            let ts = plan.targets[c.source.to_u64()]
+            let td = plan.targets[c.target.to_u64()]
+            if ts.w != td.w || ts.h != td.h || ts.format != td.format {
+                return .Err("scene copy command targets do not match")
+            }
+        } else {
+            if c.source.to_u64() >= plan.targets.len() || c.target.to_u64() >= plan.targets.len() || c.source == c.target {
+                return .Err("scene composite command is out of range")
+            }
+            if !finite_ok(c.mx) || !finite_ok(c.my) || !finite_ok(c.nx) || !finite_ok(c.ny)
+                || !finite_ok(c.tx) || !finite_ok(c.ty)
+            {
+                return .Err("scene composite matrix is not finite")
+            }
+            if !finite_ok(c.tint[0]) || !finite_ok(c.tint[1]) || !finite_ok(c.tint[2]) || !finite_ok(c.alpha) {
+                return .Err("scene composite tint is not finite")
+            }
+            if c.blend > 6u32 || c.premul > 2u32 {
+                return .Err("scene composite has an invalid blend state")
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn encode_plan(plan: ScenePlan) -> Result<Vec<u8>, str> {
+    match validate_plan(plan) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    let group_count = if plan.groups.len() == 0u64 { 1u64 } else { plan.groups.len() }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(PLAN_VERSION)
+    b.push_u32_le(plan.width)
+    b.push_u32_le(plan.height)
+    for i in 0..4u64 {
+        b.push_u32_le(plan.clear[i].to_bits())
+    }
+    b.push_u32_le(plan.targets.len().to_u32())
+    for t in plan.targets {
+        b.push_u32_le(t.w)
+        b.push_u32_le(t.h)
+        b.push_u32_le(t.format)
+    }
+    b.push_u32_le(plan.textures.len().to_u32())
+    for t in plan.textures {
+        b.push_u32_le(t.w)
+        b.push_u32_le(t.h)
+        b.push_u32_le(t.rgba.len().to_u32())
+        b.push_bytes(t.rgba.view_of())
+        b.push_u32_le(t.flags)
+        b.push_u32_le(t.frames.len().to_u32())
+        for f in t.frames {
+            b.push_u32_le(f.frame_time.to_bits())
+            b.push_u32_le(f.x.to_bits())
+            b.push_u32_le(f.y.to_bits())
+            b.push_u32_le(f.width.to_bits())
+            b.push_u32_le(f.width_y.to_bits())
+            b.push_u32_le(f.height_x.to_bits())
+            b.push_u32_le(f.height.to_bits())
+        }
+    }
+    b.push_u32_le(plan.passes.len().to_u32())
+    for p in plan.passes {
+        b.push_u32_le(p.vs.len().to_u32())
+        b.push_str(p.vs)
+        b.push_u32_le(p.ps.len().to_u32())
+        b.push_str(p.ps)
+        b.push_u32_le(p.group)
+        b.push_u32_le(p.uniforms.len().to_u32())
+        for u in p.uniforms {
+            b.push_u32_le(u.name.len().to_u32())
+            b.push_str(u.name)
+            b.push_u32_le(u.kind)
+            for k in 0..16u64 {
+                b.push_u32_le(u.vals[k].to_bits())
+            }
+        }
+        b.push_u32_le(p.textures.len().to_u32())
+        for t in p.textures {
+            b.push_u32_le(t.name.len().to_u32())
+            b.push_str(t.name)
+            b.push_u32_le(t.kind)
+            b.push_u32_le(t.index)
+            b.push_u32_le(t.w)
+            b.push_u32_le(t.h)
+            b.push_u32_le(t.slot)
+            b.push_u32_le(t.sampler)
+        }
+    }
+    b.push_u32_le(plan.commands.len().to_u32())
+    for c in plan.commands {
+        b.push_u32_le(c.kind)
+        if c.kind == 0u32 {
+            b.push_u32_le(c.pass)
+            b.push_u32_le(c.target)
+            b.push_u32_le(c.group)
+        } else if c.kind == 1u32 || c.kind == 3u32 {
+            b.push_u32_le(c.source)
+            b.push_u32_le(c.target)
+            b.push_u32_le(c.group)
+        } else {
+            b.push_u32_le(c.source)
+            b.push_u32_le(c.target)
+            b.push_u32_le(c.mx.to_bits())
+            b.push_u32_le(c.my.to_bits())
+            b.push_u32_le(c.nx.to_bits())
+            b.push_u32_le(c.ny.to_bits())
+            b.push_u32_le(c.tx.to_bits())
+            b.push_u32_le(c.ty.to_bits())
+            b.push_u32_le(c.tint[0].to_bits())
+            b.push_u32_le(c.tint[1].to_bits())
+            b.push_u32_le(c.tint[2].to_bits())
+            b.push_u32_le(c.alpha.to_bits())
+            b.push_u32_le(c.blend)
+            b.push_u32_le(c.premul)
+        }
+    }
+    b.push_u32_le(group_count.to_u32())
+    for gi in 0..group_count {
+        if plan.groups.len() == 0u64 {
+            b.push_u32_le(0u32)
+            b.push_u32_le(0u32)
+        } else {
+            let g = plan.groups[gi]
+            b.push_u32_le(g.input)
+            b.push_u32_le(g.output)
+        }
+    }
+    if b.len() > MAX_PLAN_BYTES {
+        return .Err("scene plan is too large")
+    }
+    .Ok(b.into_vec())
+}
+
+priv fn identifier_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+
+// ---------------------------------------------------------------------------
+// Target sizing and memory limits (pure)
+// ---------------------------------------------------------------------------
+pub fn target_format_bytes(format: u32) -> u64 {
+    if format == 1u32 { 2u64 } else { 4u64 }
+}
+
+pub fn target_bytes(w: u32, h: u32, format: u32) -> u64 {
+    w.to_u64() * h.to_u64() * target_format_bytes(format)
+}

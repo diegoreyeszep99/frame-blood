@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace frame_blood
+
+priv fn ms_args_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "scene child arguments use the scene command with monitor and pause options" {
+    let plain = scene_child_args("C:\\scenes\\100", [1u32, 2u32], true, 77u64)
+    assert ms_args_eq(plain.view_of(), ["scene", "C:\\scenes\\100", "--monitor", "1,2", "--manager-hwnd", "77"])
+    let no_pause = scene_child_args("C:\\scenes\\100", [2u32], false, 9u64)
+    assert ms_args_eq(no_pause.view_of(), ["scene", "C:\\scenes\\100", "--monitor", "2", "--no-pause", "--manager-hwnd", "9"])
+    // No volume option: scenes have no sound setting.
+    let has_volume = for a in no_pause {
+        if a == "--volume" { break true }
+    } else {
+        false
+    }
+    assert !has_volume
+    let line = command_line("C:\\Program Files\\frame_blood.exe", plain.view_of())
+    assert line.contains("\"C:\\Program Files\\frame_blood.exe\" scene C:\\scenes\\100 --monitor 1,2 --manager-hwnd 77")
+}
+
+test "a scene folder is a present wallpaper and a file is not a scene" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-mgr-scene")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.join("100")?
+        std.sys.Fs.make_dir_all(folder)?
+        let file = td.join("clip.mp4")?
+        std.sys.write_text(file, "x")?
+        assert is_scene_wallpaper(folder)
+        assert !is_scene_wallpaper(file)
+        assert !is_scene_wallpaper(td.join("missing")?)
+        assert wallpaper_state_of(folder) == .Present
+        assert wallpaper_state_of(file) == .Present
+        assert wallpaper_state_of(td.join("missing")?) == .Missing
+        // Failure reasons from the scene child reach the manager like a video's.
+        assert failure_reason("frame-blood: scene folder not found: 'C:\\scenes\\x'\n") == "scene folder not found: 'C:\\scenes\\x'"
+        assert failure_reason("frame-blood: Wallpaper Engine was not found. Install it from Steam to add its scenes and videos.\n") ==
+            "Wallpaper Engine was not found. Install it from Steam to add its scenes and videos."
+    }
+}

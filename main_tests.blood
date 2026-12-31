@@ -1,7 +1,7 @@
 namespace frame_blood
 
 test "version prints the version and exits zero" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         assert run(["--version"])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
@@ -9,9 +9,9 @@ test "version prints the version and exits zero" {
 }
 
 test "help prints help and exits zero" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         assert run(["--help"])? == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path> [--monitor all|primary|N|list]\n                              Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N|list]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. A list like 1,2 selects several monitors. Monitors are numbered from 1 left to right, then top to bottom.\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path> [--monitor all|primary|N|list]\n                              Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N|list]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n  frame-blood scene <folder> [--monitor all|primary|N|list] [--no-pause]\n                              Animate a Wallpaper Engine scene folder behind the desktop icons until Ctrl+C (needs Wallpaper Engine installed for its stock shaders; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. A list like 1,2 selects several monitors. Monitors are numbered from 1 left to right, then top to bottom.\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
@@ -83,10 +83,33 @@ test "set parses one path, optional monitor target and rejects bad arguments" {
 }
 
 test "unknown argument prints usage on stderr and exits non-zero" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         assert run(["--bogus"])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | set <path> [--monitor all|primary|N|list] | library | image <path> [--monitor all|primary|N|list] | video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | set <path> [--monitor all|primary|N|list] | library | image <path> [--monitor all|primary|N|list] | video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause] | scene <folder> [--monitor all|primary|N|list] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+    }
+}
+
+test "parse accepts a scene folder and its options" {
+    match parse(["scene", "C:\\scenes\\guitar"]) {
+        .Scene(req) => {
+            assert req.path == "C:\\scenes\\guitar"
+            assert req.pause
+            assert req.monitor == .All
+        },
+        _ => assert false,
+    }
+    match parse(["scene", "folder", "--monitor", "1,2", "--no-pause", "--manager-hwnd", "42"]) {
+        .Scene(req) => {
+            assert req.monitor == .List([1u32, 2u32])
+            assert !req.pause
+            assert req.manager_hwnd == 42u64
+        },
+        _ => assert false,
+    }
+    match parse(["scene"]) {
+        .Invalid(msg) => assert msg == "missing path for scene",
+        _ => assert false,
     }
 }
 
@@ -173,15 +196,15 @@ test "parse accepts video with --no-pause" {
 test "library subcommand parses without initializing ui" {
     assert parse(["library"]) is .Library
     assert parse(["library", "extra"]) is .Usage
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         assert run(["library"])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | set <path> [--monitor all|primary|N|list] | library | image <path> [--monitor all|primary|N|list] | video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: frame-blood [--version | --help | set <path> [--monitor all|primary|N|list] | library | image <path> [--monitor all|primary|N|list] | video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause] | scene <folder> [--monitor all|primary|N|list] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
     }
 }
 
 test "video argument errors print a message on stderr and exit 2" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         assert run(["video", "clip.mp4", "--volume", "101"])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: invalid --volume '101' (use an integer from 0 to 100)\n"

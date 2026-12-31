@@ -1,7 +1,7 @@
 namespace frame_blood
 
 test "image command reports a missing file and exits non-zero" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         assert run(["image", "missing.png"])? == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: cannot read image 'missing.png'\n"
@@ -9,7 +9,7 @@ test "image command reports a missing file and exits non-zero" {
 }
 
 test "image command reports a corrupt file and exits non-zero" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         let bad: Vec<u8> = [1, 2, 3, 4]
         std.sys.Fs.write("bad.png", bad)?
         assert run(["image", "bad.png"])? == 1
@@ -19,7 +19,7 @@ test "image command reports a corrupt file and exits non-zero" {
 }
 
 test "image command rejects an empty path" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         assert run(["image", ""])? == 2
         assert std.sys.Stdio.Capture.stdout_text()? == ""
     }

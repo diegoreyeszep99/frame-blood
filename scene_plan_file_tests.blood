@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace frame_blood
+
+test "scene plan temp file disappears when its holder is killed and survives a sweep" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Desktop } {
+        let td = std.r#test.TempDir.with_prefix("fbscenefile")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td).clone()
+        let bytes = std.bytes.of_str(dir)
+        assert Desktop.test_scene_plan_lifetime(bytes.view_of()) == 1
+    }
+}

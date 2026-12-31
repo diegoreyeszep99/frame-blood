@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Test tool: decodes one project preview through the library picture-preview worker and
+// reports this test process's peak working set. Runs only when
+// FRAME_BLOOD_TEST_PREVIEW_PNG names a picture file.
+
+namespace frame_blood
+
+test "picture preview peak working set test tool" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        let path = std.sys.Env.var("FRAME_BLOOD_TEST_PREVIEW_PNG")
+        if path is .Some(p) {
+            let td = std.r#test.TempDir.with_prefix("fb-preview-peak")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let cache = td.join("thumbs")?
+            let cache_bytes = std.bytes.of_str(cache)
+            assert LibraryHost.test_thumb_cache(cache_bytes.view_of()) == 1
+            defer LibraryHost.test_thumb_reset()
+            assert LibraryHost.thumb_worker_start() == 1
+            defer LibraryHost.thumb_worker_stop()
+            let base = LibraryHost.test_peak_working_set_kb()
+            let pb = std.bytes.of_str(p)
+            assert LibraryHost.thumb_worker_submit_picture(1u64, pb.view_of(), 203u32, 104u32) != 0
+            let peak = base
+            let done = false
+            let end = now_ms() + 30000u64
+            while now_ms() < end {
+                let cur = LibraryHost.test_peak_working_set_kb()
+                if cur > peak {
+                    peak = cur
+                }
+                let id: u64 = 0u64
+                let w: u32 = 0u32
+                let h: u32 = 0u32
+                let ok: i32 = 0i32
+                if LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) != 0 {
+                    let final_peak = LibraryHost.test_peak_working_set_kb()
+                    if final_peak > peak {
+                        peak = final_peak
+                    }
+                    dbg("preview_ok=${ok} baseline_kb=${base} peak_kb=${peak}")
+                    LibraryHost.thumb_worker_clear()
+                    done = true
+                    break
+                }
+            }
+            assert done
+        } else {
+            assert path is .None
+        }
+    }
+}

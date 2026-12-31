@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Dev-only scene dump: plans and renders one scene offscreen to a PNG.
+// Usage: blood run frame_blood.dump.main -- <scene folder> <out.png> [time seconds] [assets dir] [tex0 | step=<fps>]
+
+namespace frame_blood.dump
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    provide { frame_blood.Desktop } {
+    let args = std.os.args()
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: scene_dump <scene folder> <out.png> [time] [assets dir] [tex0 | step=<fps>]")
+        return 2
+    }
+    let folder = args[0].clone()
+    let out_path = args[1].clone()
+    let time = 1.0f32
+    if args.len() >= 3u64 {
+        time = std.num.parse_f32(args[2].clone()) catch {
+            std.Malformed { .. } => 1.0f32,
+        }
+    }
+    let assets = if args.len() >= 4u64 {
+        args[3].clone()
+    } else {
+        match frame_blood.find_we_assets() {
+            .Ok(a) => a,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("scene-dump: $msg")
+                return 1
+            },
+        }
+    }
+    let key = std.crypto.SipKey.random() catch {
+        std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16]),
+    }
+    let plan = match frame_blood.load_scene_plan(folder, assets, key) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("scene-dump: error: $msg")
+            return 3
+        },
+    }
+    let partial = frame_blood.partial_note_count(plan.notes)
+    for note in plan.notes {
+        std.sys.Stdio.eprintln("scene-note: ${note.text}")
+    }
+    let w = plan.width
+    let h = plan.height
+    let passes = plan.passes.len()
+    let commands = plan.commands.len()
+    let targets = plan.targets.len()
+    let textures = plan.textures.len()
+    let tex0_mode = args.len() >= 5u64 && args[4] == "tex0"
+    let step_fps: u32 = 0u32
+    if args.len() >= 5u64 && args[4].starts_with("step=") && args[4].len() > 5u64 {
+        let raw = args[4][5u64..args[4].len()].clone()
+        let v = std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        if v <= 240u64 {
+            step_fps = v.to_u32()
+        }
+    }
+    if tex0_mode && plan.textures.len() > 0u64 {
+        let t = plan.textures[0]
+        let tpng = try { image.png_encode(image.Image { w: t.w, h: t.h, pixels: t.rgba.clone() })? } catch {
+            err => {
+                let _ = err
+                std.sys.Stdio.eprintln("scene-dump: tex0 png encode failed")
+                return 6
+            },
+        }
+        try { std.sys.Fs.write("${out_path}.tex0.png", tpng)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("scene-dump: cannot write tex0 output")
+                return 7
+            },
+        }
+        std.sys.Stdio.eprintln("scene-tex0: ${t.w}x${t.h}")
+    }
+    let bytes = match frame_blood.encode_plan(plan) {
+        .Ok(b) => b,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("scene-dump: encode: $msg")
+            return 4
+        },
+    }
+    if out_path.ends_with(".plan") {
+        std.sys.Stdio.eprintln("scene-partial: $partial")
+        try { std.sys.Fs.write(out_path, bytes)? } catch {
+            std.sys.IoError { .. } => return 7,
+        }
+        return 0
+    }
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let px: Vec<u8> = std.Vec.filled(n, 0u8)
+    let err: Vec<u8> = std.Vec.filled(4096, 0)
+    let rc = frame_blood.Desktop.scene_render_offscreen(
+        bytes.view_of(), time.to_bits(), step_fps, mut px.view_of_mut(), mut err.view_of_mut())
+    if rc != 0 {
+        let upto = 0u64
+        while upto < err.len() && err[upto] != 0u8 {
+            upto += 1u64
+        }
+        let text = std.text.from_utf8_slice(err.view_of()[0..upto]) ?? "render failed"
+        std.sys.Stdio.eprintln("scene-dump: render: $text")
+        return 5
+    }
+    let upto = 0u64
+    while upto < err.len() && err[upto] != 0u8 {
+        upto += 1u64
+    }
+    if upto > 0u64 {
+        let note = std.text.from_utf8_slice(err.view_of()[0..upto]) ?? ""
+        if note.starts_with("partial:") {
+            let cut = if note.len() > 8u64 { 8u64 } else { note.len() }
+            let mut_i = cut
+            while mut_i < note.len() && note.byte(mut_i) != ' ' {
+                mut_i += 1u64
+            }
+            let count_text = note[cut..mut_i].clone()
+            let added = std.num.parse_i64(count_text) catch {
+                std.Malformed { .. } => 0i64,
+                std.Overflow { .. } => 0i64,
+            }
+            if added > 0i64 {
+                partial += added.to_u64()
+            }
+            while mut_i < note.len() && (note.byte(mut_i) == ' ' || note.byte(mut_i) == '\t') {
+                mut_i += 1u64
+            }
+            let rest = if mut_i < note.len() { note[mut_i..note.len()].clone() } else { "" }
+            if !rest.is_empty() {
+                std.sys.Stdio.eprintln("scene-note: ${rest}")
+            }
+        } else {
+            std.sys.Stdio.eprintln("scene-note: ${note}")
+        }
+    }
+    std.sys.Stdio.eprintln("scene-partial: $partial")
+    if out_path == "-" {
+        let msg = "scene-ok: ${w}x${h} targets=${targets} textures=${textures} passes=${passes} commands=${commands} partial=${partial}\n"
+        try { std.sys.Stdio.write_out(msg)? } catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let png = try { image.png_encode(image.Image { w, h, pixels: px })? } catch {
+        err => {
+            let _ = err
+            std.sys.Stdio.eprintln("scene-dump: png encode failed")
+            return 6
+        },
+    }
+    try { std.sys.Fs.write(out_path, png)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("scene-dump: cannot write output")
+            return 7
+        },
+    }
+    let msg = "scene-ok: ${w}x${h} targets=${targets} textures=${textures} passes=${passes} commands=${commands} partial=${partial}\n"
+    try { std.sys.Stdio.write_out(msg)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+
+    }
+}

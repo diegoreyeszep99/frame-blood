@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace frame_blood
+
+test "display text drops control characters, falls back and cuts on UTF-8 boundaries" {
+    assert clean_display_text("  Hello\nWorld\t!  ", "fallback", 72u64) == "HelloWorld!"
+    assert clean_display_text(" \n\t ", "running_scene", 72u64) == "running_scene"
+    assert clean_display_text("a\u{1}b", "x", 72u64) == "ab"
+    let long: str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    let cut = clean_display_text(long, "x", 10u64)
+    assert cut.len() <= 10u64
+    assert cut.ends_with("…")
+    let utf = clean_display_text("café café café café", "x", 9u64)
+    assert utf.len() <= 9u64
+    let utf_bytes = std.bytes.of_str(utf)
+    let _ = std.text.from_utf8_slice(utf_bytes.view_of())?
+}
+
+test "display text removes bidi controls and zero-width marks but keeps scripts and emoji joiners" {
+    let bidi = clean_display_text("A\u{202E}evil\u{202C}\u{2066}x\u{2069}\u{200E}\u{200F}\u{061C}B", "x", 72u64)
+    assert bidi == "AevilxB"
+    assert clean_display_text("a\u{200B}b\u{2060}c\u{FEFF}d\u{180E}e", "x", 72u64) == "abcde"
+    let family = "👨\u{200D}👩\u{200D}👧"
+    assert clean_display_text(family, "x", 72u64) == family
+    let persian = "می\u{200C}خواهم"
+    assert clean_display_text(persian, "x", 72u64) == persian
+    let mixed = "café 日本語 Привет"
+    assert clean_display_text(mixed, "x", 72u64) == mixed
+    assert display_char_blocked(0x202Eu32)
+    assert display_char_blocked(0x200Bu32)
+    assert !display_char_blocked(0x200Du32)
+    assert !display_char_blocked(0x200Cu32)
+    assert !display_char_blocked(0x1F600u32)
+}
+
+test "native paths and folders split on both separators" {
+    assert native_path("C:/a/b/c.mp4") == "C:\\a\\b\\c.mp4"
+    assert folder_of("C:\\a\\b\\c.mp4") is .Some("C:\\a\\b")
+    assert folder_of("C:/a/b/c.mp4") is .Some("C:/a/b")
+    assert folder_of("C:\\clip.mp4") is .Some("C:\\")
+    assert folder_of("clip.mp4") is .None
+    assert preview_extension_ok("preview.JPG")
+    assert preview_extension_ok("preview.gif")
+    assert preview_extension_ok("preview.png")
+    assert !preview_extension_ok("preview.webp")
+    assert !preview_extension_ok("preview")
+}
+
+test "scene partial reason names the unsupported features shortly" {
+    let plain = parse_scene(r#"{"objects":[{"name":"img","image":"m.json"}]}"#)?
+    assert scene_partial_reason(plain) == ""
+    let mixed = parse_scene(r#"{"objects":[
+        {"name":"p","particle":"p.json"},
+        {"name":"s","sound":["a.mp3"]},
+        {"name":"t","text":"hi"},
+        {"name":"l","light":"l.json"},
+        {"name":"m","model":"a.mdl"},
+        {"name":"w","image":"img.json","sprite":"sprite"}
+    ]}"#)?
+    let reason = scene_partial_reason(mixed)
+    assert reason.contains("particles")
+    assert reason.contains("sound")
+    assert reason.contains("text")
+    assert reason.contains("lights")
+    assert reason.contains("and more")
+    assert reason.len() <= PARTIAL_MAX_BYTES
+}
+
+test "probe reads title, preview and partial reason from a scene project without decoding textures" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-proj-scene")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.join("123")?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("${folder}\\preview.jpg", "not a real jpeg but present")?
+        let scene_json = r#"{"objects":[{"name":"p","particle":"p.json"},{"name":"img","image":"m.json"}]}"#
+        let pkg = test_pkg([("scene.json", std.bytes.of_str(scene_json))])
+        std.sys.Fs.write("${folder}\\scene.pkg", pkg)?
+        let pj = "{ \"title\" : \"  My\\nScene \\u0001  \", \"type\" : \"scene\", \"file\" : \"scene.json\", \"preview\" : \"preview.jpg\" }"
+        std.sys.write_text("${folder}\\project.json", pj)?
+        let probe = probe_project_folder(folder)
+        assert probe.class == .Scene
+        assert probe.error == ""
+        assert probe.info.path == native_path(folder)
+        assert probe.info.kind_scene
+        assert probe.info.title == "MyScene"
+        assert probe.info.partial == "particles"
+        assert probe.info.preview.ends_with("preview.jpg")
+        assert probe.info.preview.contains("\\preview.jpg")
+        match probe_item_path(folder) {
+            .Some(info) => assert info.title == "MyScene",
+            .None => assert false,
+        }
+
+        // Web and other types are classified, not added.
+        let web = td.join("web")?
+        std.sys.Fs.make_dir_all(web)?
+        std.sys.write_text("${web}\\project.json", "{\"title\":\"W\",\"type\":\"web\",\"file\":\"index.html\"}")?
+        assert probe_project_folder(web).class == .Web
+        let app = td.join("app")?
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.write_text("${app}\\project.json", "{\"title\":\"A\",\"type\":\"application\",\"file\":\"a.exe\"}")?
+        assert probe_project_folder(app).class == .Other
+
+        // Invalid projects are rejected with a short reason.
+        let bad = td.join("bad")?
+        std.sys.Fs.make_dir_all(bad)?
+        std.sys.write_text("${bad}\\project.json", "{broken")?
+        assert probe_project_folder(bad).class == .Invalid
+        let escape = td.join("escape")?
+        std.sys.Fs.make_dir_all(escape)?
+        std.sys.write_text("${escape}\\project.json", "{\"title\":\"E\",\"type\":\"scene\",\"file\":\"../escape.json\"}")?
+        assert probe_project_folder(escape).class == .Invalid
+        let nopkg = td.join("nopkg")?
+        std.sys.Fs.make_dir_all(nopkg)?
+        std.sys.write_text("${nopkg}\\project.json", "{\"title\":\"N\",\"type\":\"scene\",\"file\":\"scene.json\"}")?
+        assert probe_project_folder(nopkg).class == .Invalid
+        assert probe_project_folder(td.join("missing")?).class == .Invalid
+    }
+}
+
+test "probe reads a video project and resolves its media file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-proj-video")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.join("456")?
+        std.sys.Fs.make_dir_all(folder)?
+        let clip = "${folder}\\clip.mp4"
+        std.sys.Fs.write(clip, test_mp4_bytes())?
+        std.sys.write_text("${folder}\\preview.png", "x")?
+        std.sys.write_text("${folder}\\project.json", "{\"title\":\"Cyber Rain\",\"type\":\"video\",\"file\":\"clip.mp4\",\"preview\":\"preview.png\"}")?
+        let probe = probe_project_folder(folder)
+        assert probe.class == .Video
+        assert probe.error == ""
+        assert probe.info.path == native_path(clip)
+        assert !probe.info.kind_scene
+        assert probe.info.title == "Cyber Rain"
+        assert probe.info.partial == ""
+        assert probe.info.preview.ends_with("preview.png")
+        match probe_item_path(clip) {
+            .Some(info) => assert info.title == "Cyber Rain",
+            .None => assert false,
+        }
+        // A plain file outside a project stays a plain file.
+        let plain = td.join("photo.jpg")?
+        std.sys.write_text(plain, "x")?
+        assert probe_item_path(plain) is .None
+        // A project that names a different media file does not claim this one.
+        let other = "${folder}\\other.mp4"
+        std.sys.Fs.write(other, test_mp4_bytes())?
+        assert probe_item_path(other) is .None
+        // A project with a broken media header is rejected.
+        let bad = td.join("789")?
+        std.sys.Fs.make_dir_all(bad)?
+        std.sys.write_text("${bad}\\clip.mp4", "not a video")?
+        std.sys.write_text("${bad}\\project.json", "{\"title\":\"B\",\"type\":\"video\",\"file\":\"clip.mp4\"}")?
+        assert probe_project_folder(bad).class == .Invalid
+    }
+}

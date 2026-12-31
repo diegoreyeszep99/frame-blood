@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace frame_blood
+
+priv fn bg_write_scene(folder: str, title: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text("${folder}\\preview.jpg", "jpg")?
+    let scene_json = r#"{"objects":[{"name":"p","particle":"p.json"},{"name":"img","image":"m.json"}]}"#
+    let pkg = test_pkg([("scene.json", std.bytes.of_str(scene_json))])
+    std.sys.Fs.write("${folder}\\scene.pkg", pkg)?
+    let pj = "{\"title\":\"${title}\",\"type\":\"scene\",\"file\":\"scene.json\",\"preview\":\"preview.jpg\"}"
+    std.sys.write_text("${folder}\\project.json", pj)?
+}
+
+priv fn bg_write_video(folder: str, title: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let clip = "${folder}\\clip.mp4"
+    std.sys.Fs.write(clip, test_mp4_bytes())?
+    std.sys.write_text("${folder}\\preview.png", "png")?
+    let pj = "{\"title\":\"${title}\",\"type\":\"video\",\"file\":\"clip.mp4\",\"preview\":\"preview.png\"}"
+    std.sys.write_text("${folder}\\project.json", pj)?
+}
+
+test "library cache path, sanitizing load and bound" {
+    assert library_cache_path("C:\\Users\\me\\AppData\\Roaming\\frame-blood\\library.json") ==
+        "C:\\Users\\me\\AppData\\Roaming\\frame-blood\\library-cache.json"
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache_path = td.join("library-cache.json")?
+        assert load_cache(cache_path).len() == 0u64
+        std.sys.write_text(cache_path, "{broken")?
+        assert load_cache(cache_path).len() == 0u64
+        let items: Vec<LibraryCacheItem> = []
+        items.push(LibraryCacheItem {
+            path: "C:\\proj\\100"
+            kind_scene: true
+            title: "  Bad\nTitle\u{1}  "
+            preview: "C:\\proj\\100\\preview.jpg"
+            partial: "particles"
+            project_json: "C:\\proj\\100\\project.json"
+            project_stamp: 5i64
+            entry_path: "C:\\proj\\100\\scene.pkg"
+            entry_stamp: 6i64
+        })
+        items.push(LibraryCacheItem {
+            path: "c:/PROJ/100"
+            kind_scene: false
+            title: "dup"
+            project_json: "C:\\proj\\100\\project.json"
+            entry_path: "C:\\proj\\100\\scene.pkg"
+        })
+        items.push(LibraryCacheItem {
+            path: "../escape"
+            title: "bad"
+            project_json: "C:\\x\\project.json"
+            entry_path: "C:\\x\\s.pkg"
+        })
+        save_cache(cache_path, items.view_of())
+        let loaded = load_cache(cache_path)
+        assert loaded.len() == 1u64
+        assert loaded[0].path == "C:\\proj\\100"
+        assert loaded[0].title == "BadTitle"
+        assert loaded[0].partial == "particles"
+        // A stale stamp fails validation.
+        assert !cache_item_valid(loaded[0].clone())
+    }
+}
+
+test "resolve paths fills entries from projects, keeps cache and refreshes stale entries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-resolve")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let scene_folder = td.join("100")?
+        bg_write_scene(scene_folder, "Particle Night")?
+        let vid_folder = td.join("200")?
+        bg_write_video(vid_folder, "Rain Loop")?
+        let clip = "${vid_folder}\\clip.mp4"
+        let photo = td.join("photo.jpg")?
+        std.sys.write_text(photo, "x")?
+        let cache: Vec<LibraryCacheItem> = []
+        let entries = resolve_paths(mut cache, [scene_folder.clone(), clip.clone(), photo.clone()])
+        assert entries.len() == 2u64
+        assert entries[0].path == native_path(scene_folder)
+        assert entries[0].is_scene && entries[0].title == "Particle Night"
+        assert entries[0].partial == "particles"
+        assert entries[0].preview.ends_with("preview.jpg")
+        assert entries[1].path == native_path(clip)
+        assert !entries[1].is_scene && entries[1].title == "Rain Loop"
+        assert cache.len() == 2u64
+        // A cached entry with a wrong stamp is recomputed from disk.
+        let stale: Vec<LibraryCacheItem> = []
+        let good = cache[0].clone()
+        stale.push(LibraryCacheItem {
+            path: good.path.clone()
+            kind_scene: true
+            title: "Wrong Old Title"
+            preview: good.preview.clone()
+            partial: "sound"
+            project_json: good.project_json.clone()
+            project_stamp: good.project_stamp + 1i64
+            entry_path: good.entry_path.clone()
+            entry_stamp: good.entry_stamp
+        })
+        let again = resolve_paths(mut stale, [scene_folder.clone()])
+        assert again.len() == 1u64
+        assert again[0].title == "Particle Night"
+        assert again[0].partial == "particles"
+        assert stale.len() == 1u64
+        assert stale[0].title == "Particle Night"
+        // Cache entries for paths no longer in the library are pruned.
+        let none = resolve_paths(mut stale, [photo.clone()])
+        assert none.len() == 0u64
+        assert stale.len() == 0u64
+    }
+}
+
+test "workshop scan adds scene and video projects, counts web and other, and uses cache" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-scan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.join("steam")?
+        let ws = "${root}\\steamapps\\workshop\\content\\431960"
+        std.sys.Fs.make_dir_all(ws)?
+        let vdf = "\"libraryfolders\"\n{\n \"0\"\n {\n  \"path\" \"${root}\"\n }\n}\n"
+        std.sys.write_text("${root}\\steamapps\\libraryfolders.vdf", vdf)?
+        bg_write_scene("${ws}\\100", "Scene One")?
+        bg_write_video("${ws}\\200", "Video One")?
+        std.sys.Fs.make_dir_all("${ws}\\300")?
+        std.sys.write_text("${ws}\\300\\project.json", "{\"title\":\"Web\",\"type\":\"web\",\"file\":\"index.html\"}")?
+        std.sys.Fs.make_dir_all("${ws}\\400")?
+        std.sys.write_text("${ws}\\400\\project.json", "{\"title\":\"App\",\"type\":\"application\",\"file\":\"a.exe\"}")?
+        std.sys.Fs.make_dir_all("${ws}\\500")?
+        std.sys.write_text("${ws}\\500\\project.json", "{broken")?
+        let cache: Vec<LibraryCacheItem> = []
+        let scan = scan_workshop(mut cache, root)
+        assert scan.error == ""
+        assert scan.web == 1u64
+        assert scan.other == 1u64
+        assert scan.rejected == 1u64
+        assert scan.entries.len() == 2u64
+        assert scan.entries[0].is_scene && scan.entries[0].title == "Scene One"
+        assert scan.entries[0].partial == "particles"
+        assert scan.entries[1].path == native_path("${ws}\\200\\clip.mp4")
+        assert scan.entries[1].title == "Video One"
+        // Add a valid cached scene title and run again: the cache hit is used.
+        let scene_path = native_path("${ws}\\100")
+        let pj_stat = std.sys.Fs.lstat("${ws}\\100\\project.json")?
+        let pkg_stat = std.sys.Fs.lstat("${ws}\\100\\scene.pkg")?
+        let filled: Vec<LibraryCacheItem> = []
+        filled.push(LibraryCacheItem {
+            path: scene_path
+            kind_scene: true
+            title: "Cached One"
+            preview: native_path("${ws}\\100\\preview.jpg")
+            partial: "particles"
+            project_json: native_path("${ws}\\100\\project.json")
+            project_stamp: pj_stat.modified.ns
+            entry_path: native_path("${ws}\\100\\scene.pkg")
+            entry_stamp: pkg_stat.modified.ns
+        })
+        let second = scan_workshop(mut filled, root)
+        assert second.error == ""
+        assert second.entries.len() == 2u64
+        assert second.entries[0].title == "Cached One"
+        // A valid cached video project title is used too, keyed by its project folder.
+        let vpj_stat = std.sys.Fs.lstat("${ws}\\200\\project.json")?
+        let clip_stat = std.sys.Fs.lstat("${ws}\\200\\clip.mp4")?
+        let vfilled: Vec<LibraryCacheItem> = []
+        vfilled.push(LibraryCacheItem {
+            path: native_path("${ws}\\200\\clip.mp4")
+            kind_scene: false
+            title: "Cached Video"
+            preview: native_path("${ws}\\200\\preview.png")
+            partial: ""
+            project_json: native_path("${ws}\\200\\project.json")
+            project_stamp: vpj_stat.modified.ns
+            entry_path: native_path("${ws}\\200\\clip.mp4")
+            entry_stamp: clip_stat.modified.ns
+        })
+        let third = scan_workshop(mut vfilled, root)
+        assert third.error == ""
+        assert third.entries.len() == 2u64
+        assert third.entries[1].title == "Cached Video"
+        // Without a steam root the worker reports that Wallpaper Engine is not installed.
+        let empty = scan_workshop(mut cache, "")
+        assert empty.error == WE_WORKSHOP_MISSING
+        assert empty.entries.len() == 0u64
+        // A cancelled scan stops before reading any project.
+        let cancelled = scan_workshop_with(mut cache, root, || true)
+        assert cancelled.error == "cancelled"
+        assert cancelled.entries.len() == 0u64
+        let probe = probe_project_folder_with("${ws}\\100", || true)
+        assert probe.error == "cancelled"
+    }
+}

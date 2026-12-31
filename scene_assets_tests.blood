@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace frame_blood
+
+test "scene plan reads steam library folders and builds assets candidates" {
+    let vdf = r#"
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Program Files (x86)\\Steam"
+		"label"		""
+	}
+	"1"
+	{
+		"path"		"A:\\SteamLibrary"
+	}
+	"2"
+	{
+		"path"		"D:/Games/Steam"
+	}
+}
+"#
+    let libs = parse_library_folders(vdf)
+    assert libs.len() == 3u64
+    assert libs[0] == "C:\\Program Files (x86)\\Steam"
+    assert libs[1] == "A:\\SteamLibrary"
+    assert libs[2] == "D:/Games/Steam"
+    let cands = we_assets_candidates("C:\\Steam", libs)
+    assert cands.len() == 4u64
+    assert cands[0].ends_with("steamapps/common/wallpaper_engine/assets")
+    assert cands[1].starts_with("C:\\Program Files (x86)\\Steam")
+    assert cands[2].starts_with("A:\\SteamLibrary")
+}
+
+test "workshop discovery uses steam libraries and app 431960" {
+    let cands = we_workshop_candidates("C:\\Program Files (x86)\\Steam", ["A:\\SteamLibrary"])
+    assert cands.len() == 2u64
+    assert cands[0].ends_with("steamapps/workshop/content/431960")
+    assert cands[0].starts_with("C:\\Program Files (x86)\\Steam")
+    assert cands[1].starts_with("A:\\SteamLibrary")
+    assert we_workshop_candidates("", []).len() == 0u64
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-workshop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.join("steam")?
+        let lib2 = td.join("games")?
+        std.sys.Fs.make_dir_all("${root}\\steamapps")?
+        std.sys.Fs.make_dir_all("${lib2}\\steamapps\\workshop\\content\\431960")?
+        let vdf = "\"libraryfolders\"\n{\n \"0\"\n {\n  \"path\" \"${root}\"\n }\n \"1\"\n {\n  \"path\" \"${lib2}\"\n }\n}\n"
+        std.sys.write_text("${root}\\steamapps\\libraryfolders.vdf", vdf)?
+        let found = match find_we_workshop(root) {
+            .Ok(v) => v,
+            .Err(_) => "",
+        }
+        assert found.starts_with(lib2)
+        assert found.ends_with("431960")
+        assert find_we_workshop("") is .Err(_)
+        let empty = td.join("nosteam")?
+        std.sys.Fs.make_dir_all(empty)?
+        assert find_we_workshop(empty) is .Err(_)
+    }
+}
+
+test "scene plan decodes tex pixels and rejects corrupt textures" {
+    let bytes = solid_tex(2u32, 2u32, 10u8, 20u8, 30u8, 255u8)?
+    let dec = match load_tex_rgba(bytes.view_of()) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            DecodedTex {}
+        },
+    }
+    assert dec.w == 2u32 && dec.h == 2u32
+    assert dec.pixels.len() == 16u64
+    assert dec.pixels[0] == 10u8 && dec.pixels[1] == 20u8 && dec.pixels[2] == 30u8 && dec.pixels[3] == 255u8
+    let bad: Vec<u8> = [1, 2, 3, 4, 5]
+    assert load_tex_rgba(bad.view_of()).is_err()
+}
+
+test "scene plan caps the total include text collected from package and assets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("assets/shaders")?
+        let content: Vec<u8> = std.Vec.filled(200_000u64, 97u8)
+        for i in 0..7u64 {
+            write_bytes("assets/shaders/h${i}.h", content)?
+        }
+        let archive = parse_pkg(test_pkg([]), scene_test_key())?
+        let inc = load_includes(archive, "assets")
+        assert inc.len() == 5u64
+        let total: u64 = 0u64
+        for f in inc {
+            total += f.text.len()
+        }
+        assert total <= MAX_INCLUDE_BYTES
+    }
+}
+
+test "scene plan validates sprite sheet frames as untrusted data" {
+    let frames: Vec<TexSpriteFrame> = []
+    frames.push(TexSpriteFrame { image_id: 0u32, frame_time: 0.1f32, x: 0.0f32, y: 0.0f32, width: 4.0f32, width_y: 0.0f32, height_x: 0.0f32, height: 4.0f32 })
+    assert sprite_frames_valid(frames.view_of(), 8u32, 8u32, 1u64)
+    let empty: Vec<TexSpriteFrame> = []
+    assert !sprite_frames_valid(empty.view_of(), 8u32, 8u32, 1u64)
+    let outside: Vec<TexSpriteFrame> = []
+    outside.push(TexSpriteFrame { image_id: 0u32, frame_time: 0.1f32, x: 6.0f32, y: 0.0f32, width: 4.0f32, width_y: 0.0f32, height_x: 0.0f32, height: 4.0f32 })
+    assert !sprite_frames_valid(outside.view_of(), 8u32, 8u32, 1u64)
+    let rotated_out: Vec<TexSpriteFrame> = []
+    rotated_out.push(TexSpriteFrame { image_id: 0u32, frame_time: 0.1f32, x: 6.0f32, y: 6.0f32, width: 4.0f32, width_y: 0.0f32, height_x: -4.0f32, height: 4.0f32 })
+    assert !sprite_frames_valid(rotated_out.view_of(), 8u32, 8u32, 1u64)
+    let bad_time: Vec<TexSpriteFrame> = []
+    bad_time.push(TexSpriteFrame { image_id: 0u32, frame_time: -0.1f32, x: 0.0f32, y: 0.0f32, width: 4.0f32, width_y: 0.0f32, height_x: 0.0f32, height: 4.0f32 })
+    assert !sprite_frames_valid(bad_time.view_of(), 8u32, 8u32, 1u64)
+    let nan_time: Vec<TexSpriteFrame> = []
+    nan_time.push(TexSpriteFrame { image_id: 0u32, frame_time: std.f32.NAN, x: 0.0f32, y: 0.0f32, width: 4.0f32, width_y: 0.0f32, height_x: 0.0f32, height: 4.0f32 })
+    assert !sprite_frames_valid(nan_time.view_of(), 8u32, 8u32, 1u64)
+    let bad_page: Vec<TexSpriteFrame> = []
+    bad_page.push(TexSpriteFrame { image_id: 2u32, frame_time: 0.1f32, x: 0.0f32, y: 0.0f32, width: 4.0f32, width_y: 0.0f32, height_x: 0.0f32, height: 4.0f32 })
+    assert !sprite_frames_valid(bad_page.view_of(), 8u32, 8u32, 1u64)
+}

@@ -21,6 +21,7 @@ pub enum MediaKind {
     Gif
     Video
     Picture
+    Scene
 }
 
 @derive(Copy, Eq)
@@ -31,12 +32,10 @@ pub enum VideoBackend {
 }
 
 /// Initial backend choice and Media Foundation fallback in one pure rule:
-/// muted non-GIF video tries Media Foundation first; GIF, sound (routed to
-/// libmpv for now) and any MF failure need libmpv-2.dll.
-priv fn choose_backend(kind: MediaKind, sound: bool, libmpv_available: bool, mf_failed: bool) -> VideoBackend {
-    if sound {
-        if libmpv_available { .LibMpv } else { .Unsupported }
-    } else if mf_failed || kind == .Gif {
+/// non-GIF video tries Media Foundation first; GIF and any MF failure need
+/// libmpv-2.dll.
+priv fn choose_backend(kind: MediaKind, libmpv_available: bool, mf_failed: bool) -> VideoBackend {
+    if mf_failed || kind == .Gif {
         if libmpv_available { .LibMpv } else { .Unsupported }
     } else {
         .MediaFoundation

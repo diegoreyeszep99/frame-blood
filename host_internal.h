@@ -17,12 +17,14 @@ typedef enum FbHostKind {
     FB_HOST_NONE = 0,
     FB_HOST_PICTURE,
     FB_HOST_VIDEO,
+    FB_HOST_SCENE,
 } FbHostKind;
 
 typedef enum FbVideoPlayer {
     FB_PLAYER_NONE = 0,
     FB_PLAYER_MF,
     FB_PLAYER_MPV,
+    FB_PLAYER_SCENE,
 } FbVideoPlayer;
 
 typedef struct FbMonitorFact {
@@ -120,6 +122,8 @@ void show_window(HWND hwnd, HWND insert_after);
 int resolve_target(int allow_trigger, HWND *out_parent, HWND *out_insert);
 int target_visible_on_attach(const FbTarget *t, int has_content);
 int host_video_sync_targets(void);
+int host_threaded_player(void);
+int host_player_targets_applied(void);
 HWND primary_target_hwnd(void);
 int dimensions_ok_bounds(uint32_t w, uint32_t h);
 int create_target_window(FbTarget *t, int visible, uint8_t *err, size_t err_len);

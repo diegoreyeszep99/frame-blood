@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Test tool for item 8: renders a real scene offscreen (not live), frees the scene renderer,
+// then measures this process's working set before and after the same trim the playback loop
+// applies after a smooth 4 s stretch. Runs only when FRAME_BLOOD_TEST_SCENE names a scene.
+
+namespace frame_blood
+
+test "scene trim test tool measures working set before and after" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Desktop, std.sys.Random.Fixed } {
+        let folder = std.sys.Env.var("FRAME_BLOOD_TEST_SCENE")
+        if folder is .Some(dir) {
+            let assets = match find_we_assets() {
+                .Ok(a) => a,
+                .Err(msg) => {
+                    dbg(msg)
+                    assert false
+                    "".clone()
+                },
+            }
+            let key = std.crypto.SipKey.random() catch {
+                std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16]),
+            }
+            let plan = match load_scene_plan(dir, assets, key) {
+                .Ok(p) => p,
+                .Err(msg) => {
+                    dbg(msg)
+                    assert false
+                    ScenePlan {}
+                },
+            }
+            let bytes = match encode_plan(plan) {
+                .Ok(b) => b,
+                .Err(msg) => {
+                    dbg(msg)
+                    assert false
+                    Vec.new<u8>()
+                },
+            }
+            let w = plan.width
+            let h = plan.height
+            let n = w.to_u64() * h.to_u64() * 4u64
+            let px: Vec<u8> = std.Vec.filled(n, 0u8)
+            let err: Vec<u8> = std.Vec.filled(512, 0)
+            let rc = Desktop.scene_render_offscreen(
+                bytes.view_of(), 0.0f32.to_bits(), 0u32, mut px.view_of_mut(), mut err.view_of_mut())
+            if rc != 0 {
+                dbg("render: ${c_message(err.view_of())}")
+                assert false
+            }
+            let report_buf: Vec<u8> = std.Vec.filled(256u64, 0u8)
+            assert Desktop.scene_test_trim_measure(mut report_buf.view_of_mut()) == 1
+            let report = c_message(report_buf.view_of())
+            dbg("scene_trim ${report}")
+            assert report.contains("working_set_before_kb=")
+            assert report.contains("working_set_after_kb=")
+        } else {
+            assert folder is .None
+        }
+    }
+}

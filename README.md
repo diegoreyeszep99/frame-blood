@@ -1,4 +1,4 @@
-﻿# frame-blood
+# frame-blood
 
 A live wallpaper engine for Windows, written in the [Blood](https://github.com/anomalyco/blood)
 programming language. It is a modified port of
@@ -7,12 +7,14 @@ v3.5.0 (commit `01f5067`). This project is not affiliated with upstream.
 
 ## Status
 
-Early work in progress. Static images and muted video play across one, several
+Early work in progress. Static images, video and part of Wallpaper Engine's
+scenes (see [Wallpaper Engine scenes](#wallpaper-engine-scenes)) play across one, several
 or all monitors (`--monitor all|primary|N|list`, default all), and each monitor
-can show a different wallpaper chosen from the library window. Muted video uses one
-Windows Media Foundation reader and decoder shared by one Direct3D 11 video
-processor and two-buffer DirectComposition swapchain per monitor; libmpv is an
-optional fallback for GIF, formats Media Foundation cannot open and sound.
+can show a different wallpaper chosen from the library window. Video, muted or
+with sound, uses one Windows Media Foundation reader and decoder shared by one
+Direct3D 11 video processor and two-buffer DirectComposition swapchain per
+monitor, with audio rendered through WASAPI; libmpv is an optional fallback for
+GIF and formats Media Foundation cannot open.
 Multi-monitor playback, pause and Explorer-restart recovery were verified live
 on a two-monitor desktop; a display switch (unplug or Win+P), a fullscreen game,
 a locked session and battery saver are verified with hidden-window probes, not
@@ -32,6 +34,7 @@ monitor uses one child process and decoder per distinct file.
 .\frame_blood.exe --help
 .\frame_blood.exe image <path> [--monitor all|primary|N|list]
 .\frame_blood.exe video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]
+.\frame_blood.exe scene <project folder> [--monitor all|primary|N|list] [--no-pause]
 ```
 
 `frame_blood.exe` is a GUI-subsystem program: started from a console it prints
@@ -82,18 +85,14 @@ only stores the wallpaper and says so. A stored wallpaper that no longer exists
 is reported in a tray notification and not started.
 
 The manager runs the wallpaper as a child of the same executable, using the
-`image` or `video` command plus an internal `--manager-hwnd <handle>` argument.
+`image`, `video` or `scene` command plus an internal `--manager-hwnd <handle>` argument.
 The child runs without a console window, in a Job Object with
 KILL_ON_JOB_CLOSE, with stdout/stderr written directly to
-%LOCALAPPDATA%\\frame-blood\\worker-<n>.log (one per wallpaper group, plus
-worker-<n>-muted.log for the muted part of a sound group, truncated on each
-launch). Each distinct wallpaper file is one group with its own monitor set,
-child and backoff; the same file on several monitors still uses one child and
-one decoder when muted or silent. An unmuted video on several monitors is a
-hybrid: a libmpv sound child on the first monitor of the set and a muted Media
-Foundation child of the same file on the remaining monitors (accepting the
-extra child's memory cost to avoid empty monitors). Switching starts the new
-child set for that group and
+%LOCALAPPDATA%\\frame-blood\\worker-<n>.log (one per wallpaper group, truncated
+on each launch). Each distinct wallpaper file is one group with its own monitor
+set, child and backoff; the same file on several monitors still uses one child
+and one decoder, with sound on every monitor of the set. Switching starts the new
+child for that group and
 waits until it reports ready (15 s timeout), then asks the old child to quit, so
 the desktop never flashes; if the new child fails, the old one keeps running
 and a tray notification shows the reason. A retired child that ignores quit is
@@ -101,8 +100,9 @@ terminated through its Job Object after 3 s. Crashes restart with backoff
 (1 s, 2 s, 4 s); a failure counts whether it came quickly, at the 15 s ready
 timeout or after 31 s, and a run of 5 healthy minutes removes one earlier
 failure. Four failures stop that wallpaper with a tray notification, then the
-manager retries it every 8 s while the file exists, or immediately when the
-same settings are re-applied; a normal quit is not a crash. Pause, resume, quit
+manager retries it while the file exists, after 8 s at first and then with
+doubling delays of up to 5 minutes, or immediately when the same settings are
+re-applied; a normal quit is not a crash. Pause, resume, quit
 and shutdown reach every child and close their Job Objects, so no child is left
 behind.
 
@@ -131,6 +131,24 @@ is not waited on by plain redirection; pipe its output through a cmdlet such as
 PowerShell and `cmd.exe`; `cmd.exe` does not wait for a GUI-subsystem program
 interactively, so use `start /wait` or a pipe when its exit status matters.
 
+### Wallpaper Engine scenes
+
+If Wallpaper Engine is installed through Steam, "Add Wallpaper Engine" in the
+library adds your subscribed scenes and videos with their titles and previews.
+"Add folder" adds a single project. Web wallpapers are not supported and are
+left out. Scenes use the shaders and materials of your own Wallpaper Engine
+installation: frame-blood only reads them, and does not include or copy them.
+
+Scenes are drawn with Direct3D 11 at up to 30 frames per second. Working today:
+image layers with their position, colour and blending, effects with one or
+several passes, and animated textures. Not working yet: particles, sound, text,
+scripts, puppet animation, video textures, audio-reactive effects, bloom, camera
+parallax, and 3D or perspective scenes.
+
+The library marks a scene as "Partial" and says why when it finds something it
+cannot draw. Most scenes are partial today, many only for lack of particles.
+Some lose their main picture, and a scene can still look wrong without being
+marked.
 ### Start with Windows
 
 The library window's Options card has a "Start with Windows" switch, off by
@@ -149,7 +167,7 @@ or delete the `frame-blood` value from
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, for example:
 `reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v frame-blood /f`.
 
-`--monitor` applies to `image`, `video` and `set`, defaults to `all`, and also
+`--monitor` applies to `image`, `video`, `scene` and `set`, defaults to `all`, and also
 accepts a list such as `1,2` of 1-based monitor numbers. Monitors are
 numbered from 1 in a stable order: left to right, then top to bottom, then size
 and device id (on a two-monitor layout with the primary at 0,0, the left
@@ -167,24 +185,26 @@ to stderr and exit non-zero; argument errors exit 2.
 
 `video` loops a local regular `.mp4`, `.webm`, `.mkv` or animated `.gif` behind
 the desktop icons until Ctrl+C or the console is closed, muted by default.
-Muted `.mp4`, `.webm` and `.mkv` files use Media Foundation: one playback
-thread owns one source reader and decoder, one D3D11 device, and per monitor a
-video processor with its own cover crop and a two-buffer DirectComposition
-swapchain. Present uses sync interval 0 so one monitor's refresh never delays
-the others, and the shared QPC clock is independent of monitor refresh rates.
-The UI thread only pumps messages and posts startup/error events. libmpv is not
-loaded when Media Foundation plays the file. Animated GIFs go straight to
-libmpv. If Media Foundation cannot open or decode a file, returns no
-hardware-decoded frame, or when `--volume 0..100` enables sound, libmpv is
-used when `libmpv-2.dll` is next to `frame_blood.exe` (currently sound is
-routed to libmpv for volume and sync; Media Foundation never selects an audio
-stream while muted); the libmpv fallback runs on the first monitor of its
-selected set only and prints one line when more than one monitor was requested.
-The manager splits a sound wallpaper across monitors into that first-monitor
-libmpv child and a muted Media Foundation child for the rest; a direct `video
---monitor 1,2 --volume` command keeps the single-monitor fallback limit. Otherwise
-frame-blood exits with a message that this format or sound needs libmpv and
-points to this README. URLs, network paths, playlists and other extensions are
+`.mp4`, `.webm` and `.mkv` files use Media Foundation: one playback thread owns
+one source reader and decoder, one D3D11 device, and per monitor a video
+processor with its own cover crop and a two-buffer DirectComposition swapchain.
+Present uses sync interval 0 so one monitor's refresh never delays the others,
+and the shared QPC clock is independent of monitor refresh rates. The UI thread
+only pumps messages and posts startup/error events. With `--volume 0..100`
+enabling sound, the same playback thread selects the first audio stream, asks
+the reader for 16-bit PCM matching the WASAPI mix format, renders it through a
+shared-mode WASAPI event-driven client at the configured volume, starts the
+client aligned with the first audio timestamp, and flushes and realigns it on
+loop seams and pause. When the audio device cannot be opened, the mix format is
+unsupported or the audio stream is rejected (for example an unsupported
+codec), one `audio disabled` line is logged and the video keeps playing
+silently; the file is not sent to libmpv. libmpv is not loaded when Media
+Foundation plays the file. Animated GIFs go straight to libmpv. If Media
+Foundation cannot open or decode a file or returns no hardware-decoded frame,
+libmpv is used when `libmpv-2.dll` is next to `frame_blood.exe`; the libmpv
+fallback runs on the first monitor of its selected set only and prints one line
+when more than one monitor was requested. Otherwise frame-blood exits with a
+message that this format needs libmpv and points to this README. URLs, network paths, playlists and other extensions are
 rejected before any window is created. Media Foundation reads the file as a
 byte stream, so it cannot resolve external references or paths. Exiting stops
 the playback thread before destroying the windows, including a bounded join
@@ -230,21 +250,21 @@ component of Windows; no additional codec binaries are distributed here.
 - Windows 10 or 11, x86-64
 - Blood 0.0.25 (pinned in `package.blood`)
 - Clang 16+; native builds also need `lld-link`, MSVC C++ Build Tools and the Windows SDK
-- Muted `.mp4`, `.webm` and `.mkv` video uses Windows Media Foundation and
-  needs no extra DLL. Optional: an LGPL build of `libmpv-2.dll` placed next to
-  `frame_blood.exe` in the repository root (`*.dll` is git-ignored; the DLL is
-  not distributed in this repository) for animated GIF, formats Media
-  Foundation cannot open on this machine, and `--volume` (routed to libmpv):
-  use the copy installed with frame-rust in its `bin` folder, or download a
-  build from [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild),
+- `.mp4`, `.webm` and `.mkv` video with or without sound uses Windows Media
+  Foundation and WASAPI and needs no extra DLL. Optional: an LGPL build of
+  `libmpv-2.dll` placed next to `frame_blood.exe` in the repository root (`*.dll`
+  is git-ignored; the DLL is not distributed in this repository) for animated
+  GIF and formats Media Foundation cannot open on this machine: use the copy
+  installed with frame-rust in its `bin` folder, or download a build from
+  [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild),
   tag `2026-12-19-af46702b05`. Expected SHA-256:
   `cf0c240d16cb0c0761c700e9f1ba0a93f0722b77e2241b6521c1cd625665d069`.
   It is LGPL-2.1-or-later and is loaded dynamically at runtime from the
   executable's own directory with safe DLL search flags only when Media
-  Foundation did not play the file, and is never loaded for muted supported
-  video. `image`, `--version`, `--help` and muted supported video work without
-  it; when a file needs libmpv and the DLL is missing, frame-blood prints a
-  clear error naming libmpv-2.dll and this README.
+  Foundation did not play the file, and is never loaded for supported video.
+  `image`, `--version`, `--help` and supported video work without it; when a
+  file needs libmpv and the DLL is missing, frame-blood prints a clear error
+  naming libmpv-2.dll and this README.
 - The C shim includes `windows.h`, so Clang needs the Windows SDK and MSVC
   headers and import libraries in the process environment; a plain shell does
   not set them, so `blood build` fails to compile the C sources. Start an x64

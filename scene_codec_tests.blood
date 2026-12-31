@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace frame_blood
+
+test "scene plan encodes a validated binary pass list" {
+    let plan = ScenePlan {
+        width: 1920u32
+        height: 1080u32
+        clear: [0.2f32, 0.3f32, 0.4f32, 1.0f32]
+    }
+    plan.targets.push(PlanTarget { w: 1920u32, h: 1080u32, format: 0u32 })
+    plan.targets.push(PlanTarget { w: 1920u32, h: 1080u32, format: 0u32 })
+    let px: Vec<u8> = std.Vec.filled(16u64, 1u8)
+    plan.textures.push(PlanTexture { w: 2u32, h: 2u32, rgba: px })
+    plan.passes.push(ScenePass {
+        vs: "void main() {}"
+        ps: "float4 main() : SV_Target { return 0; }"
+    })
+    plan.commands.push(PlanCommand { kind: 0u32, pass: 0u32, target: 1u32 })
+    plan.commands.push(PlanCommand { kind: 2u32, source: 1u32, target: 0u32 })
+    let bytes = match encode_plan(plan) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let r = std.bytes.Reader.new(bytes.view_of())
+    assert r.u32_le() == .Some(3u32)
+    assert r.u32_le() == .Some(1920u32)
+    assert r.u32_le() == .Some(1080u32)
+    assert r.u32_le() == .Some(0.2f32.to_bits())
+    assert r.u32_le() == .Some(0.3f32.to_bits())
+    assert r.u32_le() == .Some(0.4f32.to_bits())
+    assert r.u32_le() == .Some(1.0f32.to_bits())
+    assert r.u32_le() == .Some(2u32)
+    assert r.u32_le() == .Some(1920u32)
+    assert r.u32_le() == .Some(1080u32)
+    assert r.u32_le() == .Some(0u32)
+}
+
+test "scene plan encoding rejects invalid sizes and counts at the boundary" {
+    let empty = ScenePlan { width: 64u32, height: 64u32 }
+    let r: Result<Vec<u8>, str> = encode_plan(empty)
+    assert r is .Err(_)
+
+    let bad_dim = ScenePlan { width: 0u32, height: 64u32 }
+    bad_dim.targets.push(PlanTarget { w: 0u32, h: 64u32 })
+    let r2: Result<Vec<u8>, str> = encode_plan(bad_dim)
+    assert r2 is .Err(_)
+
+    let no_text = ScenePlan { width: 64u32, height: 64u32 }
+    no_text.targets.push(PlanTarget { w: 64u32, h: 64u32 })
+    no_text.passes.push(ScenePass { vs: "", ps: "b" })
+    no_text.commands.push(PlanCommand { kind: 0u32, pass: 0u32, target: 0u32 })
+    let r3: Result<Vec<u8>, str> = encode_plan(no_text)
+    assert r3 is .Err(_)
+
+    let huge = ScenePlan { width: 64u32, height: 64u32 }
+    huge.targets.push(PlanTarget { w: 64u32, h: 64u32 })
+    let big: Vec<u8> = std.Vec.filled(MAX_SHADER_BYTES + 1u64, 32u8)
+    let big_text = std.text.from_utf8_slice(big.view_of()) ?? ""
+    huge.passes.push(ScenePass { vs: big_text, ps: "b" })
+    huge.commands.push(PlanCommand { kind: 0u32, pass: 0u32, target: 0u32 })
+    let r4: Result<Vec<u8>, str> = encode_plan(huge)
+    assert r4 is .Err(_)
+
+    let bad_tex = ScenePlan { width: 64u32, height: 64u32 }
+    bad_tex.targets.push(PlanTarget { w: 64u32, h: 64u32 })
+    bad_tex.textures.push(PlanTexture { w: 4u32, h: 4u32, rgba: [1u8, 2u8] })
+    bad_tex.passes.push(ScenePass { vs: "a", ps: "b" })
+    bad_tex.commands.push(PlanCommand { kind: 0u32, pass: 0u32, target: 0u32 })
+    let r5: Result<Vec<u8>, str> = encode_plan(bad_tex)
+    assert r5 is .Err(_)
+
+    let bad_name = ScenePlan { width: 64u32, height: 64u32 }
+    bad_name.targets.push(PlanTarget { w: 64u32, h: 64u32 })
+    let pn = ScenePass { vs: "a", ps: "b" }
+    pn.uniforms.push(UniformAssign { name: "bad name", kind: 0u32 })
+    bad_name.passes.push(pn)
+    bad_name.commands.push(PlanCommand { kind: 0u32, pass: 0u32, target: 0u32 })
+    let r6: Result<Vec<u8>, str> = encode_plan(bad_name)
+    assert r6 is .Err(_)
+
+    let many = ScenePlan { width: 64u32, height: 64u32 }
+    many.targets.push(PlanTarget { w: 64u32, h: 64u32 })
+    for _ in 0..(MAX_PLAN_PASSES + 1u64) {
+        many.passes.push(ScenePass { vs: "a", ps: "b" })
+    }
+    many.commands.push(PlanCommand { kind: 0u32, pass: 0u32, target: 0u32 })
+    let r7: Result<Vec<u8>, str> = encode_plan(many)
+    assert r7 is .Err(_)
+
+    // A pass may not read the target it writes.
+    let self_read = ScenePlan { width: 64u32, height: 64u32 }
+    self_read.targets.push(PlanTarget { w: 64u32, h: 64u32 })
+    self_read.targets.push(PlanTarget { w: 64u32, h: 64u32 })
+    let psr = ScenePass { vs: "a", ps: "b" }
+    psr.textures.push(TexBinding { name: "g_Texture0", kind: 1u32, index: 1u32, w: 64u32, h: 64u32 })
+    self_read.passes.push(psr)
+    self_read.commands.push(PlanCommand { kind: 0u32, pass: 0u32, target: 1u32 })
+    let r8: Result<Vec<u8>, str> = encode_plan(self_read)
+    assert r8 is .Err(_)
+
+    // Copy commands need matching targets; composites need a valid blend state.
+    let bad_copy = ScenePlan { width: 64u32, height: 64u32 }
+    bad_copy.targets.push(PlanTarget { w: 64u32, h: 64u32 })
+    bad_copy.targets.push(PlanTarget { w: 32u32, h: 32u32 })
+    bad_copy.passes.push(ScenePass { vs: "a", ps: "b" })
+    bad_copy.commands.push(PlanCommand { kind: 1u32, source: 1u32, target: 0u32 })
+    let r9: Result<Vec<u8>, str> = encode_plan(bad_copy)
+    assert r9 is .Err(_)
+
+    let bad_blend = ScenePlan { width: 64u32, height: 64u32 }
+    bad_blend.targets.push(PlanTarget { w: 64u32, h: 64u32 })
+    bad_blend.targets.push(PlanTarget { w: 64u32, h: 64u32 })
+    bad_blend.passes.push(ScenePass { vs: "a", ps: "b" })
+    bad_blend.commands.push(PlanCommand { kind: 2u32, source: 1u32, target: 0u32, blend: 9u32 })
+    let r10: Result<Vec<u8>, str> = encode_plan(bad_blend)
+    assert r10 is .Err(_)
+}
+
+test "scene plan uniform kinds match the renderer byte-size table" {
+    let types = ["float", "float2", "float3", "float4", "float4x4", "float3x3", "int", "uint"]
+    let kinds = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 6u32]
+    let floats = [1u64, 2u64, 3u64, 4u64, 16u64, 9u64, 1u64, 1u64]
+    let bytes = [4u64, 8u64, 12u64, 16u64, 64u64, 36u64, 4u64, 4u64]
+    for i in 0..types.len() {
+        assert kind_of_type(types[i]) == kinds[i]
+        assert kind_float_count(kinds[i]) == floats[i]
+        assert floats[i] * 4u64 == bytes[i]
+    }
+}

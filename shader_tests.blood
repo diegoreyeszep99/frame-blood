@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests for the Wallpaper Engine dialect to HLSL translator. All shader text here is synthetic.
+
+namespace frame_blood
+
+priv fn no_files() -> Vec<ShaderFile> {
+    Vec.new<ShaderFile>()
+}
+
+priv fn no_combos() -> Vec<ComboValue> {
+    Vec.new<ComboValue>()
+}
+
+priv fn combo(name: str, value: i64) -> Vec<ComboValue> {
+    let v: Vec<ComboValue> = []
+    v.push(ComboValue { name: name.clone(), value })
+    v
+}
+
+test "hlsl parses combo annotations including COMBO_OFF" {
+    let src = r#"
+// [COMBO] {"material":"lighting","combo":"LIGHTING","default":0}
+// [COMBO_OFF] {"material":"spec","combo":"SPECULAR","type":"options","default":0}
+// [COMBO] {"combo":"SCALE","default":3}
+void main() {}
+"#
+    let combos = parse_combo_defaults(src)
+    assert combos.len() == 3u64
+    assert combos[0].name == "LIGHTING" && combos[0].value == 0i64
+    assert combos[1].name == "SPECULAR" && combos[1].value == 0i64
+    assert combos[2].name == "SCALE" && combos[2].value == 3i64
+}
+
+test "hlsl preprocessor selects HLSL branches and treats undefined combos as zero" {
+    let vert = r#"
+attribute vec3 a_Position;
+#ifdef HLSL
+attribute vec2 a_TexCoord;
+#endif
+#ifndef HLSL
+attribute vec2 a_Never;
+#endif
+#if MASK == 1
+varying vec2 v_Mask;
+#endif
+#if !defined(MASK) || MASK == 0
+varying vec2 v_Base;
+#endif
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+}
+"#
+    let frag = r#"
+varying vec2 v_Base;
+void main() { gl_FragColor = vec4(1.0); }
+"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    assert pair.vert.hlsl.contains("float2 a_TexCoord : TEXCOORD0;")
+    assert !pair.vert.hlsl.contains("a_Never")
+    assert !pair.vert.hlsl.contains("v_Mask")
+    assert pair.vert.hlsl.contains("float2 v_Base : TEXCOORD0;")
+    assert pair.frag.hlsl.contains("float2 v_Base : TEXCOORD0;")
+}
+
+test "hlsl combo override turns on a guarded varying" {
+    let vert = r#"
+// [COMBO] {"combo":"MASK","default":0}
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+#if MASK == 1
+varying vec2 v_Mask;
+#endif
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+#if MASK == 1
+    v_Mask = a_TexCoord;
+#endif
+}
+"#
+    let frag = r#"
+#if MASK == 1
+varying vec2 v_Mask;
+#endif
+void main() {
+    gl_FragColor = vec4(1.0);
+#if MASK == 1
+    gl_FragColor.rg = v_Mask;
+#endif
+}
+"#
+    let pair = translate_pair(vert, frag, no_files(), combo("MASK", 1i64))?
+    assert pair.vert.hlsl.contains("#define MASK 1")
+    assert pair.vert.hlsl.contains("float2 v_Mask : TEXCOORD0;")
+    assert pair.frag.hlsl.contains("float2 v_Mask : TEXCOORD0;")
+    assert pair.frag.hlsl.contains("IN.v_Mask")
+}
+
+test "hlsl preprocessor #elif, #define and #undef" {
+    let vert = r#"
+#define LOCAL 2
+#if LOCAL == 1
+attribute vec3 a_One;
+#elif LOCAL == 2
+attribute vec3 a_Two;
+#else
+attribute vec3 a_Three;
+#endif
+#undef LOCAL
+#ifdef LOCAL
+attribute vec3 a_After;
+#endif
+void main() {
+    gl_Position = vec4(a_Two, 1.0);
+}
+"#
+    let frag = r#"void main() { gl_FragColor = vec4(0.0); }"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    assert pair.vert.hlsl.contains("a_Two")
+    assert !pair.vert.hlsl.contains("a_One")
+    assert !pair.vert.hlsl.contains("a_Three")
+    assert !pair.vert.hlsl.contains("a_After")
+}
+
+test "hlsl include expansion, deduplication and missing include error" {
+    let inc: Vec<ShaderFile> = []
+    inc.push(ShaderFile {
+        name: "common.h"
+        text: "#define MAGIC 7\nfloat helper(float x) { return x * MAGIC; }\n"
+    })
+    inc.push(ShaderFile {
+        name: "nested.h"
+        text: "#include \"common.h\"\n"
+    })
+    let frag = r#"
+#include "common.h"
+#include "nested.h"
+void main() {
+    gl_FragColor = vec4(helper(1.0));
+}
+"#
+    let stage = translate_stage(.Fragment, frag, inc, no_combos())?
+    assert stage.hlsl.contains("float helper(float x)")
+    // Included once even though two files ask for it.
+    let first = find_opt(stage.hlsl, "float helper(float x)")
+    assert first is .Some(_)
+    let missing = r#"
+#include "absent.h"
+void main() { gl_FragColor = vec4(0.0); }
+"#
+    let r: Result<TranslatedStage, ShaderError> =
+        translate_stage(.Fragment, missing, inc, no_combos())
+    match r {
+        .Err(.MissingInclude) => {},
+        _ => assert false,
+    }
+}
+
+test "hlsl unsupported require only fails when the module is called" {
+    let unused = r#"
+#require LightingV1
+void main() { gl_FragColor = vec4(1.0); }
+"#
+    let ok = translate_stage(.Fragment, unused, no_files(), no_combos())?
+    assert ok.hlsl.contains("float4 main() : SV_Target")
+    assert !ok.hlsl.contains("LightingV1")
+    let used = r#"
+#require LightingV1
+void main() { gl_FragColor = vec4(PerformLighting_V1(1.0)); }
+"#
+    let r: Result<TranslatedStage, ShaderError> =
+        translate_stage(.Fragment, used, no_files(), no_combos())
+    match r {
+        .Err(.UnsupportedRequire) => {},
+        _ => assert false,
+    }
+}
+
+test "hlsl types, casts and prelude helpers map to HLSL" {
+    let frag = r#"
+uniform vec4 g_Color;
+void main() {
+    vec2 a = vec2(1.0, 2.0);
+    vec3 b = CAST3(0.5);
+    mat3 m = mat3(a, vec2(0.0), vec2(1.0));
+    vec3 r = b + vec3(m[0], 1.0);
+    float k = atan(a.y, a.x);
+    r.x = fract(r.x) + mod(r.x, 2.0) + mix(r.x, r.y, 0.5);
+    gl_FragColor = vec4(r, k);
+}
+"#
+    let stage = translate_stage(.Fragment, frag, no_files(), no_combos())?
+    assert stage.hlsl.contains("float2 a = float2(1.0, 2.0);")
+    assert stage.hlsl.contains("float3 b = CAST3(0.5);")
+    assert stage.hlsl.contains("float3x3 m = float3x3(a, (float2)(0.0), (float2)(1.0));")
+    assert stage.hlsl.contains("atan2(a.y, a.x)")
+    assert stage.hlsl.contains("#define mix lerp")
+    assert stage.hlsl.contains("#define fract frac")
+    assert stage.hlsl.contains("float mod(float x, float y)")
+    assert stage.hlsl.contains("float4 main() : SV_Target")
+}
+
+test "hlsl samplers, aliases, sampling calls and uniform annotations" {
+    let vert = r#"
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_TexCoord;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_TexCoord = a_TexCoord.xyxy;
+}
+"#
+    let frag = r#"
+uniform sampler2D g_Texture0; // {"hidden":true}
+uniform sampler2D g_Texture1; // {"default":"util/white","combo":"MASK"}
+uniform sampler2DComparison g_Texture2; // {"hidden":true}
+uniform float g_Brightness; // {"material":"Brightness","default":1.5}
+uniform vec3 g_Color; // {"material":"Color","default":"1 0 0"}
+#define ALIAS g_Texture1
+varying vec4 v_TexCoord;
+void main() {
+    vec4 sample = texSample2D(g_Texture0, v_TexCoord.xy) * g_Brightness;
+    sample.rgb *= texSample2D(ALIAS, v_TexCoord.xy).rgb * g_Color;
+    float shadow = texSample2DCompare(g_Texture2, v_TexCoord.xy, 0.5).r;
+    float lod = texSample2DLod(g_Texture0, v_TexCoord.xy, 1.0).r;
+    float grad = texSample2DGrad(g_Texture0, v_TexCoord.xy, v_TexCoord.xy, v_TexCoord.xy).r;
+    gl_FragColor = sample + vec4(shadow, lod, grad, 0.0);
+}
+"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    let f = pair.frag.hlsl
+    assert f.contains("Texture2D g_Texture0 : register(t0);")
+    assert f.contains("SamplerState g_Texture0_s : register(s0);")
+    assert f.contains("SamplerComparisonState g_Texture2_s : register(s2);")
+    assert f.contains("g_Texture0.Sample(g_Texture0_s, v_TexCoord.xy)")
+    assert f.contains("g_Texture1.Sample(g_Texture1_s, v_TexCoord.xy)")
+    assert f.contains("g_Texture2.SampleCmp(g_Texture2_s, v_TexCoord.xy, 0.5)")
+    assert f.contains("g_Texture0.SampleLevel(g_Texture0_s, v_TexCoord.xy, 1.0)")
+    assert f.contains("g_Texture0.SampleGrad(g_Texture0_s, v_TexCoord.xy, v_TexCoord.xy, v_TexCoord.xy)")
+    assert f.contains("_we_sample")
+    assert !f.contains("vec4 sample")
+    assert f.contains("cbuffer _WeUniforms : register(b0)")
+    assert f.contains("float g_Brightness;")
+    assert f.contains("float3 g_Color;")
+    assert f.contains("#define ALIAS g_Texture1")
+
+    let uniforms = pair.frag.uniforms
+    assert uniforms.len() == 2u64
+    assert uniforms[0].name == "g_Brightness"
+    assert uniforms[0].material == "Brightness"
+    assert uniforms[0].has_default && !uniforms[0].default_is_text
+    assert uniforms[0].default_number == 1.5f64
+    assert uniforms[1].name == "g_Color"
+    assert uniforms[1].default_is_text && uniforms[1].default_text == "1 0 0"
+    let samplers = pair.frag.samplers
+    assert samplers.len() == 3u64
+    assert samplers[1].default_texture == "util/white" && samplers[1].combo == "MASK"
+    assert samplers[2].is_comparison
+}
+
+test "hlsl vertex sampling uses SampleLevel with zero lod" {
+    let vert = r#"
+uniform sampler2D g_Texture0;
+attribute vec3 a_Position;
+void main() {
+    vec2 uv = vec2(a_Position.xy);
+    vec4 t = texSample2D(g_Texture0, uv);
+    gl_Position = vec4(a_Position + vec3(t.xyz * 0.0), 1.0);
+}
+"#
+    let frag = r#"void main() { gl_FragColor = vec4(1.0); }"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    assert pair.vert.hlsl.contains("g_Texture0.SampleLevel(g_Texture0_s, uv, 0.0)")
+}
+
+test "hlsl attributes and varyings become structs with matching semantics and widths" {
+    let vert = r#"
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_TexCoord;
+varying vec2 v_Extra;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_TexCoord = a_TexCoord.xyxy;
+    v_Extra = a_TexCoord;
+}
+"#
+    let frag = r#"
+varying vec2 v_TexCoord;
+varying vec2 v_Scroll;
+void main() {
+    gl_FragColor = vec4(v_TexCoord, v_Scroll);
+}
+"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    let v = pair.vert.hlsl
+    let f = pair.frag.hlsl
+    assert v.contains("struct VSIn {")
+    assert v.contains("float3 a_Position : POSITION;")
+    assert v.contains("float2 a_TexCoord : TEXCOORD0;")
+    assert v.contains("struct VSOut {")
+    assert v.contains("float4 gl_Position : SV_POSITION;")
+    assert v.contains("float4 v_TexCoord : TEXCOORD0;")
+    assert v.contains("float2 v_Extra : TEXCOORD1;")
+    assert v.contains("v_TexCoord = a_TexCoord.xyxy;")
+    assert f.contains("struct PSIn {")
+    assert f.contains("float4 v_TexCoord : TEXCOORD0;")
+    // Unmatched fragment varying is a zero local, not a stage input.
+    assert !f.contains("v_Scroll :")
+    assert f.contains("float2 v_Scroll;")
+    assert f.contains("v_Scroll = (float2)(0.0);")
+    assert f.contains("v_TexCoord = IN.v_TexCoord;")
+    assert f.contains("v_Scroll")
+}
+
+test "hlsl fragment builtins: gl_FragColor, gl_FragCoord and discard" {
+    let vert = r#"
+attribute vec3 a_Position;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+}
+"#
+    let frag = r#"
+void main() {
+    if (gl_FragCoord.x < 1.0) discard;
+    gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);
+    gl_FragColor.rgb *= 0.5;
+}
+"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    let f = pair.frag.hlsl
+    assert f.contains("float4 gl_FragCoord : SV_Position;")
+    assert f.contains("gl_FragCoord.x")
+    assert f.contains("discard;")
+    assert f.contains("gl_FragColor = float4(1.0, 0.0, 0.0, 1.0);")
+    assert f.contains("gl_FragColor.rgb *= 0.5;")
+    assert f.contains("float4 main(PSIn IN) : SV_Target")
+}
+
+test "hlsl vertex builtins and gl_ViewportIndex varying" {
+    let vert = r#"
+in uint gl_InstanceID;
+varying uint gl_ViewportIndex;
+attribute vec3 a_Position;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    gl_ViewportIndex = gl_InstanceID;
+}
+"#
+    let frag = r#"void main() { gl_FragColor = vec4(0.0); }"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    let v = pair.vert.hlsl
+    assert v.contains("uint gl_InstanceID : SV_InstanceID;")
+    assert v.contains("uint gl_ViewportIndex : SV_ViewportArrayIndex;")
+    assert v.contains("gl_ViewportIndex = gl_InstanceID;")
+}
+
+test "hlsl matrix names keep constructor and mul order for the transpose convention" {
+    let vert = r#"
+uniform mat4 g_Mvp;
+uniform mat4x3 g_Bones[2];
+attribute vec3 a_Position;
+attribute vec4 a_Weights;
+varying vec2 v_UV;
+void main() {
+    vec3 p = mul(vec4(a_Position, 1.0), g_Bones[0]);
+    vec3 n = vec3(1.0, 0.0, 0.0);
+    mat3 t = mat3(n, n, n);
+    vec3 q = mul(p, t);
+    gl_Position = mul(vec4(q, 1.0), g_Mvp);
+    v_UV = a_Weights.xy;
+}
+"#
+    let frag = r#"
+varying vec2 v_UV;
+void main() { gl_FragColor = vec4(v_UV, 0.0, 1.0); }
+"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    let v = pair.vert.hlsl
+    assert v.contains("row_major float4x4 g_Mvp;")
+    assert v.contains("row_major float4x3 g_Bones[2];")
+    assert v.contains("float3 p = mul(float4(a_Position, 1.0), g_Bones[0]);")
+    assert v.contains("float3x3 t = float3x3(n, n, n);")
+    assert v.contains("float3 q = mul(p, t);")
+    assert v.contains("gl_Position = mul(float4(q, 1.0), g_Mvp);")
+}
+
+test "hlsl reserved identifiers are renamed outside comments and members" {
+    let frag = r#"
+struct_like = 1.0;
+void main() {
+    // sample stays in comments
+    vec4 sample = vec4(1.0);
+    vec4 linear = sample.xyzx;
+    gl_FragColor = linear;
+}
+"#
+    let stage = translate_stage(.Fragment, frag, no_files(), no_combos())?
+    assert stage.hlsl.contains("// sample stays in comments")
+    assert stage.hlsl.contains("float4 _we_sample = (float4)(1.0);")
+    assert stage.hlsl.contains("float4 _we_linear = _we_sample.xyzx;")
+    assert stage.hlsl.contains("gl_FragColor = _we_linear;")
+}
+
+test "hlsl fragment input mirrors vertex output order so registers match" {
+    let vert = r#"
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_TexCoord;
+varying vec3 v_Normal;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_TexCoord = vec4(a_TexCoord, 0.0, 1.0);
+    v_Normal = vec3(a_TexCoord, 0.0);
+}
+"#
+    let frag = r#"
+varying vec2 v_TexCoord;
+void main() {
+    gl_FragColor = vec4(v_TexCoord, 0.0, 1.0);
+}
+"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    let f = pair.frag.hlsl
+    // D3D11 links stages by register; the PS input struct keeps the SV_Position slot
+    // and the unused v_Normal slot so v_TexCoord lands in the same register as the VS output.
+    assert f.contains("struct PSIn {\n    float4 _we_position : SV_Position;\n    float4 v_TexCoord : TEXCOORD0;\n    float3 v_Normal : TEXCOORD1;\n};")
+    assert f.contains("v_TexCoord = IN.v_TexCoord;")
+}
+
+test "hlsl fragment gl_FragCoord takes the first input register" {
+    let vert = r#"
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_UV;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_UV = a_TexCoord;
+}
+"#
+    let frag = r#"
+varying vec2 v_UV;
+void main() {
+    if (gl_FragCoord.x < 1.0) discard;
+    gl_FragColor = vec4(v_UV, 0.0, 1.0);
+}
+"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    let f = pair.frag.hlsl
+    assert f.contains("struct PSIn {\n    float4 gl_FragCoord : SV_Position;\n    float2 v_UV : TEXCOORD0;\n};")
+    assert f.contains("gl_FragCoord = IN.gl_FragCoord;")
+    assert f.contains("v_UV = IN.v_UV;")
+}
+
+test "hlsl wider fragment varying converts the narrower vertex varying" {
+    let vert = r#"
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_UV;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_UV = a_TexCoord;
+}
+"#
+    let frag = r#"
+varying vec4 v_UV;
+void main() {
+    gl_FragColor = v_UV;
+}
+"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    let f = pair.frag.hlsl
+    assert f.contains("struct PSIn {\n    float4 _we_position : SV_Position;\n    float2 v_UV : TEXCOORD0;\n};")
+    assert f.contains("float4 v_UV;")
+    assert f.contains("v_UV = float4(IN.v_UV, 0.0, 0.0);")
+}
+
+test "hlsl array varyings advance the semantic index by their combo size" {
+    let vert = r#"
+// [COMBO] {"combo":"COUNT","default":2}
+attribute vec3 a_Position;
+varying vec2 v_UV[COUNT];
+varying vec4 v_Color;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_UV[0] = vec2(0.0);
+    v_Color = vec4(1.0);
+}
+"#
+    let frag = r#"
+// [COMBO] {"combo":"COUNT","default":2}
+varying vec2 v_UV[COUNT];
+varying vec4 v_Color;
+void main() {
+    gl_FragColor = vec4(v_UV[0], v_Color.zw);
+}
+"#
+    let pair = translate_pair(vert, frag, no_files(), no_combos())?
+    assert pair.vert.hlsl.contains("float2 v_UV[COUNT] : TEXCOORD0;")
+    assert pair.vert.hlsl.contains("float4 v_Color : TEXCOORD2;")
+    assert pair.frag.hlsl.contains("float4 v_Color : TEXCOORD2;")
+}
+
+priv fn if_shader(expr: str, decl: str) -> str {
+    "#if ${expr}\n${decl}\n#endif\nvoid main() { gl_FragColor = vec4(0.0); }\n"
+}
+
+test "hlsl include expansion stops self includes, caps depth and total size" {
+    let self_files: Vec<ShaderFile> = []
+    self_files.push(ShaderFile { name: "self.h", text: "#include \"self.h\"\nfloat once;\n" })
+    let frag = "#include \"self.h\"\nvoid main() { gl_FragColor = vec4(once); }\n"
+    let stage = translate_stage(.Fragment, frag, self_files, no_combos())?
+    assert stage.hlsl.contains("float once;")
+    let stripped = stage.hlsl.replace("float once;", "")
+    assert stage.hlsl.len() - stripped.len() == 11u64
+
+    let chain: Vec<ShaderFile> = []
+    for i in 0..20u64 {
+        if i + 1u64 < 20u64 {
+            chain.push(ShaderFile { name: "h${i}.h", text: "#include \"h${i + 1u64}.h\"\n" })
+        } else {
+            chain.push(ShaderFile { name: "h${i}.h", text: "float leaf_h;\n" })
+        }
+    }
+    let deep = translate_stage(
+        .Fragment, "#include \"h0.h\"\nvoid main() { gl_FragColor = vec4(leaf_h); }\n", chain, no_combos(),
+    )
+    match deep {
+        .Err(.IncludeTooDeep(name)) => assert name == "h16.h",
+        _ => assert false,
+    }
+
+    let pad: str = ""
+    for _ in 0..120u64 {
+        pad.push("x")
+    }
+    let big: Vec<ShaderFile> = []
+    big.push(ShaderFile { name: "big.h", text: "float ${pad};\n" })
+    let src = "#include \"big.h\"\n"
+    let visited: Vec<str> = []
+    let too_small: Result<str, ShaderError> =
+        expand_includes_limited(src, big, mut visited, 0u64, 40u64)
+    assert too_small is .Err(.Malformed)
+    let visited2: Vec<str> = []
+    let fits: Result<str, ShaderError> =
+        expand_includes_limited(src, big, mut visited2, 0u64, 1024u64)
+    assert fits is .Ok(_)
+}
+
+test "hlsl preprocessor #if caps expression depth and rejects malformed expressions" {
+    let deep_expr: str = ""
+    for _ in 0..200u64 {
+        deep_expr.push("(")
+    }
+    deep_expr.push("1")
+    for _ in 0..200u64 {
+        deep_expr.push(")")
+    }
+    let deep = translate_stage(.Fragment, if_shader(deep_expr, "varying vec2 v_Deep;"), no_files(), no_combos())
+    assert deep is .Err(.Malformed)
+
+    let unary: str = ""
+    for _ in 0..200u64 {
+        unary.push("!")
+    }
+    unary.push("1")
+    let deep_unary = translate_stage(.Fragment, if_shader(unary, "varying vec2 v_Unary;"), no_files(), no_combos())
+    assert deep_unary is .Err(.Malformed)
+}
+
+test "hlsl preprocessor #if arithmetic wraps instead of trapping" {
+    let wrapping: Vec<str> = []
+    wrapping.push("9223372036854775807 + 1 == -9223372036854775807 - 1")
+    wrapping.push("9223372036854775807 * 2 == -2")
+    wrapping.push("(-9223372036854775807 - 1) / -1 == -9223372036854775807 - 1")
+    wrapping.push("(-9223372036854775807 - 1) % -1 == 0")
+    wrapping.push("-(-9223372036854775807 - 1) == -9223372036854775807 - 1")
+    wrapping.push("0 - 5 == -5")
+    for expr in wrapping {
+        let stage = translate_stage(.Fragment, if_shader(expr, "varying vec2 v_Wrapped;"), no_files(), no_combos())?
+        assert stage.hlsl.contains("v_Wrapped")
+    }
+    let huge_hex = translate_stage(
+        .Fragment, if_shader("0x1FFFFFFFFFFFFFFFFF", "varying vec2 v_Bad;"), no_files(), no_combos(),
+    )
+    assert huge_hex is .Err(.Malformed)
+    let huge_dec = translate_stage(
+        .Fragment, if_shader("99999999999999999999999999", "varying vec2 v_Bad;"), no_files(), no_combos(),
+    )
+    assert huge_dec is .Err(.Malformed)
+}
+
+test "hlsl shader source, defines, requires and varying arrays are bounded" {
+    let huge: Vec<u8> = std.Vec.filled(MAX_SHADER_SOURCE_BYTES + 1u64, 32u8)
+    let huge_text = std.text.from_utf8_slice(huge.view_of()) ?? ""
+    let huge_pair = translate_pair(huge_text, "void main() { gl_FragColor = vec4(0.0); }", no_files(), no_combos())
+    assert huge_pair is .Err(.Malformed)
+
+    let v = "attribute vec3 a_Position;\nvarying vec4 v_Big[64];\nvoid main() { gl_Position = vec4(a_Position, 1.0); }\n"
+    let f = "varying vec4 v_Big[64];\nvoid main() { gl_FragColor = v_Big[0]; }\n"
+    let arr = translate_pair(v, f, no_files(), no_combos())
+    assert arr is .Err(.Malformed)
+    let ok_v = "attribute vec3 a_Position;\nvarying vec4 v_Ok[13];\nvoid main() { gl_Position = vec4(a_Position, 1.0); }\n"
+    let ok_f = "varying vec4 v_Ok[13];\nvoid main() { gl_FragColor = v_Ok[0]; }\n"
+    assert translate_pair(ok_v, ok_f, no_files(), no_combos()) is .Ok(_)
+
+    let many_defs: str = ""
+    for i in 0..400u64 {
+        many_defs.push("#define D${i} 1\n")
+    }
+    many_defs.push("void main() { gl_FragColor = vec4(0.0); }\n")
+    let defs_res = translate_stage(.Fragment, many_defs, no_files(), no_combos())
+    assert defs_res is .Err(.Malformed)
+
+    let many_req: str = ""
+    for i in 0..40u64 {
+        many_req.push("#require Lighting${i}\n")
+    }
+    many_req.push("void main() { gl_FragColor = vec4(0.0); }\n")
+    let req_res = translate_stage(.Fragment, many_req, no_files(), no_combos())
+    assert req_res is .Err(.Malformed)
+}
+
+test "hlsl combo names match source macros case-insensitively" {
+    let vert = r#"
+uniform vec4 g_Texture0Rotation;
+uniform vec2 g_Texture0Translation;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+#if SPRITESHEET
+    v_TexCoord = g_Texture0Translation + a_TexCoord;
+#else
+    v_TexCoord = a_TexCoord;
+#endif
+}
+"#
+    let frag = r#"
+varying vec2 v_TexCoord;
+uniform vec4 g_Color4;
+uniform float g_Brightness;
+void main() {
+#ifndef VERSION
+    gl_FragColor = vec4(v_TexCoord, 0.0, 1.0) * g_Brightness;
+#else
+    gl_FragColor = vec4(v_TexCoord, 0.0, 1.0) * g_Color4;
+#endif
+}
+"#
+    let overrides: Vec<ComboValue> = combo("spritesheet", 1i64)
+    overrides.push(ComboValue { name: "version", value: 2i64 })
+    let pair = translate_pair(vert, frag, no_files(), overrides)?
+    assert pair.vert.hlsl.contains("#define SPRITESHEET 1")
+    assert pair.frag.hlsl.contains("#define VERSION 2")
+    assert pair.vert.hlsl.contains("g_Texture0Translation + a_TexCoord")
+    assert pair.frag.hlsl.contains("g_Color4")
+}

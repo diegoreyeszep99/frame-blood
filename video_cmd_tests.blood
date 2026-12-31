@@ -213,18 +213,15 @@ test "media content reports gif and video kinds" {
     }
 }
 
-test "player selection uses Media Foundation only for muted video" {
-    assert choose_backend(.Video, false, false, false) == .MediaFoundation
-    assert choose_backend(.Video, false, true, false) == .MediaFoundation
-    assert choose_backend(.Gif, false, true, false) == .LibMpv
-    assert choose_backend(.Gif, false, false, false) == .Unsupported
-    assert choose_backend(.Gif, false, true, true) == .LibMpv
-    assert choose_backend(.Gif, false, false, true) == .Unsupported
-    assert choose_backend(.Video, true, true, false) == .LibMpv
-    assert choose_backend(.Video, true, false, false) == .Unsupported
-    assert choose_backend(.Video, false, true, true) == .LibMpv
-    assert choose_backend(.Video, false, false, true) == .Unsupported
-    assert choose_backend(.Video, true, false, true) == .Unsupported
+test "player selection uses Media Foundation for video and libmpv for gif or fallback" {
+    assert choose_backend(.Video, false, false) == .MediaFoundation
+    assert choose_backend(.Video, true, false) == .MediaFoundation
+    assert choose_backend(.Video, true, true) == .LibMpv
+    assert choose_backend(.Video, false, true) == .Unsupported
+    assert choose_backend(.Gif, true, false) == .LibMpv
+    assert choose_backend(.Gif, false, false) == .Unsupported
+    assert choose_backend(.Gif, true, true) == .LibMpv
+    assert choose_backend(.Gif, false, true) == .Unsupported
 }
 
 test "missing libmpv messages name libmpv and the README" {
@@ -260,7 +257,7 @@ test "media path error messages name the path and the problem" {
 }
 
 test "video command rejects a disguised m3u before opening a window" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         let m3u = std.bytes.of_str("#EXTM3U\n#EXTINF:1,clip\nclip.mp4\n")
         std.sys.Fs.write("fake.mp4", m3u)?
         assert run(["video", "fake.mp4"])? == 1
@@ -270,7 +267,7 @@ test "video command rejects a disguised m3u before opening a window" {
 }
 
 test "video command rejects plain text before opening a window" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         let text = std.bytes.of_str("hello world")
         std.sys.Fs.write("text.mp4", text)?
         assert run(["video", "text.mp4"])? == 1
@@ -279,7 +276,7 @@ test "video command rejects plain text before opening a window" {
 }
 
 test "video command rejects an empty file before opening a window" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         let empty: Vec<u8> = []
         std.sys.Fs.write("empty.mp4", empty)?
         assert run(["video", "empty.mp4"])? == 1
@@ -288,7 +285,7 @@ test "video command rejects an empty file before opening a window" {
 }
 
 test "video command rejects a file shorter than its signature before opening a window" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         let short: Vec<u8> = [71, 73, 70, 56]
         std.sys.Fs.write("short.gif", short)?
         assert run(["video", "short.gif"])? == 1
@@ -297,7 +294,7 @@ test "video command rejects a file shorter than its signature before opening a w
 }
 
 test "video command reports a missing file before opening a window" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         assert run(["video", "missing.mp4"])? == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: video file not found: 'missing.mp4'\n"
@@ -305,7 +302,7 @@ test "video command reports a missing file before opening a window" {
 }
 
 test "video command rejects a playlist extension before opening a window" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop } {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
         assert run(["video", "list.m3u"])? == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: unsupported video format (use .mp4, .webm, .mkv or .gif): 'list.m3u'\n"

@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/scene/src/jsonc.rs, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+/// Bytes of a JSON number token, as written (keeps the exact digits).
+priv fn doc_number_text(n: std.json.DocNode) -> str {
+    let raw = n.raw_bytes()
+    std.text.from_utf8_slice(raw) ?? ""
+}
+
+priv fn json_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+/// Strips a UTF-8 BOM, `//` and `/* */` comments outside quoted strings, and trailing
+/// commas immediately before `}` or `]`. Pure, bounded by the caller's input size limit.
+pub fn sanitize_jsonc(input: str) -> str {
+    let src = if input.len() >= 3u64 && input.byte(0u64) == 0xEFu8
+        && input.byte(1u64) == 0xBBu8 && input.byte(2u64) == 0xBFu8
+    {
+        input[3u64..input.len()].clone()
+    } else {
+        input.clone()
+    }
+    let len = src.len()
+    let no_comments: Vec<u8> = Vec.with_capacity_u8(len)
+    let i: u64 = 0u64
+    let in_str = false
+    let escaped = false
+    while i < len {
+        let b = src.byte(i)
+        if in_str {
+            no_comments.push(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            no_comments.push(b)
+            i += 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < len {
+            if src.byte(i + 1u64) == '/' {
+                i += 2u64
+                while i < len && src.byte(i) != '\n' {
+                    i += 1u64
+                }
+                continue
+            }
+            if src.byte(i + 1u64) == '*' {
+                i += 2u64
+                while i + 1u64 < len && !(src.byte(i) == '*' && src.byte(i + 1u64) == '/') {
+                    if src.byte(i) == '\n' {
+                        no_comments.push(10u8)
+                    }
+                    i += 1u64
+                }
+                i = std.num.min(i + 2u64, len)
+                continue
+            }
+        }
+        no_comments.push(b)
+        i += 1u64
+    }
+
+    let nb = no_comments.view_of()
+    let nlen = nb.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(nlen)
+    let j: u64 = 0u64
+    in_str = false
+    escaped = false
+    while j < nlen {
+        let b = nb[j]
+        if in_str {
+            out.push(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            j += 1u64
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push(b)
+            j += 1u64
+            continue
+        }
+        if b == ',' {
+            let k = j + 1u64
+            while k < nlen && json_is_space(nb[k]) {
+                k += 1u64
+            }
+            if k < nlen && (nb[k] == '}' || nb[k] == ']') {
+                j += 1u64
+                continue
+            }
+        }
+        out.push(b)
+        j += 1u64
+    }
+    std.text.from_utf8(out) catch {
+        std.Malformed { .. } => src.clone(),
+    }
+}

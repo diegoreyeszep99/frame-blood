@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/scene/src/material.rs tests, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+test "parses material json with jsonc line comments" {
+    let jsonc = r#"{
+        "passes": [
+            {
+                "blending": "translucent", // trailing comment
+                "shader": "glass",
+                // full line comment
+                "textures": ["http://example.invalid/keep_url_slashes"]
+            }
+        ]
+    }"#
+    let mat = parse_material(jsonc)?
+    assert mat.passes.len() == 1u64
+    assert mat.passes[0].blending == .Some("translucent")
+    match mat.passes[0].shader {
+        .Some(s) => assert s == "glass",
+        .None => assert false,
+    }
+    assert mat.passes[0].textures.len() == 1u64
+    match mat.passes[0].textures[0] {
+        .Some(t) => assert t == "http://example.invalid/keep_url_slashes",
+        .None => assert false,
+    }
+}
+
+priv fn inspect_material_bytes(bytes: Vec<u8>) {
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => return
+    }
+    match parse_material(text) {
+        .Ok(mat) => {
+            for i in 0..mat.passes.len() {
+                let _ = mat.passes[i].shader
+                let _ = mat.passes[i].textures.len()
+            }
+        },
+        .Err(_) => {},
+    }
+    match parse_effect(text) {
+        .Ok(eff) => {
+            for i in 0..eff.passes.len() {
+                let _ = eff.passes[i].material
+            }
+        },
+        .Err(_) => {},
+    }
+    let _ = parse_model(text)
+    let _ = parse_particle(text)
+}
+
+test "arbitrary material effect and model json never traps" (seed: u64, mut t: std.Tape) {
+    let arbitrary: Vec<u8> = t.bytes(256u64)
+    assert arbitrary.len() <= 256u64
+    inspect_material_bytes(arbitrary)
+    let mat_seed = r#"{ "passes": [ { "blending": "translucent", "shader": "glass", "textures": ["a.tex", null] } ] }"#
+    inspect_material_bytes(mutate_bytes(std.bytes.of_str(mat_seed), mut t))
+    let eff_seed = r#"{ "version": 1, "name": "e", "passes": [ { "material": "materials/a.json", "target": "_rt_A" } ] }"#
+    inspect_material_bytes(mutate_bytes(std.bytes.of_str(eff_seed), mut t))
+    let model_seed = r#"{ "material": "materials/a.json", "puppet": "models/a.mdl", "autosize": true, "width": "10 20" }"#
+    inspect_material_bytes(mutate_bytes(std.bytes.of_str(model_seed), mut t))
+}
+
+test "lists the shaders used through effect and model definitions" {
+    let effect_json = r#"{
+        "version": 1,
+        "name": "shine",
+        "passes": [
+            {
+                "material": "materials/effects/shine_downsample2.json",
+                "target": "_rt_HalfCompoBuffer1",
+                "bind": [{ "name": "previous", "index": 0 }]
+            },
+            {
+                "material": "materials/effects/shine_combine.json",
+                "bind": [
+                    { "name": "_rt_HalfCompoBuffer1", "index": 0 },
+                    { "name": "previous", "index": 1 }
+                ]
+            }
+        ],
+        "fbos": [
+            { "name": "_rt_HalfCompoBuffer1", "scale": 2, "format": "rgba_backbuffer" }
+        ]
+    }"#
+    let eff = parse_effect(effect_json)?
+    assert eff.passes.len() == 2u64
+    assert eff.passes[0].target == .Some("_rt_HalfCompoBuffer1")
+    match eff.passes[1].material {
+        .Some(m) => assert m == "materials/effects/shine_combine.json",
+        .None => assert false,
+    }
+
+    let model_json = r#"{
+        "material": "materials/bg.json",
+        "puppet": "models/bg.mdl",
+        "width": "1920 1080",
+        "height": 1080,
+        "fullscreen": true
+    }"#
+    let model = parse_model(model_json)?
+    assert model.material == .Some("materials/bg.json")
+    assert model.puppet == .Some("models/bg.mdl")
+    assert model.fullscreen == .Some(true)
+    match model.width {
+        .Some(w) => assert w == 1920.0f64,
+        .None => assert false,
+    }
+    match model.height {
+        .Some(h) => assert h == 1080.0f64,
+        .None => assert false,
+    }
+
+    let particle_json = r#"{
+        "material": "materials/presets/rainperspective.json",
+        "maxcount": 512,
+        "emitter": [{ "name": "sphererandom", "rate": 400 }]
+    }"#
+    let particle = parse_particle(particle_json)?
+    assert particle.material == .Some("materials/presets/rainperspective.json")
+}

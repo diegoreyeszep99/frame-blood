@@ -2,9 +2,9 @@ namespace frame_blood
 
 // Commands: manager (no arguments), set, library, version, help, image and video.
 
-priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path> [--monitor all|primary|N|list]\n                              Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N|list]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. A list like 1,2 selects several monitors. Monitors are numbered from 1 left to right, then top to bottom.\n"
+priv const HELP: str = "frame-blood 0.1.0\n\nUsage:\n  frame-blood                 Start the manager in the tray with no console\n  frame-blood --version       Print the version\n  frame-blood --help          Show this help\n  frame-blood set <path> [--monitor all|primary|N|list]\n                              Store the wallpaper and tell a running manager to switch\n  frame-blood library         Open the wallpaper library window\n  frame-blood image <path> [--monitor all|primary|N|list]\n                              Show a static image behind the desktop icons until Ctrl+C\n  frame-blood video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]\n                              Loop a video or animated GIF behind the desktop icons until Ctrl+C (muted by default; automatic pause can be disabled with --no-pause)\n  frame-blood scene <folder> [--monitor all|primary|N|list] [--no-pause]\n                              Animate a Wallpaper Engine scene folder behind the desktop icons until Ctrl+C (needs Wallpaper Engine installed for its stock shaders; automatic pause can be disabled with --no-pause)\n\n--monitor defaults to all. A list like 1,2 selects several monitors. Monitors are numbered from 1 left to right, then top to bottom.\n"
 
-priv const USAGE: str = "Usage: frame-blood [--version | --help | set <path> [--monitor all|primary|N|list] | library | image <path> [--monitor all|primary|N|list] | video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
+priv const USAGE: str = "Usage: frame-blood [--version | --help | set <path> [--monitor all|primary|N|list] | library | image <path> [--monitor all|primary|N|list] | video <path> [--monitor all|primary|N|list] [--volume 0..100] [--no-pause] | scene <folder> [--monitor all|primary|N|list] [--no-pause]]\nRun 'frame-blood --help' for details.\n"
 
 pub struct SetRequest {
     pub path: str
@@ -19,6 +19,7 @@ pub enum Command {
     Library
     Image(ImageRequest)
     Video(VideoRequest)
+    Scene(SceneRequest)
     Invalid(str)
     Usage
 }
@@ -109,10 +110,20 @@ pub fn parse(args: [str]) -> Command {
             },
         }
     }
+    if args[0] == "scene" {
+        match parse_scene_args(args) {
+            .Ok(req) => {
+                return .Scene(req)
+            },
+            .Err(msg) => {
+                return .Invalid(msg)
+            },
+        }
+    }
     .Usage
 }
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } fails { std.sys.IoError } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, Desktop } fails { std.sys.IoError } {
     match parse(args) {
         .Version => {
             std.sys.Stdio.write_out("frame-blood 0.1.0\n")?
@@ -124,6 +135,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } fails
         },
         .Image(req) => show_image(req),
         .Video(req) => show_video(req),
+        .Scene(req) => show_scene(req),
         .Invalid(msg) => {
             let text = "frame-blood: $msg\n"
             std.sys.Stdio.write_err_bytes(text)?
@@ -148,14 +160,22 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, Desktop } fails
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } {
     provide { AppHost } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "thumbnail" {
+            return provide { LibraryHost } {
+                match parse_thumbnail_args(args) {
+                    .Ok(req) => run_thumbnail(req),
+                    .Err(_) => 2,
+                }
+            }
+        }
         let _ = AppHost.attach_console()
         try {
-            let args = std.os.args()
             match parse(args) {
-                .Library => provide { ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive } { run_library_startup() },
-                .Manager => provide { Desktop, ManagerHost, ui.WindowHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive } { run_manager()? },
+                .Library => provide { ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive, std.tasks.PoolTasks } { run_library_startup() },
+                .Manager => provide { Desktop, ManagerHost, ui.WindowHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive, std.tasks.PoolTasks } { run_manager()? },
                 .Set(req) => provide { Desktop, ManagerHost, SettingsLock } { run_set(req.path, req.monitor)? },
                 _ => provide { Desktop, ManagerHost } { run(args)? },
             }

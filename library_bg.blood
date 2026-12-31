@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Library background worker: resolves Wallpaper Engine project metadata (title, preview,
+// partial reason) in a task on its own thread and keeps a bounded disk cache next to
+// library.json. The window only sends jobs and applies finished results.
+
+namespace frame_blood
+
+pub const LIBRARY_CACHE_VERSION: u64 = 1u64
+pub const LIBRARY_CACHE_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const LIBRARY_CACHE_MAX_ENTRIES: u64 = 1000u64
+pub const WE_SCAN_MAX_DIRS: u64 = 2000u64
+const CACHE_PATH_MAX_BYTES: u64 = 32767u64
+
+@derive(std.Json)
+pub struct LibraryCacheItem {
+    pub path: str = ""
+    pub kind_scene: bool = true
+    pub title: str = ""
+    pub preview: str = ""
+    pub partial: str = ""
+    pub project_json: str = ""
+    pub project_stamp: i64 = 0i64
+    pub entry_path: str = ""
+    pub entry_stamp: i64 = 0i64
+}
+
+@derive(std.Json)
+pub struct LibraryCacheFile {
+    pub version: u64 = 1u64
+    pub items: Vec<LibraryCacheItem> = []
+}
+
+/// One library entry result for project items; plain picture/video files are not listed.
+pub struct BgEntry {
+    pub path: str = ""
+    pub is_scene: bool = true
+    pub title: str = ""
+    pub preview: str = ""
+    pub partial: str = ""
+}
+
+pub enum LibraryBgJob {
+    Resolve { paths: Vec<str> }
+    ScanWorkshop { steam_root: str }
+    InspectPicked { path: str }
+}
+
+pub enum LibraryBgResult {
+    Resolved { entries: Vec<BgEntry> }
+    WorkshopScanned { entries: Vec<BgEntry>, web: u64, other: u64, rejected: u64, error: str }
+    PickedInspected { source: str, found: bool, entry: BgEntry }
+}
+
+pub struct WorkshopScan {
+    pub entries: Vec<BgEntry> = []
+    pub web: u64 = 0u64
+    pub other: u64 = 0u64
+    pub rejected: u64 = 0u64
+    pub error: str = ""
+}
+
+pub fn library_cache_path(lib_path: str) -> str {
+    match folder_of(lib_path) {
+        .Some(dir) => native_path(std.path.join(dir, "library-cache.json")),
+        .None => "library-cache.json",
+    }
+}
+
+fn cache_text(path: str) -> bool {
+    if path.is_empty() || path.len() > CACHE_PATH_MAX_BYTES || !path_is_valid(path) {
+        return false
+    }
+    if path.len() < 3u64 || path.byte(1u64) != ':' {
+        return false
+    }
+    let d = path.byte(0u64)
+    let letter = (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+    let sep = path.byte(2u64)
+    letter && (sep == '\\' || sep == '/')
+}
+
+fn sanitize_cache_item(item: LibraryCacheItem) -> Option<LibraryCacheItem> {
+    if !cache_text(item.path) {
+        return .None
+    }
+    if !cache_text(item.project_json) || !cache_text(item.entry_path) {
+        return .None
+    }
+    let preview = if cache_text(item.preview) { item.preview.clone() } else { "" }
+    .Some(LibraryCacheItem {
+        path: item.path.clone()
+        kind_scene: item.kind_scene
+        title: clean_display_text(item.title, "", TITLE_MAX_BYTES)
+        preview
+        partial: clean_display_text(item.partial, "", PARTIAL_MAX_BYTES)
+        project_json: item.project_json.clone()
+        project_stamp: item.project_stamp
+        entry_path: item.entry_path.clone()
+        entry_stamp: item.entry_stamp
+    })
+}
+
+/// Loads the cache; a missing, invalid or oversized file is an empty cache.
+pub fn load_cache(path: str) -> Vec<LibraryCacheItem> needs { std.sys.Fs } {
+    let text = match read_config_text(path, LIBRARY_CACHE_MAX_BYTES) {
+        .Text(t) => t,
+        .Missing => return Vec.new(),
+        .Invalid => return Vec.new(),
+    }
+    let file = std.json.decode<LibraryCacheFile>(text) catch {
+        std.json.Bad { .. } => return Vec.new(),
+    }
+    if file.version != LIBRARY_CACHE_VERSION || file.items.len() > LIBRARY_CACHE_MAX_ENTRIES {
+        return Vec.new()
+    }
+    let out: Vec<LibraryCacheItem> = []
+    for item in file.items {
+        match sanitize_cache_item(item) {
+            .Some(clean) => {
+                let dup = cache_find(out.view_of(), clean.path)
+                if dup is .None {
+                    out.push(clean)
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn serialize_cache(items: [LibraryCacheItem]) -> str {
+    let file = LibraryCacheFile {
+        version: LIBRARY_CACHE_VERSION
+        items: items.to_vec()
+    }
+    std.json.encode(file)
+}
+
+pub fn save_cache(path: str, items: [LibraryCacheItem]) needs { std.sys.Fs } {
+    let start = if items.len() > LIBRARY_CACHE_MAX_ENTRIES {
+        items.len() - LIBRARY_CACHE_MAX_ENTRIES
+    } else {
+        0u64
+    }
+    let kept: Vec<LibraryCacheItem> = []
+    for i in start..items.len() {
+        kept.push(items[i].clone())
+    }
+    let _ = write_text_atomic(path, serialize_cache(kept.view_of()), "library cache")
+}
+
+pub fn cache_find(items: [LibraryCacheItem], path: str) -> Option<LibraryCacheItem> {
+    for item in items {
+        if same_path(item.path, path) {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+/// Finds a cached project entry by its project folder, for both scene and video projects.
+fn cache_find_folder(items: [LibraryCacheItem], folder: str) -> Option<LibraryCacheItem> {
+    for item in items {
+        match folder_of(item.project_json) {
+            .Some(pf) => if same_path(pf, folder) {
+                return .Some(item.clone())
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+fn cache_remove(mut items: Vec<LibraryCacheItem>, path: str) {
+    let found: Option<u64> = .None
+    for i in 0..items.len() {
+        if same_path(items[i].path, path) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(ix) = found else { return }
+    let _ = items.remove(ix) catch {
+        std.NotFound {} => return,
+    }
+}
+
+fn cache_put(mut items: Vec<LibraryCacheItem>, move info: ProjectInfo) {
+    cache_remove(mut items, info.path)
+    items.push(LibraryCacheItem {
+        path: info.path
+        kind_scene: info.kind_scene
+        title: info.title
+        preview: info.preview
+        partial: info.partial
+        project_json: info.project_json
+        project_stamp: info.project_stamp
+        entry_path: info.entry_path
+        entry_stamp: info.entry_stamp
+    })
+    if items.len() > LIBRARY_CACHE_MAX_ENTRIES {
+        let start = items.len() - LIBRARY_CACHE_MAX_ENTRIES
+        let kept: Vec<LibraryCacheItem> = []
+        for i in start..items.len() {
+            kept.push(items[i].clone())
+        }
+        items.clear()
+        for i in 0..kept.len() {
+            items.push(kept[i].clone())
+        }
+    }
+}
+
+fn cache_to_info(move item: LibraryCacheItem) -> ProjectInfo {
+    let folder = if item.kind_scene {
+        item.path.clone()
+    } else {
+        match folder_of(item.path) {
+            .Some(f) => f,
+            .None => "",
+        }
+    }
+    ProjectInfo {
+        path: item.path
+        folder
+        kind_scene: item.kind_scene
+        title: item.title
+        preview: item.preview
+        partial: item.partial
+        project_json: item.project_json
+        project_stamp: item.project_stamp
+        entry_path: item.entry_path
+        entry_stamp: item.entry_stamp
+    }
+}
+
+fn cache_item_valid(item: LibraryCacheItem) -> bool needs { std.sys.Fs } {
+    let pj = std.sys.Fs.lstat(item.project_json) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if pj.kind != .File || pj.modified.ns != item.project_stamp {
+        return false
+    }
+    let entry = std.sys.Fs.lstat(item.entry_path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if entry.kind != .File || entry.modified.ns != item.entry_stamp {
+        return false
+    }
+    let target = std.sys.Fs.lstat(item.path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if item.kind_scene {
+        target.kind == .Dir
+    } else {
+        target.kind == .File
+    }
+}
+
+fn entry_of(info: ProjectInfo) -> BgEntry {
+    BgEntry {
+        path: info.path.clone()
+        is_scene: info.kind_scene
+        title: info.title.clone()
+        preview: info.preview.clone()
+        partial: info.partial.clone()
+    }
+}
+
+fn resolve_one(mut cache: Vec<LibraryCacheItem>, path: str) -> Option<ProjectInfo> needs { std.sys.Fs } {
+    let cached = cache_find(cache.view_of(), path)
+    match cached {
+        .Some(item) => {
+            if cache_item_valid(item) {
+                return .Some(cache_to_info(move item))
+            }
+            cache_remove(mut cache, path)
+        },
+        .None => {},
+    }
+    match probe_item_path(path) {
+        .Some(info) => {
+            let copy = ProjectInfo {
+                path: info.path.clone()
+                folder: info.folder.clone()
+                kind_scene: info.kind_scene
+                title: info.title.clone()
+                preview: info.preview.clone()
+                partial: info.partial.clone()
+                project_json: info.project_json.clone()
+                project_stamp: info.project_stamp
+                entry_path: info.entry_path.clone()
+                entry_stamp: info.entry_stamp
+            }
+            cache_put(mut cache, move info)
+            .Some(copy)
+        },
+        .None => .None,
+    }
+}
+
+/// Resolves project metadata for library item paths and prunes the cache to them.
+pub fn resolve_paths(mut cache: Vec<LibraryCacheItem>, paths: [str]) -> Vec<BgEntry> needs { std.sys.Fs } {
+    let entries: Vec<BgEntry> = []
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
+        match resolve_one(mut cache, path) {
+            .Some(info) => entries.push(entry_of(info)),
+            .None => {},
+        }
+    }
+    // Keep only cache entries for current library item paths, so removed items do not pile up.
+    let kept: Vec<LibraryCacheItem> = []
+    for i in 0..cache.len() {
+        if library_contains(paths, cache[i].path) {
+            kept.push(cache[i].clone())
+        }
+    }
+    cache.clear()
+    for i in 0..kept.len() {
+        cache.push(kept[i].clone())
+    }
+    entries
+}
+
+/// Lists and validates the user's Wallpaper Engine workshop projects (app 431960).
+/// Web projects and other types are counted and left out; invalid projects are counted.
+priv fn scan_workshop(mut cache: Vec<LibraryCacheItem>, steam_root: str) -> WorkshopScan needs { std.sys.Fs } {
+    scan_workshop_with(mut cache, steam_root, || false)
+}
+
+/// Same scan with a cancellation check called inside the loop and between file reads.
+pub fn scan_workshop_with(
+    mut cache: Vec<LibraryCacheItem>, steam_root: str, is_cancelled: || -> bool,
+) -> WorkshopScan needs { std.sys.Fs } {
+    if is_cancelled() {
+        return WorkshopScan { error: "cancelled" }
+    }
+    if steam_root.is_empty() {
+        return WorkshopScan { error: WE_WORKSHOP_MISSING }
+    }
+    let dir = match find_we_workshop(steam_root) {
+        .Ok(d) => d,
+        .Err(msg) => return WorkshopScan { error: msg },
+    }
+    let list = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return WorkshopScan { error: WE_WORKSHOP_MISSING },
+    }
+    let out = WorkshopScan {}
+    let seen: u64 = 0u64
+    for dir_entry in list {
+        if is_cancelled() {
+            out.error = "cancelled"
+            return out
+        }
+        if dir_entry.kind != .Dir {
+            continue
+        }
+        if seen >= WE_SCAN_MAX_DIRS {
+            out.rejected += 1u64
+            continue
+        }
+        seen += 1u64
+        let folder = native_path(std.path.join(dir, dir_entry.name))
+        let cached = cache_find_folder(cache.view_of(), folder)
+        match cached {
+            .Some(item) => {
+                if cache_item_valid(item) {
+                    out.entries.push(BgEntry {
+                        path: item.path
+                        is_scene: item.kind_scene
+                        title: item.title
+                        preview: item.preview
+                        partial: item.partial
+                    })
+                    continue
+                }
+                cache_remove(mut cache, item.path)
+            },
+            .None => {},
+        }
+        let probe = probe_project_folder_with(folder, is_cancelled)
+        if !probe.error.is_empty() {
+            if probe.error == "cancelled" {
+                out.error = "cancelled"
+                return out
+            }
+            out.rejected += 1u64
+            continue
+        }
+        if probe.class == .Scene || probe.class == .Video {
+            let info = probe.info.clone()
+            let entry = entry_of(probe.info)
+            cache_put(mut cache, move info)
+            out.entries.push(entry)
+        } else if probe.class == .Web {
+            out.web += 1u64
+        } else if probe.class == .Other {
+            out.other += 1u64
+        } else {
+            out.rejected += 1u64
+        }
+    }
+    out
+}
+
+/// Runs until the job channel closes; every finished job sends one result.
+pub fn library_bg_worker(
+    jobs: std.sync.Channel<LibraryBgJob>, results: std.sync.Sink<LibraryBgResult>,
+    cache_path: str, cancel: std.tasks.CancelSource,
+) needs { std.sys.Fs } {
+    let cache = load_cache(cache_path)
+    while true {
+        let job = jobs.recv() catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        match job {
+            .Resolve { paths } => {
+                let entries = resolve_paths(mut cache, paths)
+                save_cache(cache_path, cache.view_of())
+                let _ = results.try_send(.Resolved { entries })
+            },
+            .ScanWorkshop { steam_root } => {
+                let scan = scan_workshop_with(mut cache, steam_root, || cancel.is_cancelled())
+                if !cancel.is_cancelled() {
+                    save_cache(cache_path, cache.view_of())
+                    let _ = results.try_send(.WorkshopScanned {
+                        entries: scan.entries
+                        web: scan.web
+                        other: scan.other
+                        rejected: scan.rejected
+                        error: scan.error
+                    })
+                }
+            },
+            .InspectPicked { path } => {
+                let info = probe_picked_input_with(path, || cancel.is_cancelled())
+                let found = false
+                let entry = BgEntry {}
+                match info {
+                    .Some(i) => {
+                        let e = entry_of(i)
+                        cache_put(mut cache, move i)
+                        save_cache(cache_path, cache.view_of())
+                        found = true
+                        entry = e
+                    },
+                    .None => {},
+                }
+                let _ = results.try_send(.PickedInspected { source: path, found, entry })
+            },
+        }
+    }
+}

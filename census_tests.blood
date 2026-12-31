@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tests for the dev-only census path normalizer.
+
+namespace frame_blood.census
+
+test "census norm rejects paths that could escape the given folders" {
+    let invalid: [str] = [
+        "",
+        "../escape.json",
+        "dir/../../escape.json",
+        "/abs/scene.json",
+        "\\abs\\scene.json",
+        "C:scene.json",
+        "dir/a:b.json",
+        "CON",
+        "dir/con.txt",
+        "trail.",
+        "trail ",
+        "dir/file ",
+    ]
+    for path in invalid {
+        assert census_norm(path) is .None
+    }
+    let nul_path = std.text.from_utf8_slice([97u8, 0u8, 98u8])?
+    assert census_norm(nul_path) is .None
+    let ctrl_path = std.text.from_utf8_slice([97u8, 1u8, 98u8])?
+    assert census_norm(ctrl_path) is .None
+
+    match census_norm("materials/foo.tex") {
+        .Some(p) => assert p == "materials/foo.tex",
+        .None => assert false,
+    }
+    match census_norm("./materials//foo.tex") {
+        .Some(p) => assert p == "materials/foo.tex",
+        .None => assert false,
+    }
+    match census_norm("materials\\foo.tex") {
+        .Some(p) => assert p == "materials/foo.tex",
+        .None => assert false,
+    }
+}

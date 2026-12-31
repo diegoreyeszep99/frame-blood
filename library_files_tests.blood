@@ -1,5 +1,8 @@
 namespace frame_blood
 
+priv const TEST_FILETIME_BASE: u64 = 133_000_000_000_000_000u64
+priv const TEST_FILETIME_STEP: u64 = 10_000_000u64
+
 priv fn added_reason(result: Result<AddedFileKind, str>) -> str {
     match result {
         .Ok(_) => "",
@@ -71,7 +74,7 @@ test "added file rejects directories with media and picture extensions" {
 }
 
 test "pick filter names only formats the project accepts" {
-    assert PICK_FILTER_NAME == "Videos, GIFs and pictures"
+    assert PICK_FILTER_NAME == "Videos, GIFs, pictures and Wallpaper Engine projects"
     for ext in ["mp4", "webm", "mkv", "gif"] {
         assert media_extension_ok("clip.${ext}")
         assert PICK_FILTER_PATTERN.split(";").contains("*.${ext}")
@@ -353,6 +356,94 @@ priv fn is_blue(p: (u8, u8, u8)) -> bool {
     b > 180 && r < 80 && g < 80
 }
 
+priv fn thumb_test_cache(cache: str) needs { LibraryHost } {
+    let cb = std.bytes.of_str(cache)
+    assert LibraryHost.test_thumb_cache(cb.view_of()) == 1
+}
+
+priv fn thumb_test_setup(cache: str) needs { LibraryHost } {
+    thumb_test_cache(cache)
+    let mode = std.bytes.of_str("child")
+    assert LibraryHost.test_thumb_child_mode(mode.view_of()) == 1
+}
+
+priv fn thumb_entry_path(source: str, w: u32, h: u32) -> str needs { LibraryHost } {
+    let sb = std.bytes.of_str(source)
+    let buf: Vec<u8> = std.Vec.filled(1024u64, 0u8)
+    let n = LibraryHost.test_thumb_entry(sb.view_of(), w, h, mut buf.view_of_mut())
+    if n <= 0i64 {
+        return ""
+    }
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+}
+
+priv fn thumb_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn thumb_children() -> u32 needs { LibraryHost } {
+    LibraryHost.test_thumb_child_count()
+}
+
+priv fn thumb_tail_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == '/' {
+            start = i + 1u64
+        }
+    }
+    path[start..path.len()].clone()
+}
+
+test "thumbnail child argument quoting matches Windows rules" {
+    provide { LibraryHost } {
+        let out: Vec<u8> = std.Vec.filled(512u64, 0u8)
+        let cases: Vec<(str, str)> = [
+            ("plain", "plain"),
+            ("", "\"\""),
+            ("a b", "\"a b\""),
+            ("C:\\My Videos\\a.mp4", "\"C:\\My Videos\\a.mp4\""),
+            ("C:\\a b\\", "\"C:\\a b\\\\\""),
+            ("say \"hi\"", "\"say \\\"hi\\\"\""),
+            ("clip ñ.mp4", "\"clip ñ.mp4\""),
+        ]
+        for (raw, want) in cases {
+            let arg = std.bytes.of_str(raw)
+            let n = LibraryHost.test_thumb_quote(arg.view_of(), mut out.view_of_mut())
+            assert n >= 0i64
+            let got = std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+            assert got == want
+        }
+    }
+}
+
+test "thumbnail subcommand parses sizes and rejects bad arguments" {
+    match parse_thumbnail_args(["thumbnail", "160", "90", "C:\\a b\\clip.mp4", "C:\\out\\x.tmp"]) {
+        .Ok(req) => {
+            assert req.w == 160u32 && req.h == 90u32
+            assert req.source == "C:\\a b\\clip.mp4"
+            assert req.out == "C:\\out\\x.tmp"
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_thumbnail_args(["thumbnail", "0", "90", "s", "o"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", "20000", "90", "s", "o"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", "16384", "16384", "s", "o"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", "64", "36", "s"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", "64", "x", "s", "o"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", "+64", "36", "s", "o"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", "-64", "36", "s", "o"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", " 64", "36", "s", "o"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", "64 ", "36", "s", "o"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", "64x", "36", "s", "o"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", "64", "36", "", "o"]) is .Err(_)
+    assert parse_thumbnail_args(["thumbnail", "64", "36", "s", ""]) is .Err(_)
+}
+
 test "thumbnail reports invalid target sizes without touching the file" {
     provide { LibraryHost } {
         match video_thumbnail("missing.mp4", 0, 10) {
@@ -370,6 +461,8 @@ test "thumbnail reports a missing file clearly" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
         let td = std.r#test.TempDir.with_prefix("fbthumb-missing")?
         defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_cache(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
         let missing = td.join("absent.mp4")?
         match video_thumbnail(missing, 64, 36) {
             .Err(msg) => {
@@ -384,6 +477,8 @@ test "thumbnail reports a corrupt file clearly and leaves no partial result" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
         let td = std.r#test.TempDir.with_prefix("fbthumb-corrupt")?
         defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_setup(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
         let path = td.join("corrupt.mp4")?
         let corrupt: Vec<u8> = [
             0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0,
@@ -401,6 +496,352 @@ test "thumbnail reports a corrupt file clearly and leaves no partial result" {
     }
 }
 
+test "thumbnail cache miss runs the child, hit skips it and changed source is a miss" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        if !ffmpeg_present() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("fbthumb-cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache = td.join("thumbs")?
+        thumb_test_setup(cache)
+        defer LibraryHost.test_thumb_reset()
+        let clip = td.join("clip.mp4")?
+        assert make_short_clip(clip)
+        let img = match video_thumbnail(clip, 80, 45) {
+            .Ok(img) => img,
+            .Err(_) => {
+                assert false
+                image.Image { w: 0, h: 0, pixels: Vec.new() }
+            },
+        }
+        assert img.w == 80u32 && img.h == 45u32
+        assert thumb_children() == 1u32
+        let entry = thumb_entry_path(clip, 80, 45)
+        assert !entry.is_empty() && thumb_path_exists(entry)
+        assert cache.contains("thumbs")
+        assert video_thumbnail(clip, 80, 45) is .Ok(_)
+        assert thumb_children() == 1u32
+        let cbytes = std.bytes.of_str(clip)
+        assert LibraryHost.test_thumb_touch(cbytes.view_of(), TEST_FILETIME_BASE) == 1
+        assert video_thumbnail(clip, 80, 45) is .Ok(_)
+        assert thumb_children() == 2u32
+        let alt = td.join("alt.mp4")?
+        assert make_wide_clip(alt)
+        let _ = std.sys.Fs.copy_file(alt, clip)?
+        assert video_thumbnail(clip, 80, 45) is .Ok(_)
+        assert thumb_children() == 3u32
+    }
+}
+
+test "corrupt or truncated cache entry is a miss and is replaced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        if !ffmpeg_present() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("fbthumb-badcache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_setup(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
+        let clip = td.join("clip.mp4")?
+        assert make_short_clip(clip)
+        let img = match video_thumbnail(clip, 64, 36) {
+            .Ok(img) => img,
+            .Err(_) => {
+                assert false
+                image.Image { w: 0, h: 0, pixels: Vec.new() }
+            },
+        }
+        assert img.pixels.len() == 64u64 * 36u64 * 4u64
+        let entry = thumb_entry_path(clip, 64, 36)
+        assert !entry.is_empty()
+        let bad: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        std.sys.Fs.write(entry, bad)?
+        let img2 = match video_thumbnail(clip, 64, 36) {
+            .Ok(img) => img,
+            .Err(_) => {
+                assert false
+                image.Image { w: 0, h: 0, pixels: Vec.new() }
+            },
+        }
+        assert img2.pixels.len() == 64u64 * 36u64 * 4u64
+        assert thumb_children() == 2u32
+        let saved = std.sys.Fs.read(entry)?
+        assert saved.len() > 16u64
+        let short = saved.slice(0u64, saved.len() - 1u64)
+        std.sys.Fs.write(entry, short)?
+        assert video_thumbnail(clip, 64, 36) is .Ok(_)
+        assert thumb_children() == 3u32
+        let restored = std.sys.Fs.read(entry)?
+        assert restored.len() == saved.len()
+    }
+}
+
+test "failed thumbnail child gives the failure state" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        let td = std.r#test.TempDir.with_prefix("fbthumb-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_setup(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
+        let fail = std.bytes.of_str("fail")
+        assert LibraryHost.test_thumb_child_mode(fail.view_of()) == 1
+        let source = td.join("clip.mp4")?
+        std.sys.write_text(source, "not a clip")?
+        match video_thumbnail(source, 64, 36) {
+            .Err(msg) => {
+                assert !msg.is_empty()
+                assert msg.contains("video")
+            },
+            .Ok(_) => assert false,
+        }
+        assert thumb_children() == 1u32
+        let entry = thumb_entry_path(source, 64, 36)
+        assert !entry.is_empty() && !thumb_path_exists(entry)
+    }
+}
+
+test "thumbnail child never replaces an existing output file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        if !ffmpeg_present() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("fbthumb-no-clobber")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let clip = td.join("clip.mp4")?
+        assert make_short_clip(clip)
+        let src = std.bytes.of_str(clip)
+        let existing = td.join("existing.tmp")?
+        std.sys.Fs.write(existing, [1u8, 2, 3, 4, 5])?
+        let existing_bytes = std.bytes.of_str(existing)
+        let rc = LibraryHost.thumbnail_cli(80u32, 45u32, src.view_of(), existing_bytes.view_of())
+        assert rc != 0
+        let after = std.sys.Fs.read(existing)?
+        assert after.len() == 5u64 && after[0] == 1u8 && after[4] == 5u8
+
+        let same = td.join("same.mp4")?
+        let _ = std.sys.Fs.copy_file(clip, same)?
+        let original = std.sys.Fs.read(same)?
+        let same_bytes = std.bytes.of_str(same)
+        let rc2 = LibraryHost.thumbnail_cli(80u32, 45u32, same_bytes.view_of(), same_bytes.view_of())
+        assert rc2 != 0
+        let after2 = std.sys.Fs.read(same)?
+        assert after2.len() == original.len()
+        assert after2[0] == original[0]
+        assert after2[after2.len() - 1u64] == original[original.len() - 1u64]
+    }
+}
+
+test "missing Media Foundation DLLs fail the thumbnail child and playback cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost, Desktop } {
+        if !ffmpeg_present() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("fbthumb-nomf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        defer Desktop.test_mf_dlls_missing(0)
+        Desktop.test_mf_dlls_missing(1)
+        let clip = td.join("clip.mp4")?
+        assert make_short_clip(clip)
+        let out = td.join("out.tmp")?
+        let src = std.bytes.of_str(clip)
+        let out_bytes = std.bytes.of_str(out)
+        assert LibraryHost.thumbnail_cli(80u32, 45u32, src.view_of(), out_bytes.view_of()) != 0
+        assert !thumb_path_exists(out)
+
+        let report: Vec<u8> = std.Vec.filled(1400u64, 0u8)
+        let message: Vec<u8> = std.Vec.filled(512u64, 0u8)
+        let rc = Desktop.test_mf_file(src.view_of(), 0u32, mut report.view_of_mut(), mut message.view_of_mut())
+        assert rc == 0
+        let text = c_message(report.view_of())
+        assert text.contains("mf=failed")
+        assert text.contains("mf_err=yes")
+    }
+}
+
+test "thumbnail path with spaces and non-ASCII works through the child and cache" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        if !ffmpeg_present() {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("fbthumb-unicode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache_dir = td.join("thumbs ñ dir")?
+        let cb = std.bytes.of_str(cache_dir)
+        assert LibraryHost.test_thumb_cache(cb.view_of()) == 1
+        let mode = std.bytes.of_str("child")
+        assert LibraryHost.test_thumb_child_mode(mode.view_of()) == 1
+        defer LibraryHost.test_thumb_reset()
+        let folder = td.join("clip dir ñ")?
+        std.sys.Fs.create_dir(folder)?
+        let clip = folder.clone()
+        clip.push("\\my clip ñ.mp4")
+        assert make_short_clip(clip)
+        let img = match video_thumbnail(clip, 80, 45) {
+            .Ok(img) => img,
+            .Err(_) => {
+                assert false
+                image.Image { w: 0, h: 0, pixels: Vec.new() }
+            },
+        }
+        assert img.w == 80u32 && img.h == 45u32
+        assert thumb_children() == 1u32
+        assert video_thumbnail(clip, 80, 45) is .Ok(_)
+        assert thumb_children() == 1u32
+        let entry = thumb_entry_path(clip, 80, 45)
+        assert !entry.is_empty() && thumb_path_exists(entry)
+    }
+}
+
+test "thumbnail worker stop cancels a running child promptly and leaves it dead" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        let td = std.r#test.TempDir.with_prefix("fbthumb-cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_cache(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
+        let mode = std.bytes.of_str("delay:5000")
+        assert LibraryHost.test_thumb_child_mode(mode.view_of()) == 1
+        assert LibraryHost.thumb_worker_start() == 1
+        defer LibraryHost.thumb_worker_stop()
+        let source = td.join("slow.mp4")?
+        std.sys.write_text(source, "x")?
+        let sb = std.bytes.of_str(source)
+        assert LibraryHost.thumb_worker_submit(31u64, sb.view_of(), 64u32, 36u32) == 1
+        let end = now_ms() + 3000u64
+        while now_ms() < end && thumb_children() == 0u32 {}
+        assert thumb_children() == 1u32
+        assert LibraryHost.test_thumb_last_child_alive() == 1
+        let t0 = now_ms()
+        LibraryHost.thumb_worker_stop()
+        assert now_ms() - t0 < 1500u64
+        assert LibraryHost.test_thumb_last_child_alive() == 0
+        let id: u64 = 0u64
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let ok: i32 = 0i32
+        assert LibraryHost.thumb_worker_poll(mut id, mut w, mut h, mut ok) == 0
+        assert LibraryHost.thumb_worker_busy() == 0
+    }
+}
+
+test "thumbnail cache cleanup keeps under the limit, removes oldest first and skips foreign files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        let td = std.r#test.TempDir.with_prefix("fbthumb-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache = td.join("thumbs")?
+        std.sys.Fs.create_dir(cache)?
+        thumb_test_cache(cache)
+        defer LibraryHost.test_thumb_reset()
+        assert LibraryHost.test_thumb_limit(8000u64) == 1
+        let src_a = td.join("a.mp4")?
+        let src_b = td.join("b.mp4")?
+        let src_c = td.join("c.mp4")?
+        std.sys.write_text(src_a, "a")?
+        std.sys.write_text(src_b, "b")?
+        std.sys.write_text(src_c, "c")?
+        let ea = thumb_entry_path(src_a, 64, 36)
+        let eb = thumb_entry_path(src_b, 64, 36)
+        let ec = thumb_entry_path(src_c, 64, 36)
+        assert !ea.is_empty() && !eb.is_empty() && !ec.is_empty()
+        std.sys.Fs.write(ea, std.Vec.filled(4000u64, 7u8))?
+        std.sys.Fs.write(eb, std.Vec.filled(4000u64, 7u8))?
+        std.sys.Fs.write(ec, std.Vec.filled(4000u64, 7u8))?
+        let ba = std.bytes.of_str(ea)
+        let bb = std.bytes.of_str(eb)
+        let bc = std.bytes.of_str(ec)
+        assert LibraryHost.test_thumb_touch(ba.view_of(), TEST_FILETIME_BASE) == 1
+        assert LibraryHost.test_thumb_touch(bb.view_of(), TEST_FILETIME_BASE + TEST_FILETIME_STEP) == 1
+        assert LibraryHost.test_thumb_touch(bc.view_of(), TEST_FILETIME_BASE + TEST_FILETIME_STEP * 2u64) == 1
+        // Leftover temp with our naming, a foreign file and a nested file.
+        let temp_path = ea[0..ea.len() - 4u64].clone()
+        temp_path.push("_0123456789abcdef.tmp")
+        std.sys.Fs.write(temp_path, std.Vec.filled(100u64, 1u8))?
+        let foreign = cache.clone()
+        foreign.push("\\keep.txt")
+        std.sys.Fs.write(foreign, std.Vec.filled(10000u64, 2u8))?
+        let short_thm = cache.clone()
+        short_thm.push("\\short.thm")
+        std.sys.Fs.write(short_thm, std.Vec.filled(10000u64, 2u8))?
+        let sub = cache.clone()
+        sub.push("\\sub")
+        std.sys.Fs.create_dir(sub)?
+        let nested = sub.clone()
+        nested.push("\\")
+        nested.push(thumb_tail_name(ea))
+        std.sys.Fs.write(nested, std.Vec.filled(10000u64, 3u8))?
+        assert LibraryHost.thumb_worker_start() == 1
+        defer LibraryHost.thumb_worker_stop()
+        let cleanup_end = now_ms() + 3000u64
+        while now_ms() < cleanup_end && thumb_path_exists(ea) {}
+        assert !thumb_path_exists(ea)
+        assert thumb_path_exists(eb)
+        assert thumb_path_exists(ec)
+        assert !thumb_path_exists(temp_path)
+        assert thumb_path_exists(foreign)
+        assert thumb_path_exists(short_thm)
+        assert thumb_path_exists(nested)
+    }
+}
+
+test "missing or unwritable thumbnail cache folder fails without crashing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        let td = std.r#test.TempDir.with_prefix("fbthumb-badcache-dir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        defer LibraryHost.test_thumb_reset()
+        let block = td.join("blocked")?
+        std.sys.write_text(block, "x")?
+        let cache = block.clone()
+        cache.push("\\thumbs")
+        thumb_test_setup(cache)
+        let source = td.join("clip.mp4")?
+        std.sys.write_text(source, "x")?
+        match video_thumbnail(source, 64, 36) {
+            .Err(msg) => assert msg.contains("video"),
+            .Ok(_) => assert false,
+        }
+        assert thumb_children() == 0u32
+        let empty = std.bytes.Bytes.new()
+        assert LibraryHost.test_thumb_cache(empty.view_of()) == 1
+        let missing: Vec<u8> = []
+        assert LibraryHost.test_thumb_localappdata(missing.view_of()) == 1
+        match video_thumbnail(source, 64, 36) {
+            .Err(msg) => assert msg.contains("video"),
+            .Ok(_) => assert false,
+        }
+        assert thumb_children() == 0u32
+    }
+}
+
+test "non-absolute LOCALAPPDATA creates no cache and fails cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        let td = std.r#test.TempDir.with_prefix("fbthumb-relcache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        defer LibraryHost.test_thumb_reset()
+        let empty = std.bytes.Bytes.new()
+        assert LibraryHost.test_thumb_cache(empty.view_of()) == 1
+        let relative = std.bytes.of_str("fb-rel-cache-should-not-exist\\local")
+        assert LibraryHost.test_thumb_localappdata(relative.view_of()) == 1
+        let source = td.join("clip.mp4")?
+        std.sys.write_text(source, "x")?
+        assert thumb_entry_path(source, 64, 36).is_empty()
+        let drive_relative = std.bytes.of_str("C:fb-rel-cache-should-not-exist\\local")
+        assert LibraryHost.test_thumb_localappdata(drive_relative.view_of()) == 1
+        assert thumb_entry_path(source, 64, 36).is_empty()
+        let root_relative = std.bytes.of_str("\\fb-rel-cache-should-not-exist\\local")
+        assert LibraryHost.test_thumb_localappdata(root_relative.view_of()) == 1
+        assert thumb_entry_path(source, 64, 36).is_empty()
+        let unc = std.bytes.of_str("\\\\server\\share\\frame-blood")
+        assert LibraryHost.test_thumb_localappdata(unc.view_of()) == 1
+        assert thumb_entry_path(source, 64, 36).is_empty()
+        assert LibraryHost.test_thumb_localappdata(relative.view_of()) == 1
+        match video_thumbnail(source, 64, 36) {
+            .Err(msg) => assert msg.contains("video"),
+            .Ok(_) => assert false,
+        }
+        assert thumb_children() == 0u32
+        assert !thumb_path_exists("fb-rel-cache-should-not-exist")
+    }
+}
+
 test "thumbnail gives correct colors and orientation from a synthetic clip" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
         if !ffmpeg_present() {
@@ -408,6 +849,8 @@ test "thumbnail gives correct colors and orientation from a synthetic clip" {
         }
         let td = std.r#test.TempDir.with_prefix("fbthumb-orient")?
         defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_setup(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
         let clip = td.join("orientation.mp4")?
         assert make_orientation_clip(clip)
         let img = match video_thumbnail(clip, 160, 90) {
@@ -436,6 +879,8 @@ test "thumbnail picks a frame around one second in when the clip is long enough"
         }
         let td = std.r#test.TempDir.with_prefix("fbthumb-seek")?
         defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_setup(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
         let clip = td.join("seek.mp4")?
         assert make_seek_clip(clip)
         let img = match video_thumbnail(clip, 80, 45) {
@@ -457,6 +902,8 @@ test "thumbnail handles a clip shorter than one second" {
         }
         let td = std.r#test.TempDir.with_prefix("fbthumb-short")?
         defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_setup(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
         let clip = td.join("short.mp4")?
         assert make_short_clip(clip)
         let img = match video_thumbnail(clip, 80, 45) {
@@ -479,6 +926,8 @@ test "thumbnail centers the cover crop for wide and tall non-16:9 clips" {
         }
         let td = std.r#test.TempDir.with_prefix("fbthumb-crop")?
         defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_setup(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
         let wide = td.join("wide.mp4")?
         assert make_wide_clip(wide)
         let wide_img = match video_thumbnail(wide, 100, 100) {
@@ -519,6 +968,8 @@ test "thumbnail handles repeated calls without handle or private memory growth" 
         }
         let td = std.r#test.TempDir.with_prefix("fbthumb-repeat")?
         defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_setup(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
         let clip = td.join("orientation.mp4")?
         assert make_orientation_clip(clip)
         for _ in 0..3u64 {
@@ -564,10 +1015,12 @@ priv fn wait_worker_result(want_id: u64, want_w: u32, want_h: u32) -> (bool, i32
 
 test "thumbnail worker validates picture files off the calling thread" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
-        assert LibraryHost.thumb_worker_start() == 1
-        defer LibraryHost.thumb_worker_stop()
         let td = std.r#test.TempDir.with_prefix("fbvalidate-worker")?
         defer std.r#test.TempDir.close_quiet(move td)
+        thumb_test_cache(td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
+        assert LibraryHost.thumb_worker_start() == 1
+        defer LibraryHost.thumb_worker_stop()
         let source = image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255] }
         let png = image.png_encode(source)?
         let png_path = td.join("picture.png")?
@@ -595,6 +1048,10 @@ test "thumbnail worker validates picture files off the calling thread" {
 
 test "thumbnail worker runs one job at a time, reports failure and shuts down cleanly" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, LibraryHost } {
+        let cache_td = std.r#test.TempDir.with_prefix("fbthumb-worker-cache")?
+        defer std.r#test.TempDir.close_quiet(move cache_td)
+        thumb_test_setup(cache_td.join("thumbs")?)
+        defer LibraryHost.test_thumb_reset()
         assert LibraryHost.thumb_worker_start() == 1
         defer LibraryHost.thumb_worker_stop()
         let missing = std.bytes.of_str("C:\\missing-thumb-test.mp4")

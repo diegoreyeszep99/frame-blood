@@ -104,6 +104,11 @@ static inline void fb_err_set_hresult(uint8_t *err, size_t cap, const char *call
     fb_err_append(err, cap, &at, ")");
 }
 
+// Blood (`@c_fn("frame_blood_cover_crop")`): cover crop rectangle in source pixels; shared
+// by the Media Foundation video processor (mf.c) and the scene blit (scene_render.c).
+int32_t frame_blood_cover_crop(uint64_t src_w, uint64_t src_h, uint64_t dst_w, uint64_t dst_h,
+                               uint64_t out);
+
 // pause_host.c: one-pass multi-monitor cover scan and system power facts.
 void fb_pause_scan_covers(const HMONITOR *monitors, int monitor_count,
                           const HWND *own, int own_count, uint8_t *covered_out);
@@ -140,6 +145,8 @@ int fb_mpv_use_dll(const wchar_t *path, uint8_t *err, size_t err_len);
 
 // mf.c: Media Foundation playback thread with a D3D11 video processor and
 // two-buffer composition swapchain. UI thread owns the window and messages.
+int fb_mf_dlls_ready(void);
+void fb_mf_test_dlls_missing(int32_t on);
 typedef struct FbMfStats {
     int ready;
     int running;
@@ -182,7 +189,8 @@ int fb_mf_wait_targets(uint32_t timeout_ms);
 int fb_mf_targets_applied(void);
 void fb_mf_test_fail_target(uint64_t id, uint32_t count);
 void fb_mf_test_hold_targets(uint32_t ms);
-int fb_mf_open_start(const uint8_t *path, size_t path_len, uint8_t *err, size_t err_len);
+int fb_mf_open_start(const uint8_t *path, size_t path_len, uint32_t volume, int sound,
+                     uint8_t *err, size_t err_len);
 int fb_mf_resume(int start_paused, uint8_t *err, size_t err_len);
 void fb_mf_set_paused(int paused);
 int fb_mf_release_paused(void);
@@ -194,6 +202,48 @@ double fb_mf_saved_position(void);
 void fb_mf_get_stats(FbMfStats *out);
 int fb_mf_get_target_stats(uint64_t id, FbMfTargetStats *out);
 void fb_mf_get_error(uint8_t *err, size_t err_len);
+
+// scene_render.c: D3D11 scene renderer worker (pass list from scene_plan.blood).
+// Stop is asynchronous: request, poll until the old worker ended, start the next one.
+int fb_scene_open_start(uint8_t *err, size_t err_len);
+int fb_scene_resume(int start_paused, uint8_t *err, size_t err_len);
+int fb_scene_set_targets(const FbMfTargetSpec *specs, int count);
+int fb_scene_targets_applied(void);
+void fb_scene_set_paused(int paused);
+int fb_scene_release_paused(void);
+void fb_scene_request_stop(void);
+int fb_scene_poll_stopped(void);
+int fb_scene_shutdown(int wait_ms);
+uint32_t fb_scene_generation(void);
+void fb_scene_get_error(uint8_t *err, size_t err_len);
+int32_t fb_scene_steam_root(uint8_t *out, size_t out_len);
+int32_t fb_scene_render_offscreen(const uint8_t *plan, size_t plan_len, uint32_t time_bits,
+                                  uint32_t step_fps, uint8_t *pixels, size_t pixels_len,
+                                  uint8_t *err, size_t err_len);
+int32_t fb_scene_store_plan(const uint8_t *plan, size_t plan_len);
+int32_t fb_scene_test_temp_dir(const uint8_t *path, size_t path_len);
+int32_t fb_run_scene(uint32_t pause, uint32_t monitor_kind, uint32_t monitor_index,
+                     uint8_t *err, size_t err_len);
+
+// audio.c: WASAPI shared-mode renderer owned by the Media Foundation playback thread.
+// Opening or feeding failures mark the renderer dead and degrade playback to silence.
+typedef struct FbAudio FbAudio;
+
+typedef struct FbAudioFormat {
+    uint32_t rate;
+    uint32_t channels;
+} FbAudioFormat;
+
+FbAudio *fb_audio_open(uint32_t volume, FbAudioFormat *fmt, uint8_t *err, size_t err_len);
+void fb_audio_close(FbAudio *a);
+int fb_audio_alive(const FbAudio *a);
+const char *fb_audio_error(const FbAudio *a);
+HANDLE fb_audio_event(const FbAudio *a);
+uint32_t fb_audio_feed(FbAudio *a, const uint8_t *pcm, uint32_t frames, uint32_t src_channels,
+                       double first_wall);
+int fb_audio_start_pending(const FbAudio *a, double *at_wall);
+int fb_audio_start_due(FbAudio *a, double now);
+void fb_audio_flush(FbAudio *a);
 
 // probe.c: hidden-window probes with the real files.
 int32_t fb_test_pause(const uint8_t *path, size_t path_len,

@@ -12,10 +12,61 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mfobjects.h>
+#include <propidl.h>
+#include <shlwapi.h>
+#include <mmsystem.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 
 #ifndef WS_EX_NOREDIRECTIONBITMAP
 #define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
 #endif
+
+extern int32_t fb_thumb_cli(uint32_t w, uint32_t h, const uint8_t *src, size_t src_len,
+                            const uint8_t *out, size_t out_len);
+
+// Test seam: the test binary is not frame_blood.exe, so with the parent's
+// test token it acts as the internal thumbnail child.
+static int thumb_test_child(int argc, LPWSTR *argv, const wchar_t *mode) {
+    if (wcscmp(mode, L"fail") == 0) {
+        return 1;
+    }
+    if (wcsncmp(mode, L"delay:", 6) == 0) {
+        int ms = _wtoi(mode + 6);
+        if (ms > 0) {
+            Sleep((DWORD)ms);
+        }
+        return 1;
+    }
+    if (argc != 8 || wcscmp(argv[3], L"thumbnail") != 0) {
+        return 2;
+    }
+    unsigned long w = wcstoul(argv[4], NULL, 10);
+    unsigned long h = wcstoul(argv[5], NULL, 10);
+    int src_n = WideCharToMultiByte(CP_UTF8, 0, argv[6], -1, NULL, 0, NULL, NULL);
+    int out_n = WideCharToMultiByte(CP_UTF8, 0, argv[7], -1, NULL, 0, NULL, NULL);
+    if (src_n <= 1 || out_n <= 1) {
+        return 2;
+    }
+    char *src = (char *)malloc((size_t)src_n);
+    char *out = (char *)malloc((size_t)out_n);
+    if (!src || !out) {
+        free(src);
+        free(out);
+        return 2;
+    }
+    WideCharToMultiByte(CP_UTF8, 0, argv[6], -1, src, src_n, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, argv[7], -1, out, out_n, NULL, NULL);
+    int32_t rc = fb_thumb_cli((uint32_t)w, (uint32_t)h, (const uint8_t *)src,
+                              (size_t)(src_n - 1), (const uint8_t *)out, (size_t)(out_n - 1));
+    free(src);
+    free(out);
+    return rc == 0 ? 0 : 1;
+}
 
 static HWND probe_create_window(const wchar_t *cls, DWORD extra_ex, uint32_t w, uint32_t h,
                                 uint8_t *err, size_t err_len) {
@@ -386,7 +437,7 @@ static int probe_mf_start_single(HWND hwnd, const uint8_t *path, size_t path_len
         fb_err_set(err, err_len, "could not set the Media Foundation target");
         return 0;
     }
-    return fb_mf_open_start(path, path_len, err, err_len);
+    return fb_mf_open_start(path, path_len, 50u, 0, err, err_len);
 }
 
 static int probe_mf_resume_single(HWND hwnd, uint32_t w, uint32_t h, int paused,
@@ -1455,7 +1506,7 @@ int32_t fb_test_mf_multi(const uint8_t *path, size_t path_len,
         fb_err_set(err, err_len, "could not set two Media Foundation targets");
         goto done;
     }
-    if (!fb_mf_open_start(path, path_len, err, err_len)) {
+    if (!fb_mf_open_start(path, path_len, 50u, 0, err, err_len)) {
         goto done;
     }
     opened = 1;
@@ -2514,6 +2565,31 @@ static int stub_write_pidfile(const wchar_t *path, DWORD pid) {
     return ok ? 1 : 0;
 }
 
+static int stub_planfile(const wchar_t *plan_dir, const wchar_t *pidfile) {
+    if (plan_dir && plan_dir[0]) {
+        char utf8[4096];
+        int n = WideCharToMultiByte(CP_UTF8, 0, plan_dir, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+        if (n <= 1) {
+            return 3;
+        }
+        if (fb_scene_test_temp_dir((const uint8_t *)utf8, (size_t)(n - 1)) != 0) {
+            return 3;
+        }
+    }
+    uint8_t dummy[32];
+    memset(dummy, 0, sizeof(dummy));
+    if (fb_scene_store_plan(dummy, sizeof(dummy)) != 0) {
+        return 4;
+    }
+    if (pidfile && pidfile[0]) {
+        if (!stub_write_pidfile(pidfile, GetCurrentProcessId())) {
+            return 5;
+        }
+    }
+    Sleep(100000);
+    return 0;
+}
+
 static int stub_holder(int argc, LPWSTR *argv, const wchar_t *pidfile) {
     wchar_t self[4096];
     DWORD sn = GetModuleFileNameW(NULL, self, 4096);
@@ -2631,12 +2707,1316 @@ static int stub_mpv_sound(const wchar_t *clip) {
     return failed ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// T10 probe (throwaway): Media Foundation audio stream scan and manual WASAPI
+// rendering against the same wall clock mf.c uses. The scan opens its own
+// source readers (the creation pattern is copied from mf_reader_open, not
+// called) and prints one row per library file. Play mode renders PCM through
+// WASAPI in shared event-driven mode at session volume 0, in a hidden window.
+
+#define PROBE_REL(p) \
+    do { \
+        if (p) { \
+            (p)->lpVtbl->Release(p); \
+            (p) = NULL; \
+        } \
+    } while (0)
+
+typedef struct ProbeAudioReader {
+    IStream *file;
+    IMFByteStream *bs;
+    IMFAttributes *attrs;
+    IMFSourceReader *reader;
+} ProbeAudioReader;
+
+static void probe_audio_reader_close(ProbeAudioReader *r) {
+    PROBE_REL(r->reader);
+    PROBE_REL(r->attrs);
+    PROBE_REL(r->bs);
+    PROBE_REL(r->file);
+    memset(r, 0, sizeof(*r));
+}
+
+static int probe_audio_reader_open(ProbeAudioReader *r, const wchar_t *path,
+                                   uint8_t *err, size_t cap) {
+    memset(r, 0, sizeof(*r));
+    if (!fb_mf_dlls_ready()) {
+        fb_err_set(err, cap, "Media Foundation did not start");
+        return 0;
+    }
+    HRESULT hr = SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_WRITE,
+                                        FILE_ATTRIBUTE_NORMAL, FALSE, NULL, &r->file);
+    if (FAILED(hr)) {
+        fb_err_set_hresult(err, cap, "SHCreateStreamOnFileEx", hr);
+        return 0;
+    }
+    hr = MFCreateMFByteStreamOnStream(r->file, &r->bs);
+    if (FAILED(hr)) {
+        fb_err_set_hresult(err, cap, "MFCreateMFByteStreamOnStream", hr);
+        probe_audio_reader_close(r);
+        return 0;
+    }
+    hr = MFCreateAttributes(&r->attrs, 4);
+    if (FAILED(hr)) {
+        fb_err_set_hresult(err, cap, "MFCreateAttributes", hr);
+        probe_audio_reader_close(r);
+        return 0;
+    }
+    (void)r->attrs->lpVtbl->SetUINT32(r->attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+    (void)r->attrs->lpVtbl->SetUINT32(r->attrs, &MF_LOW_LATENCY, 1);
+    hr = MFCreateSourceReaderFromByteStream(r->bs, r->attrs, &r->reader);
+    if (FAILED(hr)) {
+        fb_err_set_hresult(err, cap, "MFCreateSourceReaderFromByteStream", hr);
+        probe_audio_reader_close(r);
+        return 0;
+    }
+    return 1;
+}
+
+static const char *probe_audio_codec_name(const GUID *g, char *tmp, size_t cap) {
+    if (IsEqualGUID(g, &MFAudioFormat_AAC)) {
+        return "AAC";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_ADTS)) {
+        return "ADTS";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_MP3)) {
+        return "MP3";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_PCM)) {
+        return "PCM";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_Float)) {
+        return "PCM_FLOAT";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_Dolby_AC3)) {
+        return "AC3";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_Dolby_DDPlus)) {
+        return "EAC3";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_WMAudioV8)) {
+        return "WMA8";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_WMAudioV9)) {
+        return "WMA9";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_ALAC)) {
+        return "ALAC";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_Opus)) {
+        return "OPUS";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_FLAC)) {
+        return "FLAC";
+    }
+    if (IsEqualGUID(g, &MFAudioFormat_Vorbis)) {
+        return "VORBIS";
+    }
+    snprintf(tmp, cap, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             (unsigned)g->Data1, (unsigned)g->Data2, (unsigned)g->Data3,
+             (unsigned)g->Data4[0], (unsigned)g->Data4[1], (unsigned)g->Data4[2],
+             (unsigned)g->Data4[3], (unsigned)g->Data4[4], (unsigned)g->Data4[5],
+             (unsigned)g->Data4[6], (unsigned)g->Data4[7]);
+    return tmp;
+}
+
+static uint32_t probe_wave_tag_from_mix(const WAVEFORMATEX *mix) {
+    if (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+        const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)mix;
+        static const GUID pcm = { 0x00000001, 0x0000, 0x0010,
+                                  { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        static const GUID ieee = { 0x00000003, 0x0000, 0x0010,
+                                   { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        if (IsEqualGUID(&ext->SubFormat, &ieee)) {
+            return WAVE_FORMAT_IEEE_FLOAT;
+        }
+        if (IsEqualGUID(&ext->SubFormat, &pcm)) {
+            return WAVE_FORMAT_PCM;
+        }
+        return 0xFFFFu;
+    }
+    return mix->wFormatTag;
+}
+
+typedef struct ProbeScanCounts {
+    int files;
+    int missing;
+    int audio;
+    int pcm_ok;
+    int pcm_fail;
+    int read_ok;
+} ProbeScanCounts;
+
+static void probe_audio_scan_one(const wchar_t *wpath, const char *name, int idx,
+                                 ProbeScanCounts *c) {
+    c->files++;
+    char line[1024];
+    int n = snprintf(line, sizeof(line), "[%2d] %s | ", idx, name);
+    if (n < 0) {
+        n = 0;
+    }
+    if ((size_t)n >= sizeof(line)) {
+        n = (int)sizeof(line) - 1;
+    }
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        c->missing++;
+        snprintf(line + n, sizeof(line) - (size_t)n, "missing");
+        stub_eprint(line);
+        stub_eprint("\n");
+        return;
+    }
+    ProbeAudioReader r;
+    uint8_t err[256];
+    fb_err_clear(err, sizeof(err));
+    if (!probe_audio_reader_open(&r, wpath, err, sizeof(err))) {
+        snprintf(line + n, sizeof(line) - (size_t)n, "open=FAIL %s", (const char *)err);
+        stub_eprint(line);
+        stub_eprint("\n");
+        return;
+    }
+    double dur = 0.0;
+    PROPVARIANT pv;
+    memset(&pv, 0, sizeof(pv));
+    if (SUCCEEDED(r.reader->lpVtbl->GetPresentationAttribute(
+            r.reader, (DWORD)MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &pv)) &&
+        pv.vt == VT_UI8) {
+        dur = (double)pv.uhVal.QuadPart / 1e7;
+    }
+    PropVariantClear(&pv);
+    IMFMediaType *native = NULL;
+    HRESULT hr = r.reader->lpVtbl->GetNativeMediaType(
+        r.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &native);
+    if (FAILED(hr) || !native) {
+        snprintf(line + n, sizeof(line) - (size_t)n, "dur=%.1fs audio=no", dur);
+        stub_eprint(line);
+        stub_eprint("\n");
+        probe_audio_reader_close(&r);
+        return;
+    }
+    c->audio++;
+    GUID sub;
+    memset(&sub, 0, sizeof(sub));
+    (void)native->lpVtbl->GetGUID(native, &MF_MT_SUBTYPE, &sub);
+    UINT32 nch = 0, nrate = 0, nbits = 0;
+    (void)native->lpVtbl->GetUINT32(native, &MF_MT_AUDIO_NUM_CHANNELS, &nch);
+    (void)native->lpVtbl->GetUINT32(native, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &nrate);
+    (void)native->lpVtbl->GetUINT32(native, &MF_MT_AUDIO_BITS_PER_SAMPLE, &nbits);
+    char codec_tmp[64];
+    const char *codec = probe_audio_codec_name(&sub, codec_tmp, sizeof(codec_tmp));
+    PROBE_REL(native);
+    n += snprintf(line + n, sizeof(line) - (size_t)n,
+                  "dur=%.1fs audio=yes codec=%s ch=%u rate=%u bits=%u", dur, codec,
+                  (unsigned)nch, (unsigned)nrate, (unsigned)nbits);
+    if ((size_t)n >= sizeof(line)) {
+        n = (int)sizeof(line) - 1;
+    }
+    (void)r.reader->lpVtbl->SetStreamSelection(r.reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    (void)r.reader->lpVtbl->SetStreamSelection(
+        r.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+    IMFMediaType *out = NULL;
+    hr = MFCreateMediaType(&out);
+    if (SUCCEEDED(hr) && out) {
+        (void)out->lpVtbl->SetGUID(out, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+        (void)out->lpVtbl->SetGUID(out, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+        hr = r.reader->lpVtbl->SetCurrentMediaType(
+            r.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, out);
+    }
+    PROBE_REL(out);
+    if (FAILED(hr)) {
+        c->pcm_fail++;
+        snprintf(line + n, sizeof(line) - (size_t)n, " | pcm=FAIL hr=0x%08X",
+                 (unsigned)hr);
+    } else {
+        c->pcm_ok++;
+        IMFMediaType *cur = NULL;
+        UINT32 ch = 0, rate = 0, bits = 0;
+        hr = r.reader->lpVtbl->GetCurrentMediaType(
+            r.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &cur);
+        if (SUCCEEDED(hr) && cur) {
+            (void)cur->lpVtbl->GetUINT32(cur, &MF_MT_AUDIO_NUM_CHANNELS, &ch);
+            (void)cur->lpVtbl->GetUINT32(cur, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+            (void)cur->lpVtbl->GetUINT32(cur, &MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
+        }
+        PROBE_REL(cur);
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " | pcm=ok %u/%u/%u",
+                      (unsigned)rate, (unsigned)ch, (unsigned)bits);
+        if ((size_t)n >= sizeof(line)) {
+            n = (int)sizeof(line) - 1;
+        }
+        int got = 0;
+        unsigned long total_bytes = 0;
+        HRESULT rhr = S_OK;
+        for (int k = 0; k < 4; k++) {
+            DWORD actual = 0, flags = 0;
+            LONGLONG ts = 0;
+            IMFSample *sample = NULL;
+            rhr = r.reader->lpVtbl->ReadSample(
+                r.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &actual, &flags, &ts,
+                &sample);
+            if (FAILED(rhr)) {
+                break;
+            }
+            if (sample) {
+                IMFMediaBuffer *mb = NULL;
+                if (SUCCEEDED(sample->lpVtbl->ConvertToContiguousBuffer(sample, &mb)) && mb) {
+                    DWORD len = 0;
+                    (void)mb->lpVtbl->GetCurrentLength(mb, &len);
+                    total_bytes += len;
+                    PROBE_REL(mb);
+                }
+                got++;
+                PROBE_REL(sample);
+            }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                break;
+            }
+        }
+        if (FAILED(rhr)) {
+            snprintf(line + n, sizeof(line) - (size_t)n, " | read=FAIL hr=0x%08X",
+                     (unsigned)rhr);
+        } else {
+            c->read_ok++;
+            snprintf(line + n, sizeof(line) - (size_t)n, " | read=ok(%d,%luB)", got,
+                     total_bytes);
+        }
+    }
+    stub_eprint(line);
+    stub_eprint("\n");
+    probe_audio_reader_close(&r);
+}
+
+static int probe_json_unescape(const char *p, const char *end, char *out, size_t cap,
+                               const char **next_out) {
+    size_t at = 0;
+    if (p >= end || *p != '"') {
+        return 0;
+    }
+    p++;
+    while (p < end && *p != '"') {
+        unsigned char ch = (unsigned char)*p++;
+        if (ch == '\\') {
+            if (p >= end) {
+                return 0;
+            }
+            char esc = *p++;
+            switch (esc) {
+                case '"': ch = '"'; break;
+                case '\\': ch = '\\'; break;
+                case '/': ch = '/'; break;
+                case 'b': ch = '\b'; break;
+                case 'f': ch = '\f'; break;
+                case 'n': ch = '\n'; break;
+                case 'r': ch = '\r'; break;
+                case 't': ch = '\t'; break;
+                case 'u': {
+                    if (p + 4 > end) {
+                        return 0;
+                    }
+                    unsigned cp = 0;
+                    for (int i = 0; i < 4; i++) {
+                        char h = p[i];
+                        cp <<= 4;
+                        if (h >= '0' && h <= '9') {
+                            cp |= (unsigned)(h - '0');
+                        } else if (h >= 'a' && h <= 'f') {
+                            cp |= (unsigned)(h - 'a' + 10);
+                        } else if (h >= 'A' && h <= 'F') {
+                            cp |= (unsigned)(h - 'A' + 10);
+                        } else {
+                            return 0;
+                        }
+                    }
+                    p += 4;
+                    if (cp >= 0x80u) {
+                        if (cp < 0x800u) {
+                            if (at + 2 >= cap) return 0;
+                            out[at++] = (char)(0xC0u | (cp >> 6));
+                            out[at++] = (char)(0x80u | (cp & 0x3Fu));
+                        } else {
+                            if (at + 3 >= cap) return 0;
+                            out[at++] = (char)(0xE0u | (cp >> 12));
+                            out[at++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                            out[at++] = (char)(0x80u | (cp & 0x3Fu));
+                        }
+                    } else {
+                        if (at + 1 >= cap) return 0;
+                        out[at++] = (char)cp;
+                    }
+                    continue;
+                }
+                default:
+                    return 0;
+            }
+        }
+        if (at + 1 >= cap) {
+            return 0;
+        }
+        out[at++] = (char)ch;
+    }
+    if (p >= end) {
+        return 0;
+    }
+    out[at] = 0;
+    *next_out = p + 1;
+    return 1;
+}
+
+static int stub_audio_scan(void) {
+    wchar_t appdata[1024];
+    DWORD an = GetEnvironmentVariableW(L"APPDATA", appdata, 1024);
+    if (an == 0 || an >= 1024) {
+        stub_eprint_err("audioscan: APPDATA is not set");
+        return 2;
+    }
+    wchar_t lib_path[1200];
+    if (swprintf(lib_path, 1200, L"%ls\\frame-blood\\library.json", appdata) < 0) {
+        stub_eprint_err("audioscan: library path is too long");
+        return 2;
+    }
+    size_t len = 0;
+    uint8_t *raw = probe_read_whole_file(lib_path, &len);
+    if (!raw) {
+        stub_eprint_err("audioscan: could not read library.json");
+        return 2;
+    }
+    char *json = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len + 1);
+    if (!json) {
+        HeapFree(GetProcessHeap(), 0, raw);
+        stub_eprint_err("audioscan: out of memory");
+        return 2;
+    }
+    memcpy(json, raw, len);
+    json[len] = 0;
+    HeapFree(GetProcessHeap(), 0, raw);
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int co_ok = SUCCEEDED(hr);
+    HRESULT mhr = E_FAIL;
+    int mf_ok = 0;
+    if (fb_mf_dlls_ready()) {
+        mhr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+        mf_ok = SUCCEEDED(mhr);
+        if (!mf_ok) {
+            uint8_t msg[128];
+            fb_err_set_hresult(msg, sizeof(msg), "MFStartup", mhr);
+            stub_eprint_err((const char *)msg);
+        }
+    } else {
+        stub_eprint_err("Media Foundation did not start");
+    }
+    ProbeScanCounts counts;
+    memset(&counts, 0, sizeof(counts));
+    if (mf_ok) {
+        const char *items = strstr(json, "\"items\"");
+        const char *p = items ? strchr(items + 7, '[') : NULL;
+        const char *end = json + len;
+        if (p) {
+            p++;
+            int idx = 0;
+            while (p && p < end) {
+                while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ||
+                                   *p == ',')) {
+                    p++;
+                }
+                if (p >= end || *p == ']') {
+                    break;
+                }
+                if (*p != '"') {
+                    break;
+                }
+                char path_utf8[4096];
+                const char *next = NULL;
+                if (!probe_json_unescape(p, end, path_utf8, sizeof(path_utf8), &next)) {
+                    break;
+                }
+                p = next;
+                idx++;
+                const char *base = path_utf8;
+                for (const char *q = path_utf8; *q; q++) {
+                    if (*q == '\\' || *q == '/') {
+                        base = q + 1;
+                    }
+                }
+                wchar_t wpath[4096];
+                if (!probe_utf8_to_wide_path((const uint8_t *)path_utf8, strlen(path_utf8),
+                                             wpath, 4096)) {
+                    char fail_line[128];
+                    snprintf(fail_line, sizeof(fail_line), "[%2d] %s | bad path encoding", idx,
+                             base);
+                    stub_eprint(fail_line);
+                    stub_eprint("\n");
+                    counts.files++;
+                    continue;
+                }
+                probe_audio_scan_one(wpath, base, idx, &counts);
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, json);
+    if (mf_ok) {
+        (void)MFShutdown();
+    }
+    if (co_ok) {
+        CoUninitialize();
+    }
+    char sum[256];
+    snprintf(sum, sizeof(sum),
+             "audioscan: files=%d missing=%d audio=%d pcm_ok=%d pcm_fail=%d read_ok=%d",
+             counts.files, counts.missing, counts.audio, counts.pcm_ok, counts.pcm_fail,
+             counts.read_ok);
+    stub_eprint(sum);
+    stub_eprint("\n");
+    return mf_ok ? 0 : 1;
+}
+
+// Manual interface ids for WASAPI (this is plain C; __uuidof is unavailable).
+static const GUID PROBE_GUID_NULL = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 } };
+static const GUID PROBE_CLSID_MMDeviceEnumerator = {
+    0xBCDE0395, 0xE52F, 0x467C, { 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E }
+};
+static const GUID PROBE_IID_IMMDeviceEnumerator = {
+    0xA95664D2, 0x9614, 0x4F35, { 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6 }
+};
+static const GUID PROBE_IID_IAudioClient = {
+    0x1CB9AD4C, 0xDBFA, 0x4C32, { 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2 }
+};
+static const GUID PROBE_IID_IAudioRenderClient = {
+    0xF294ACFC, 0x3146, 0x4483, { 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2 }
+};
+static const GUID PROBE_IID_IAudioClock = {
+    0xCD63314F, 0x3FBA, 0x4A1B, { 0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7 }
+};
+static const GUID PROBE_IID_ISimpleAudioVolume = {
+    0x87CE5498, 0x68D6, 0x44E5, { 0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8 }
+};
+
+static double probe_qpc_freq_hz(void) {
+    static LARGE_INTEGER freq = { 0, 0 };
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    return (double)freq.QuadPart;
+}
+
+static double probe_qpc_sec(void) {
+    double f = probe_qpc_freq_hz();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return f > 0.0 ? (double)now.QuadPart / f : 0.0;
+}
+
+typedef struct ProbeWasapi {
+    IMMDeviceEnumerator *enumerator;
+    IMMDevice *device;
+    IAudioClient *client;
+    IAudioRenderClient *render;
+    ISimpleAudioVolume *volume;
+    IAudioClock *clock;
+    HANDLE event;
+    WAVEFORMATEX *mix;
+    UINT32 mix_rate;
+    UINT32 mix_channels;
+    UINT32 mix_bits;
+    uint32_t mix_tag;
+    UINT32 buf_frames;
+    REFERENCE_TIME latency;
+    UINT64 clock_freq;
+} ProbeWasapi;
+
+static void probe_wasapi_close(ProbeWasapi *w) {
+    if (w->client) {
+        (void)w->client->lpVtbl->Stop(w->client);
+    }
+    PROBE_REL(w->clock);
+    PROBE_REL(w->volume);
+    PROBE_REL(w->render);
+    PROBE_REL(w->client);
+    PROBE_REL(w->device);
+    PROBE_REL(w->enumerator);
+    if (w->mix) {
+        CoTaskMemFree(w->mix);
+        w->mix = NULL;
+    }
+    if (w->event) {
+        CloseHandle(w->event);
+        w->event = NULL;
+    }
+}
+
+static int probe_wasapi_open(ProbeWasapi *w, uint8_t *err, size_t cap) {
+    memset(w, 0, sizeof(*w));
+    HRESULT hr = CoCreateInstance(&PROBE_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                  &PROBE_IID_IMMDeviceEnumerator, (void **)&w->enumerator);
+    if (FAILED(hr) || !w->enumerator) {
+        fb_err_set_hresult(err, cap, "CoCreateInstance(MMDeviceEnumerator)", hr);
+        return 0;
+    }
+    hr = w->enumerator->lpVtbl->GetDefaultAudioEndpoint(w->enumerator, eRender, eConsole,
+                                                         &w->device);
+    if (FAILED(hr) || !w->device) {
+        fb_err_set_hresult(err, cap, "IMMDeviceEnumerator::GetDefaultAudioEndpoint", hr);
+        probe_wasapi_close(w);
+        return 0;
+    }
+    hr = w->device->lpVtbl->Activate(w->device, &PROBE_IID_IAudioClient, CLSCTX_ALL, NULL,
+                                      (void **)&w->client);
+    if (FAILED(hr) || !w->client) {
+        fb_err_set_hresult(err, cap, "IMMDevice::Activate(IAudioClient)", hr);
+        probe_wasapi_close(w);
+        return 0;
+    }
+    hr = w->client->lpVtbl->GetMixFormat(w->client, &w->mix);
+    if (FAILED(hr) || !w->mix) {
+        fb_err_set_hresult(err, cap, "IAudioClient::GetMixFormat", hr);
+        probe_wasapi_close(w);
+        return 0;
+    }
+    w->mix_rate = w->mix->nSamplesPerSec;
+    w->mix_channels = w->mix->nChannels;
+    w->mix_tag = probe_wave_tag_from_mix(w->mix);
+    if (w->mix_tag == WAVE_FORMAT_IEEE_FLOAT && w->mix->wBitsPerSample == 32) {
+        w->mix_bits = 32;
+    } else if (w->mix_tag == WAVE_FORMAT_PCM && w->mix->wBitsPerSample == 16) {
+        w->mix_bits = 16;
+    } else {
+        fb_err_set(err, cap, "unsupported WASAPI mix format (expected 32-bit float or 16-bit PCM)");
+        probe_wasapi_close(w);
+        return 0;
+    }
+    w->event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!w->event) {
+        fb_err_set_win32(err, cap, "CreateEventW", GetLastError());
+        probe_wasapi_close(w);
+        return 0;
+    }
+    hr = w->client->lpVtbl->Initialize(w->client, AUDCLNT_SHAREMODE_SHARED,
+                                       AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 1500000LL, 0,
+                                       w->mix, NULL);
+    if (FAILED(hr)) {
+        fb_err_set_hresult(err, cap, "IAudioClient::Initialize", hr);
+        probe_wasapi_close(w);
+        return 0;
+    }
+    hr = w->client->lpVtbl->SetEventHandle(w->client, w->event);
+    if (FAILED(hr)) {
+        fb_err_set_hresult(err, cap, "IAudioClient::SetEventHandle", hr);
+        probe_wasapi_close(w);
+        return 0;
+    }
+    hr = w->client->lpVtbl->GetBufferSize(w->client, &w->buf_frames);
+    if (FAILED(hr)) {
+        fb_err_set_hresult(err, cap, "IAudioClient::GetBufferSize", hr);
+        probe_wasapi_close(w);
+        return 0;
+    }
+    (void)w->client->lpVtbl->GetStreamLatency(w->client, &w->latency);
+    hr = w->client->lpVtbl->GetService(w->client, &PROBE_IID_IAudioRenderClient,
+                                       (void **)&w->render);
+    if (FAILED(hr) || !w->render) {
+        fb_err_set_hresult(err, cap, "IAudioClient::GetService(IAudioRenderClient)", hr);
+        probe_wasapi_close(w);
+        return 0;
+    }
+    hr = w->client->lpVtbl->GetService(w->client, &PROBE_IID_ISimpleAudioVolume,
+                                       (void **)&w->volume);
+    if (FAILED(hr) || !w->volume) {
+        fb_err_set_hresult(err, cap, "IAudioClient::GetService(ISimpleAudioVolume)", hr);
+        probe_wasapi_close(w);
+        return 0;
+    }
+    hr = w->volume->lpVtbl->SetMasterVolume(w->volume, 0.0f, NULL);
+    if (FAILED(hr)) {
+        fb_err_set_hresult(err, cap, "ISimpleAudioVolume::SetMasterVolume", hr);
+        probe_wasapi_close(w);
+        return 0;
+    }
+    (void)w->volume->lpVtbl->SetMute(w->volume, TRUE, NULL);
+    hr = w->client->lpVtbl->GetService(w->client, &PROBE_IID_IAudioClock,
+                                       (void **)&w->clock);
+    if (SUCCEEDED(hr) && w->clock) {
+        (void)w->clock->lpVtbl->GetFrequency(w->clock, &w->clock_freq);
+    }
+    return 1;
+}
+
+typedef struct ProbePlay {
+    ProbeAudioReader r;
+    ProbeWasapi wapi;
+    int audio_on;
+    double duration;
+    UINT32 mf_rate;
+    UINT32 mf_ch;
+    double base_wall;
+    double t_open;
+    IMFSample *asample;
+    IMFMediaBuffer *abuf;
+    const uint8_t *adata;
+    DWORD alen;
+    UINT32 aframes;
+    UINT32 aoff;
+    double apts;
+    int audio_first;
+    double first_audio_ms;
+    double first_audio_pts;
+    double audio_zero_wall;
+    double start_wall;
+    int audio_started;
+    int audio_eos;
+    int audio_dead;
+    uint64_t audio_samples_read;
+    uint64_t audio_frames_written;
+    uint64_t audio_events;
+    uint64_t audio_starved;
+    int audio_peak;
+    IMFSample *vsample;
+    double vpts;
+    double vtarget;
+    int have_video;
+    uint64_t video_read;
+    uint64_t video_paced;
+    uint64_t loops;
+    double session_start;
+    double end_at;
+    double warmup;
+    double next_sample_at;
+    int sample_count;
+    double priv_sum;
+    double ws_sum;
+    double priv_min;
+    double priv_max;
+    double ws_min;
+    double ws_max;
+    int drift_n;
+    double drift_first;
+    double drift_last;
+    double drift_min;
+    double drift_max;
+    double drift_pos_first;
+    double drift_pos_last;
+    double drift_time_first;
+    double drift_time_last;
+    char err[256];
+} ProbePlay;
+
+static void probe_audio_convert(uint8_t *dst, const uint8_t *src, UINT32 frames,
+                                UINT32 src_ch, UINT32 dst_ch, uint32_t dst_tag) {
+    const int16_t *in = (const int16_t *)src;
+    if (dst_tag == WAVE_FORMAT_IEEE_FLOAT) {
+        float *out = (float *)dst;
+        for (UINT32 f = 0; f < frames; f++) {
+            for (UINT32 c = 0; c < dst_ch; c++) {
+                int16_t v = c < src_ch ? in[(size_t)f * src_ch + c] : 0;
+                out[(size_t)f * dst_ch + c] = (float)v / 32768.0f;
+            }
+        }
+    } else {
+        int16_t *out = (int16_t *)dst;
+        for (UINT32 f = 0; f < frames; f++) {
+            for (UINT32 c = 0; c < dst_ch; c++) {
+                out[(size_t)f * dst_ch + c] = c < src_ch ? in[(size_t)f * src_ch + c] : 0;
+            }
+        }
+    }
+}
+
+static void probe_play_drop_audio_pending(ProbePlay *p) {
+    if (p->abuf) {
+        if (p->adata) {
+            (void)p->abuf->lpVtbl->Unlock(p->abuf);
+            p->adata = NULL;
+        }
+        PROBE_REL(p->abuf);
+    }
+    PROBE_REL(p->asample);
+    p->alen = 0;
+    p->aframes = 0;
+    p->aoff = 0;
+}
+
+// 1 loaded, 0 nothing available yet, -1 end of stream, -2 failure.
+static int probe_play_load_audio(ProbePlay *p) {
+    DWORD actual = 0, flags = 0;
+    LONGLONG ts = 0;
+    IMFSample *s = NULL;
+    HRESULT hr = p->r.reader->lpVtbl->ReadSample(
+        p->r.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &actual, &flags, &ts, &s);
+    if (FAILED(hr)) {
+        fb_err_set_hresult((uint8_t *)p->err, sizeof(p->err), "audio ReadSample", hr);
+        return -2;
+    }
+    if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+        PROBE_REL(s);
+        return -1;
+    }
+    if (!s) {
+        return 0;
+    }
+    IMFMediaBuffer *mb = NULL;
+    hr = s->lpVtbl->ConvertToContiguousBuffer(s, &mb);
+    if (FAILED(hr) || !mb) {
+        fb_err_set_hresult((uint8_t *)p->err, sizeof(p->err),
+                           "IMFSample::ConvertToContiguousBuffer", hr);
+        PROBE_REL(s);
+        return -2;
+    }
+    BYTE *data = NULL;
+    DWORD max_len = 0, cur_len = 0;
+    hr = mb->lpVtbl->Lock(mb, &data, &max_len, &cur_len);
+    if (FAILED(hr) || !data) {
+        fb_err_set_hresult((uint8_t *)p->err, sizeof(p->err), "IMFMediaBuffer::Lock", hr);
+        PROBE_REL(mb);
+        PROBE_REL(s);
+        return -2;
+    }
+    UINT32 frame_bytes = p->mf_ch * 2u;
+    UINT32 frames = frame_bytes > 0 ? (UINT32)(cur_len / frame_bytes) : 0;
+    if (frames == 0) {
+        (void)mb->lpVtbl->Unlock(mb);
+        PROBE_REL(mb);
+        PROBE_REL(s);
+        return 0;
+    }
+    p->asample = s;
+    p->abuf = mb;
+    p->adata = data;
+    p->alen = cur_len;
+    p->aframes = frames;
+    p->aoff = 0;
+    p->apts = (double)ts / 1e7;
+    p->audio_samples_read++;
+    return 1;
+}
+
+// Fill the WASAPI buffer with decoded PCM; returns 0 on a fatal audio error.
+static int probe_play_fill_audio(ProbePlay *p) {
+    if (!p->audio_on || p->audio_dead) {
+        return 1;
+    }
+    for (;;) {
+        UINT32 padding = 0;
+        HRESULT hr = p->wapi.client->lpVtbl->GetCurrentPadding(p->wapi.client, &padding);
+        if (FAILED(hr)) {
+            fb_err_set_hresult((uint8_t *)p->err, sizeof(p->err), "GetCurrentPadding", hr);
+            p->audio_dead = 1;
+            return 0;
+        }
+        if (padding >= p->wapi.buf_frames) {
+            return 1;
+        }
+        UINT32 free_frames = p->wapi.buf_frames - padding;
+        if (!p->asample || p->aoff >= p->aframes) {
+            probe_play_drop_audio_pending(p);
+            int got = probe_play_load_audio(p);
+            if (got == -1) {
+                p->audio_eos = 1;
+                return 1;
+            }
+            if (got == -2) {
+                p->audio_dead = 1;
+                return 0;
+            }
+            if (got == 0) {
+                return 1;
+            }
+        }
+        UINT32 left = p->aframes - p->aoff;
+        UINT32 take = free_frames < left ? free_frames : left;
+        BYTE *dst = NULL;
+        hr = p->wapi.render->lpVtbl->GetBuffer(p->wapi.render, take, &dst);
+        if (FAILED(hr) || !dst) {
+            fb_err_set_hresult((uint8_t *)p->err, sizeof(p->err),
+                               "IAudioRenderClient::GetBuffer", hr);
+            p->audio_dead = 1;
+            return 0;
+        }
+        if (!p->audio_first) {
+            p->first_audio_pts = p->apts;
+            p->audio_zero_wall = p->base_wall + p->apts;
+            p->first_audio_ms = (probe_qpc_sec() - p->t_open) * 1000.0;
+            p->audio_first = 1;
+        }
+        {
+            const int16_t *src = (const int16_t *)(p->adata +
+                                                   (size_t)p->aoff * (size_t)p->mf_ch * 2u);
+            size_t count = (size_t)take * p->mf_ch;
+            for (size_t i = 0; i < count; i++) {
+                int v = src[i];
+                if (v < 0) {
+                    v = -v;
+                }
+                if (v > p->audio_peak) {
+                    p->audio_peak = v;
+                }
+            }
+        }
+        probe_audio_convert(dst, p->adata + (size_t)p->aoff * (size_t)p->mf_ch * 2u, take,
+                            p->mf_ch, p->wapi.mix_channels, p->wapi.mix_tag);
+        hr = p->wapi.render->lpVtbl->ReleaseBuffer(p->wapi.render, take, 0);
+        if (FAILED(hr)) {
+            fb_err_set_hresult((uint8_t *)p->err, sizeof(p->err),
+                               "IAudioRenderClient::ReleaseBuffer", hr);
+            p->audio_dead = 1;
+            return 0;
+        }
+        p->aoff += take;
+        p->audio_frames_written += take;
+        if (p->aoff >= p->aframes) {
+            probe_play_drop_audio_pending(p);
+        }
+    }
+}
+
+// 1 loaded, 0 nothing available yet, -1 end of stream, -2 failure.
+static int probe_play_load_video(ProbePlay *p) {
+    DWORD actual = 0, flags = 0;
+    LONGLONG ts = 0;
+    IMFSample *s = NULL;
+    HRESULT hr = p->r.reader->lpVtbl->ReadSample(
+        p->r.reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &actual, &flags, &ts, &s);
+    if (FAILED(hr)) {
+        fb_err_set_hresult((uint8_t *)p->err, sizeof(p->err), "video ReadSample", hr);
+        return -2;
+    }
+    if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+        PROBE_REL(s);
+        return -1;
+    }
+    if (!s) {
+        return 0;
+    }
+    double pts = (double)ts / 1e7;
+    if (p->base_wall < 0.0) {
+        p->base_wall = probe_qpc_sec() - pts;
+    }
+    p->vpts = pts;
+    p->vtarget = p->base_wall + pts;
+    p->vsample = s;
+    p->have_video = 1;
+    p->video_read++;
+    return 1;
+}
+
+static int probe_play_seek_zero(ProbePlay *p) {
+    PROPVARIANT var;
+    memset(&var, 0, sizeof(var));
+    var.vt = VT_I8;
+    var.hVal.QuadPart = 0;
+    HRESULT hr = p->r.reader->lpVtbl->SetCurrentPosition(p->r.reader, &PROBE_GUID_NULL, &var);
+    if (FAILED(hr)) {
+        fb_err_set_hresult((uint8_t *)p->err, sizeof(p->err), "SetCurrentPosition(loop)", hr);
+        return 0;
+    }
+    PROBE_REL(p->vsample);
+    p->have_video = 0;
+    probe_play_drop_audio_pending(p);
+    if (p->base_wall >= 0.0) {
+        if (p->duration > 0.0) {
+            p->base_wall += p->duration;
+        } else {
+            p->base_wall = -1.0;
+        }
+    }
+    p->audio_eos = 0;
+    p->loops++;
+    return 1;
+}
+
+static void probe_mem_snapshot(size_t *priv_out, size_t *ws_out) {
+    PROCESS_MEMORY_COUNTERS_EX pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc,
+                              sizeof(pmc))) {
+        *priv_out = 0;
+        *ws_out = 0;
+        return;
+    }
+    *priv_out = (size_t)pmc.PrivateUsage;
+    *ws_out = (size_t)pmc.WorkingSetSize;
+}
+
+static void probe_audio_basename_utf8(const wchar_t *wpath, char *out, size_t cap) {
+    const wchar_t *base = wpath;
+    for (const wchar_t *q = wpath; *q; q++) {
+        if (*q == L'\\' || *q == L'/') {
+            base = q + 1;
+        }
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, base, -1, out, (int)cap, NULL, NULL);
+    if (n <= 0) {
+        out[0] = 0;
+    }
+}
+
+static int stub_audio_play(const wchar_t *clip, int audio_on, int secs) {
+    if (!clip || clip[0] == 0) {
+        stub_eprint_err("audioplay: missing --stub-clip");
+        return 2;
+    }
+    if (secs < 4) {
+        secs = 4;
+    }
+    if (secs > 600) {
+        secs = 600;
+    }
+    uint8_t err[256];
+    fb_err_clear(err, sizeof(err));
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int co_ok = SUCCEEDED(hr);
+    int mf_ok = 0;
+    if (fb_mf_dlls_ready()) {
+        hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+        mf_ok = SUCCEEDED(hr);
+        if (!mf_ok) {
+            fb_err_set_hresult(err, sizeof(err), "MFStartup", hr);
+            stub_eprint_err((const char *)err);
+        }
+    } else {
+        fb_err_set(err, sizeof(err), "Media Foundation did not start");
+        stub_eprint_err((const char *)err);
+    }
+    int code = 1;
+    if (!mf_ok) {
+        if (co_ok) {
+            CoUninitialize();
+        }
+        return 1;
+    }
+    ProbePlay pl;
+    memset(&pl, 0, sizeof(pl));
+    ProbePlay *p = &pl;
+    p->audio_on = audio_on ? 1 : 0;
+    p->priv_min = 1e18;
+    p->ws_min = 1e18;
+    p->drift_min = 1e18;
+    p->drift_max = -1e18;
+    p->t_open = probe_qpc_sec();
+    p->base_wall = -1.0;
+    p->audio_zero_wall = -1.0;
+    p->start_wall = -1.0;
+    const wchar_t *cls = L"FrameBloodProbeAudio";
+    HWND hwnd = probe_create_window(cls, WS_EX_NOREDIRECTIONBITMAP, 64, 64, err, sizeof(err));
+    if (!hwnd) {
+        stub_eprint_err((const char *)err);
+        goto done_early;
+    }
+    int failed = 0;
+    if (p->audio_on) {
+        if (!probe_wasapi_open(&p->wapi, err, sizeof(err))) {
+            stub_eprint_err((const char *)err);
+            failed = 1;
+            goto cleanup;
+        }
+    }
+    if (!probe_audio_reader_open(&p->r, clip, err, sizeof(err))) {
+        stub_eprint_err((const char *)err);
+        failed = 1;
+        goto cleanup;
+    }
+    (void)p->r.reader->lpVtbl->SetStreamSelection(
+        p->r.reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    (void)p->r.reader->lpVtbl->SetStreamSelection(
+        p->r.reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+    if (p->audio_on) {
+        (void)p->r.reader->lpVtbl->SetStreamSelection(
+            p->r.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+    }
+    IMFMediaType *out = NULL;
+    hr = MFCreateMediaType(&out);
+    if (SUCCEEDED(hr) && out) {
+        (void)out->lpVtbl->SetGUID(out, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        (void)out->lpVtbl->SetGUID(out, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+        hr = p->r.reader->lpVtbl->SetCurrentMediaType(
+            p->r.reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, out);
+    }
+    PROBE_REL(out);
+    if (FAILED(hr)) {
+        fb_err_set_hresult(err, sizeof(err), "SetCurrentMediaType(video NV12)", hr);
+        stub_eprint_err((const char *)err);
+        failed = 1;
+        goto cleanup;
+    }
+    if (p->audio_on) {
+        hr = MFCreateMediaType(&out);
+        if (SUCCEEDED(hr) && out) {
+            (void)out->lpVtbl->SetGUID(out, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+            (void)out->lpVtbl->SetGUID(out, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+            (void)out->lpVtbl->SetUINT32(out, &MF_MT_AUDIO_SAMPLES_PER_SECOND,
+                                         p->wapi.mix_rate);
+            (void)out->lpVtbl->SetUINT32(out, &MF_MT_AUDIO_NUM_CHANNELS,
+                                         p->wapi.mix_channels);
+            (void)out->lpVtbl->SetUINT32(out, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            hr = p->r.reader->lpVtbl->SetCurrentMediaType(
+                p->r.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, out);
+        }
+        PROBE_REL(out);
+        if (FAILED(hr)) {
+            fb_err_set_hresult(err, sizeof(err), "SetCurrentMediaType(audio PCM)", hr);
+            stub_eprint_err((const char *)err);
+            failed = 1;
+            goto cleanup;
+        }
+        IMFMediaType *cur = NULL;
+        UINT32 r = 0, c = 0, b = 0;
+        hr = p->r.reader->lpVtbl->GetCurrentMediaType(
+            p->r.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &cur);
+        if (SUCCEEDED(hr) && cur) {
+            (void)cur->lpVtbl->GetUINT32(cur, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &r);
+            (void)cur->lpVtbl->GetUINT32(cur, &MF_MT_AUDIO_NUM_CHANNELS, &c);
+            (void)cur->lpVtbl->GetUINT32(cur, &MF_MT_AUDIO_BITS_PER_SAMPLE, &b);
+        }
+        PROBE_REL(cur);
+        if (r != p->wapi.mix_rate || c != p->wapi.mix_channels || b != 16) {
+            snprintf(p->err, sizeof(p->err),
+                     "audio PCM output does not match mix format: got %u/%u/%u want %u/%u/16",
+                     (unsigned)r, (unsigned)c, (unsigned)b, (unsigned)p->wapi.mix_rate,
+                     (unsigned)p->wapi.mix_channels);
+            stub_eprint_err(p->err);
+            failed = 1;
+            goto cleanup;
+        }
+        p->mf_rate = r;
+        p->mf_ch = c;
+    }
+    PROPVARIANT pv;
+    memset(&pv, 0, sizeof(pv));
+    if (SUCCEEDED(p->r.reader->lpVtbl->GetPresentationAttribute(
+            p->r.reader, (DWORD)MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &pv)) &&
+        pv.vt == VT_UI8) {
+        p->duration = (double)pv.uhVal.QuadPart / 1e7;
+    }
+    PropVariantClear(&pv);
+
+    p->session_start = probe_qpc_sec();
+    p->end_at = p->session_start + (double)secs;
+    p->warmup = secs >= 60 ? 25.0 : (double)secs / 4.0;
+    p->next_sample_at = p->session_start + p->warmup;
+
+    while (!failed) {
+        double now = probe_qpc_sec();
+        if (now >= p->end_at) {
+            break;
+        }
+        if (!p->have_video) {
+            int got = probe_play_load_video(p);
+            if (got == -2) {
+                failed = 1;
+                break;
+            }
+            if (got == -1) {
+                if (!probe_play_seek_zero(p)) {
+                    failed = 1;
+                    break;
+                }
+                continue;
+            }
+        }
+        if (p->audio_on && !p->audio_dead && p->base_wall >= 0.0) {
+            if (!probe_play_fill_audio(p)) {
+                // Audio failure degrades to silent video, like the product plan.
+            }
+            if (p->audio_eos && !p->audio_dead) {
+                if (!probe_play_seek_zero(p)) {
+                    failed = 1;
+                    break;
+                }
+                continue;
+            }
+            if (!p->audio_started && p->audio_first) {
+                double now2 = probe_qpc_sec();
+                if (now2 >= p->audio_zero_wall) {
+                    HRESULT shr = p->wapi.client->lpVtbl->Start(p->wapi.client);
+                    if (FAILED(shr)) {
+                        fb_err_set_hresult((uint8_t *)p->err, sizeof(p->err),
+                                           "IAudioClient::Start", shr);
+                        p->audio_dead = 1;
+                    } else {
+                        p->audio_started = 1;
+                        p->start_wall = now2;
+                    }
+                }
+            }
+        }
+        now = probe_qpc_sec();
+        if (p->have_video && now >= p->vtarget) {
+            PROBE_REL(p->vsample);
+            p->have_video = 0;
+            p->video_paced++;
+        }
+        now = probe_qpc_sec();
+        while (p->next_sample_at < p->end_at && now >= p->next_sample_at) {
+            size_t priv = 0, ws = 0;
+            probe_mem_snapshot(&priv, &ws);
+            p->priv_sum += (double)priv;
+            p->ws_sum += (double)ws;
+            if ((double)priv < p->priv_min) p->priv_min = (double)priv;
+            if ((double)priv > p->priv_max) p->priv_max = (double)priv;
+            if ((double)ws < p->ws_min) p->ws_min = (double)ws;
+            if ((double)ws > p->ws_max) p->ws_max = (double)ws;
+            p->sample_count++;
+            if (p->audio_on && p->audio_started && !p->audio_dead && p->wapi.clock &&
+                p->wapi.clock_freq > 0) {
+                UINT64 pos = 0, qpc = 0;
+                HRESULT ghr = p->wapi.clock->lpVtbl->GetPosition(p->wapi.clock, &pos, &qpc);
+                if (SUCCEEDED(ghr)) {
+                    double dev_sec = (double)pos / (double)p->wapi.clock_freq;
+                    double qpc_sec = (double)qpc / probe_qpc_freq_hz();
+                    double drift_ms = (qpc_sec - (p->audio_zero_wall + dev_sec)) * 1000.0;
+                    if (p->drift_n == 0) {
+                        p->drift_first = drift_ms;
+                        p->drift_min = drift_ms;
+                        p->drift_max = drift_ms;
+                        p->drift_pos_first = dev_sec;
+                        p->drift_time_first = qpc_sec;
+                    }
+                    if (drift_ms < p->drift_min) p->drift_min = drift_ms;
+                    if (drift_ms > p->drift_max) p->drift_max = drift_ms;
+                    p->drift_last = drift_ms;
+                    p->drift_pos_last = dev_sec;
+                    p->drift_time_last = qpc_sec;
+                    p->drift_n++;
+                }
+            }
+            p->next_sample_at += 2.0;
+        }
+        now = probe_qpc_sec();
+        DWORD wait_ms = 5;
+        if (p->audio_on && !p->audio_started && p->audio_first && !p->audio_dead &&
+            p->audio_zero_wall > now) {
+            double d = (p->audio_zero_wall - now) * 1000.0;
+            if (d < (double)wait_ms) {
+                wait_ms = (DWORD)(d > 1.0 ? d : 1.0);
+            }
+        }
+        if (p->have_video) {
+            double d = (p->vtarget - now) * 1000.0;
+            if (d < (double)wait_ms) {
+                wait_ms = (DWORD)(d > 1.0 ? d : 1.0);
+            }
+            if (d <= 0.0) {
+                wait_ms = 1;
+            }
+        }
+        if (wait_ms < 1) {
+            wait_ms = 1;
+        }
+        if (p->audio_on && !p->audio_dead) {
+            DWORD wr = WaitForSingleObject(p->wapi.event, wait_ms);
+            if (wr == WAIT_OBJECT_0) {
+                p->audio_events++;
+                if (p->audio_started) {
+                    UINT32 pad = 0;
+                    if (SUCCEEDED(p->wapi.client->lpVtbl->GetCurrentPadding(p->wapi.client,
+                                                                            &pad)) &&
+                        pad == 0) {
+                        p->audio_starved++;
+                    }
+                }
+            }
+        } else {
+            Sleep(wait_ms);
+        }
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+cleanup:
+    if (p->audio_started) {
+        (void)p->wapi.client->lpVtbl->Stop(p->wapi.client);
+    }
+    probe_play_drop_audio_pending(p);
+    PROBE_REL(p->vsample);
+    {
+        char name[512];
+        probe_audio_basename_utf8(clip, name, sizeof(name));
+        char line[1024];
+        snprintf(line, sizeof(line),
+                 "audioplay file=%s audio=%d total=%ds warmup=%.1fs loops=%llu failed=%d",
+                 name, p->audio_on, secs, p->warmup, (unsigned long long)p->loops, failed);
+        stub_eprint(line);
+        stub_eprint("\n");
+        if (p->audio_on) {
+            snprintf(line, sizeof(line),
+                     "wasapi: mix=%u/%u/%s buf_frames=%u buf_ms=%.1f latency_ms=%.1f clock_hz=%llu",
+                     (unsigned)p->wapi.mix_rate, (unsigned)p->wapi.mix_channels,
+                     p->wapi.mix_tag == WAVE_FORMAT_IEEE_FLOAT ? "float32" : "pcm16",
+                     (unsigned)p->wapi.buf_frames,
+                     p->wapi.mix_rate > 0
+                         ? (double)p->wapi.buf_frames * 1000.0 / (double)p->wapi.mix_rate
+                         : 0.0,
+                     (double)p->wapi.latency / 10000.0,
+                     (unsigned long long)p->wapi.clock_freq);
+            stub_eprint(line);
+            stub_eprint("\n");
+            snprintf(line, sizeof(line),
+                     "audio: first_write_ms=%.1f start_delay_ms=%.2f samples=%llu frames=%llu "
+                     "events=%llu starved=%llu peak16=%d dead=%d",
+                     p->first_audio_ms,
+                     p->audio_started ? (p->start_wall - p->audio_zero_wall) * 1000.0 : 0.0,
+                     (unsigned long long)p->audio_samples_read,
+                     (unsigned long long)p->audio_frames_written,
+                     (unsigned long long)p->audio_events,
+                     (unsigned long long)p->audio_starved, p->audio_peak, p->audio_dead);
+            stub_eprint(line);
+            stub_eprint("\n");
+        } else {
+            stub_eprint("audio: disabled (video-only baseline)\n");
+        }
+        snprintf(line, sizeof(line), "video: samples=%llu paced=%llu",
+                 (unsigned long long)p->video_read, (unsigned long long)p->video_paced);
+        stub_eprint(line);
+        stub_eprint("\n");
+        if (p->sample_count > 0) {
+            double mb = 1024.0 * 1024.0;
+            double pavg = p->priv_sum / (double)p->sample_count / mb;
+            double wavg = p->ws_sum / (double)p->sample_count / mb;
+            snprintf(line, sizeof(line),
+                     "mem: n=%d private_avg=%.1fMB (%.1f..%.1f) ws_avg=%.1fMB (%.1f..%.1f)",
+                     p->sample_count, pavg, p->priv_min / mb, p->priv_max / mb, wavg,
+                     p->ws_min / mb, p->ws_max / mb);
+            stub_eprint(line);
+            stub_eprint("\n");
+        }
+        if (p->drift_n > 0) {
+            double dt = p->drift_time_last - p->drift_time_first;
+            double slope = dt > 0.0 ? (p->drift_pos_last - p->drift_pos_first) / dt : 0.0;
+            snprintf(line, sizeof(line),
+                     "drift_ms: n=%d first=%.2f last=%.2f min=%.2f max=%.2f slope=%.6f",
+                     p->drift_n, p->drift_first, p->drift_last, p->drift_min, p->drift_max,
+                     slope);
+            stub_eprint(line);
+            stub_eprint("\n");
+        }
+        if (p->err[0] != 0) {
+            snprintf(line, sizeof(line), "err: %s", p->err);
+            stub_eprint(line);
+            stub_eprint("\n");
+        }
+    }
+    probe_audio_reader_close(&p->r);
+    probe_wasapi_close(&p->wapi);
+    probe_destroy_window(hwnd, cls);
+    code = failed ? 1 : 0;
+done_early:
+    (void)MFShutdown();
+    if (co_ok) {
+        CoUninitialize();
+    }
+    return code;
+}
+
 static int stub_main(int argc, LPWSTR *argv, int mode_idx) {
     const wchar_t *mode = argv[mode_idx];
     const wchar_t *pidfile = NULL;
+    const wchar_t *plan_dir = NULL;
     const wchar_t *monitor = L"";
     const wchar_t *stub_clip = NULL;
     int has_volume = 0;
+    int stub_audio_on = 1;
+    int stub_secs = 85;
     uint64_t manager_hwnd = 0u;
     for (int i = 1; i < argc; i++) {
         if (wcscmp(argv[i], FB_MGR_HWND_ARG) == 0 && i + 1 < argc) {
@@ -2649,10 +4029,22 @@ static int stub_main(int argc, LPWSTR *argv, int mode_idx) {
             stub_clip = argv[i + 1];
         } else if (wcscmp(argv[i], L"--stub-pidfile") == 0 && i + 1 < argc) {
             pidfile = argv[i + 1];
+        } else if (wcscmp(argv[i], L"--stub-plan-dir") == 0 && i + 1 < argc) {
+            plan_dir = argv[i + 1];
+        } else if (wcscmp(argv[i], L"--stub-audio") == 0 && i + 1 < argc) {
+            stub_audio_on = _wtoi(argv[i + 1]);
+        } else if (wcscmp(argv[i], L"--stub-secs") == 0 && i + 1 < argc) {
+            stub_secs = _wtoi(argv[i + 1]);
         }
     }
     if (wcscmp(mode, L"mpvsound") == 0) {
         return stub_mpv_sound(stub_clip);
+    }
+    if (wcscmp(mode, L"audioscan") == 0) {
+        return stub_audio_scan();
+    }
+    if (wcscmp(mode, L"audioplay") == 0) {
+        return stub_audio_play(stub_clip, stub_audio_on, stub_secs);
     }
     if (wcsncmp(mode, L"silent:", 7) == 0) {
         return _wtoi(mode + 7);
@@ -2667,6 +4059,9 @@ static int stub_main(int argc, LPWSTR *argv, int mode_idx) {
     }
     if (wcscmp(mode, L"holder") == 0) {
         return stub_holder(argc, argv, pidfile);
+    }
+    if (wcscmp(mode, L"planfile") == 0) {
+        return stub_planfile(plan_dir, pidfile);
     }
     g_stub_msg_ready = RegisterWindowMessageW(FB_MGR_MSG_READY_NAME);
     g_stub_msg_failed = RegisterWindowMessageW(FB_MGR_MSG_FAILED_NAME);
@@ -2745,6 +4140,11 @@ static void fb_stub_ctor(void) {
     if (!argv) {
         return;
     }
+    if (argc > 2 && wcscmp(argv[1], L"--fb-thumb-test") == 0) {
+        int code = thumb_test_child(argc, argv, argv[2]);
+        LocalFree(argv);
+        ExitProcess((UINT)code);
+    }
     int mode_idx = -1;
     for (int i = 1; i < argc; i++) {
         if (wcscmp(argv[i], FB_MGR_STUB_ARG) == 0) {
@@ -2776,6 +4176,135 @@ static int probe_pid_alive(DWORD pid) {
     BOOL ok = GetExitCodeProcess(h, &code);
     CloseHandle(h);
     return (ok && code == STILL_ACTIVE) ? 1 : 0;
+}
+
+static int plan_file_count(const wchar_t *dir) {
+    wchar_t pattern[32768];
+    int n = swprintf(pattern, (int)(sizeof(pattern) / sizeof(pattern[0])),
+                     L"%ls%lsframe-blood-plan-*.plan", dir,
+                     (wcslen(dir) > 0u && dir[wcslen(dir) - 1u] != L'\\' && dir[wcslen(dir) - 1u] != L'/') ? L"\\" : L"");
+    if (n <= 0) {
+        return -1;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    int count = 0;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+            count++;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return count;
+}
+
+static int wait_plan_count(const wchar_t *dir, int want) {
+    for (int i = 0; i < 80; i++) {
+        if (plan_file_count(dir) == want) {
+            return 1;
+        }
+        Sleep(50);
+    }
+    return 0;
+}
+
+static int wait_pidfile_value(const wchar_t *pidfile, DWORD *out_pid) {
+    *out_pid = 0;
+    for (int tries = 0; tries < 100 && *out_pid == 0; tries++) {
+        Sleep(50);
+        HANDLE f = CreateFileW(pidfile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            char buf[32];
+            DWORD got = 0;
+            if (ReadFile(f, buf, sizeof(buf) - 1, &got, NULL) && got > 0) {
+                buf[got] = 0;
+                *out_pid = (DWORD)strtoul(buf, NULL, 10);
+            }
+            CloseHandle(f);
+        }
+    }
+    return *out_pid != 0u;
+}
+
+static int spawn_plan_stub(const wchar_t *self, const wchar_t *dir, const wchar_t *pidfile,
+                           PROCESS_INFORMATION *pi) {
+    wchar_t cmd[16384];
+    int n = swprintf(cmd, (int)(sizeof(cmd) / sizeof(cmd[0])),
+                     L"\"%ls\" --fb-stub planfile --stub-plan-dir \"%ls\" --stub-pidfile \"%ls\"",
+                     self, dir, pidfile);
+    if (n <= 0 || (size_t)n >= sizeof(cmd) / sizeof(cmd[0])) {
+        return 0;
+    }
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    memset(pi, 0, sizeof(*pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, pi)) {
+        return 0;
+    }
+    CloseHandle(pi->hThread);
+    return 1;
+}
+
+static void kill_plan_stub(PROCESS_INFORMATION *pi) {
+    if (pi->hProcess) {
+        TerminateProcess(pi->hProcess, 1);
+        WaitForSingleObject(pi->hProcess, 3000);
+        CloseHandle(pi->hProcess);
+    }
+    pi->hProcess = NULL;
+}
+
+int32_t fb_scene_test_plan_lifetime(const uint8_t *dir_utf8, size_t dir_len) {
+    if (!dir_utf8 || dir_len == 0u || dir_len > 2048u) {
+        return 0;
+    }
+    int need = MultiByteToWideChar(CP_UTF8, 0, (const char *)dir_utf8, (int)dir_len, NULL, 0);
+    if (need <= 0 || need > 2000) {
+        return 0;
+    }
+    wchar_t dir[2100];
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)dir_utf8, (int)dir_len, dir, need);
+    dir[need] = 0;
+    wchar_t self[4096];
+    DWORD sn = GetModuleFileNameW(NULL, self, 4096);
+    if (sn == 0u || sn >= 4096u) {
+        return 0;
+    }
+    wchar_t pid1[2400], pid2[2400];
+    swprintf(pid1, 2400, L"%ls%lschild1.pid", dir,
+             (wcslen(dir) > 0u && dir[wcslen(dir) - 1u] != L'\\' && dir[wcslen(dir) - 1u] != L'/') ? L"\\" : L"");
+    swprintf(pid2, 2400, L"%ls%lschild2.pid", dir,
+             (wcslen(dir) > 0u && dir[wcslen(dir) - 1u] != L'\\' && dir[wcslen(dir) - 1u] != L'/') ? L"\\" : L"");
+    DeleteFileW(pid1);
+    DeleteFileW(pid2);
+    PROCESS_INFORMATION p1, p2;
+    memset(&p1, 0, sizeof(p1));
+    memset(&p2, 0, sizeof(p2));
+    int ok = 0;
+    DWORD c1 = 0, c2 = 0;
+    if (spawn_plan_stub(self, dir, pid1, &p1) && wait_pidfile_value(pid1, &c1) && probe_pid_alive(c1) &&
+        wait_plan_count(dir, 1)) {
+        if (spawn_plan_stub(self, dir, pid2, &p2) && wait_pidfile_value(pid2, &c2) && probe_pid_alive(c2) &&
+            wait_plan_count(dir, 2)) {
+            kill_plan_stub(&p2);
+            if (wait_plan_count(dir, 1)) {
+                kill_plan_stub(&p1);
+                if (wait_plan_count(dir, 0)) {
+                    ok = 1;
+                }
+            }
+        }
+    }
+    kill_plan_stub(&p2);
+    kill_plan_stub(&p1);
+    DeleteFileW(pid1);
+    DeleteFileW(pid2);
+    return ok ? 1 : 0;
 }
 
 int32_t fb_test_manager_killed(const uint8_t *pidfile, size_t pidfile_len) {

@@ -9,6 +9,20 @@ priv fn lib_temp_text(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
+priv fn lib_bom_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    let body = std.bytes.of_str(text)
+    out.push_bytes(body.view_of())
+    out
+}
+
+priv fn lib_temp_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, 65536)? } catch {
+        std.sys.IoError { .. } => return []
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
 priv layer FailLibrarySaveFs: std.sys.Fs needs { std.sys.Fs } {
     fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         fail std.sys.io(.Other { code: 5i32 }, to.to_str_lossy())
@@ -100,6 +114,24 @@ test "library save, load, corrupt backup and oversized file" {
         assert oversize.status == .CorruptBackedUp
         assert oversize.library.items.len() == 0u64
         assert load_library_at(path).status == .Loaded
+    }
+}
+
+test "BOM library file loads without backup or rewrite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-library-bom")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("library.json")?
+        let json = "{\"version\":1,\"items\":[\"C:\\\\pics\\\\a.png\",\"C:\\\\vids\\\\b.mp4\"]}"
+        let original = lib_bom_bytes(json)
+        std.sys.Fs.write(path, original)?
+        let loaded = load_library_at(path)
+        assert loaded.status == .Loaded
+        assert loaded.library.items.len() == 2u64
+        assert loaded.library.items[0] == "C:\\pics\\a.png"
+        assert loaded.library.items[1] == "C:\\vids\\b.mp4"
+        assert lib_temp_text("$path.bak") == ""
+        assert lib_temp_bytes(path) == original
     }
 }
 
@@ -548,7 +580,7 @@ test "headless UI click and keyboard select and apply cards" {
 }
 
 test "library single instance mutex sends a second open to focus the existing window" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive, AppHost } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, ui.WindowHost, ManagerHost, SettingsLock, LibraryHost, AutostartSys, AutostartLive, AppHost, std.tasks.PoolTasks } {
         // A private mutex name keeps a real library window on the desktop out of this test.
         let mutex_name = std.bytes.of_str("Local\\frame-blood-library-test")
         assert LibraryHost.test_library_mutex_name(mutex_name.view_of()) == 1
@@ -679,10 +711,14 @@ test "apply to All with monitor overrides clears the map" {
 
 test "picked pictures are validated in the worker before their items appear" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
-        assert LibraryHost.thumb_worker_start() == 1
-        defer LibraryHost.thumb_worker_stop()
         let td = std.r#test.TempDir.with_prefix("fb-picked-async")?
         defer std.r#test.TempDir.close_quiet(move td)
+        let cache = td.join("thumbs")?
+        let cache_bytes = std.bytes.of_str(cache)
+        assert LibraryHost.test_thumb_cache(cache_bytes.view_of()) == 1
+        defer LibraryHost.test_thumb_reset()
+        assert LibraryHost.thumb_worker_start() == 1
+        defer LibraryHost.thumb_worker_stop()
         let lib_path = td.join("library.json")?
         let png_path = td.join("photo.png")?
         let bad_path = td.join("bad.png")?

@@ -16,11 +16,43 @@
 #include <shlwapi.h>
 #include <propidl.h>
 #include <mmsystem.h>
+#include <stdio.h>
 #include <string.h>
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
 #endif
+
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800u
+#endif
+
+static HMODULE g_mf_plat_dll;
+static HMODULE g_mf_readwrite_dll;
+static int g_mf_force_missing;
+
+// Delay-loaded Media Foundation DLLs must be present before the first MF call;
+// keep both modules loaded for the life of the process.
+int fb_mf_dlls_ready(void) {
+    if (g_mf_force_missing) {
+        return 0;
+    }
+    if (!g_mf_plat_dll) {
+        g_mf_plat_dll = LoadLibraryExW(L"mfplat.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    if (!g_mf_plat_dll) {
+        return 0;
+    }
+    if (!g_mf_readwrite_dll) {
+        g_mf_readwrite_dll =
+            LoadLibraryExW(L"mfreadwrite.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    return g_mf_readwrite_dll ? 1 : 0;
+}
+
+void fb_mf_test_dlls_missing(int32_t on) {
+    g_mf_force_missing = on != 0 ? 1 : 0;
+}
 
 #define MF_MAX_REBUILD 3
 #define MF_REBUILD_WAIT_MS 200u
@@ -88,7 +120,22 @@ typedef struct MfReader {
     double duration;
     int bt709;
     int full_range;
+    // Audio stream output (16-bit PCM at the WASAPI mix rate and channels).
+    int audio;
+    UINT32 audio_rate;
+    UINT32 audio_channels;
 } MfReader;
+
+// One decoded audio sample being fed to WASAPI, kept locked like the probe.
+typedef struct MfAudioCursor {
+    IMFSample *sample;
+    IMFMediaBuffer *buf;
+    const uint8_t *data;
+    UINT32 frames;
+    UINT32 off;
+    double pts;
+    int eos;
+} MfAudioCursor;
 
 typedef struct MfOutput {
     int active;
@@ -117,6 +164,8 @@ typedef struct MfFailure {
 typedef struct MfPlayback {
     MfDevice dev;
     MfReader reader;
+    FbAudio *audio;
+    int audio_stuck; // audio stream stayed selected; the reader must be rebuilt
     MfOutput outputs[FB_MAX_TARGETS];
     int output_count;
     MfFailure failures[FB_MAX_TARGETS];
@@ -130,6 +179,8 @@ typedef struct FbMfState {
     HANDLE stop_event;
     HANDLE wake_event;
     wchar_t *path;
+    uint32_t volume;
+    int sound;
     volatile LONG stop_req;
     volatile LONG paused;
     volatile LONG release_req;
@@ -162,6 +213,7 @@ enum {
     MF_PLAY_LOST = 2,
     MF_PLAY_FATAL = 3,
     MF_PLAY_SYNC = 4,
+    MF_PLAY_REBUILD = 5,
 };
 
 enum {
@@ -269,6 +321,10 @@ static void mf_reader_close(MfReader *r) {
 }
 
 static void mf_playback_close(MfPlayback *pb) {
+    if (pb->audio) {
+        fb_audio_close(pb->audio);
+        pb->audio = NULL;
+    }
     for (int i = 0; i < pb->output_count; i++) {
         mf_output_close(&pb->outputs[i]);
     }
@@ -536,6 +592,258 @@ static int mf_reader_open(MfReader *r, MfDevice *d, const wchar_t *path, double 
     return 1;
 }
 
+// Audio failures never fail the video open: they log one line and keep the
+// video playing without sound.
+static void mf_log_degrade(const char *text) {
+    (void)fprintf(stderr, "frame-blood: %s\n", text);
+    fflush(stderr);
+}
+
+static void mf_audio_cursor_drop(MfAudioCursor *c) {
+    if (c->buf) {
+        if (c->data) {
+            (void)c->buf->lpVtbl->Unlock(c->buf);
+            c->data = NULL;
+        }
+        MF_REL(c->buf);
+    }
+    MF_REL(c->sample);
+    c->frames = 0;
+    c->off = 0;
+}
+
+static void mf_audio_kill(MfPlayback *pb, MfAudioCursor *c) {
+    if (c) {
+        mf_audio_cursor_drop(c);
+    }
+    if (pb->audio) {
+        fb_audio_close(pb->audio);
+        pb->audio = NULL;
+    }
+    int was_selected = pb->reader.audio;
+    pb->reader.audio = 0;
+    if (pb->reader.reader) {
+        HRESULT hr = pb->reader.reader->lpVtbl->SetStreamSelection(
+            pb->reader.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, FALSE);
+        if (FAILED(hr) && was_selected) {
+            // A selected audio stream that is never drained stalls video
+            // ReadSample through source-reader backpressure, so ask mf_play to
+            // rebuild the reader (and degrade cleanly on the retry).
+            char text[192];
+            fb_err_set_hresult((uint8_t *)text, sizeof(text),
+                               "IMFSourceReader::SetStreamSelection(audio off)", hr);
+            mf_log_degrade(text);
+            pb->audio_stuck = 1;
+        }
+    }
+}
+
+static void mf_audio_degrade(MfPlayback *pb, MfAudioCursor *c, const char *reason) {
+    char line[256];
+    if (reason && reason[0] != 0) {
+        snprintf(line, sizeof(line), "audio disabled: %s", reason);
+    } else {
+        snprintf(line, sizeof(line), "audio playback failed; continuing without sound");
+    }
+    mf_log_degrade(line);
+    mf_audio_kill(pb, c);
+}
+
+// Selects the first audio stream and requests 16-bit PCM matching the WASAPI
+// mix format. Returns 1 when audio is ready, 0 after degrading to silent video.
+static int mf_reader_enable_audio(MfPlayback *pb, uint32_t volume) {
+    MfReader *r = &pb->reader;
+    FbAudioFormat fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    uint8_t err[192];
+    memset(err, 0, sizeof(err));
+    FbAudio *audio = fb_audio_open(volume, &fmt, err, sizeof(err));
+    if (!audio) {
+        mf_audio_degrade(pb, NULL, (const char *)err);
+        return 0;
+    }
+    HRESULT hr = r->reader->lpVtbl->SetStreamSelection(
+        r->reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+    if (FAILED(hr)) {
+        char text[192];
+        fb_err_set_hresult((uint8_t *)text, sizeof(text),
+                           "IMFSourceReader::SetStreamSelection(audio on)", hr);
+        fb_audio_close(audio);
+        mf_audio_degrade(pb, NULL, text);
+        return 0;
+    }
+    r->audio = 1;
+    IMFMediaType *out = NULL;
+    hr = MFCreateMediaType(&out);
+    if (SUCCEEDED(hr) && out) {
+        (void)out->lpVtbl->SetGUID(out, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+        (void)out->lpVtbl->SetGUID(out, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+        (void)out->lpVtbl->SetUINT32(out, &MF_MT_AUDIO_SAMPLES_PER_SECOND, fmt.rate);
+        (void)out->lpVtbl->SetUINT32(out, &MF_MT_AUDIO_NUM_CHANNELS, fmt.channels);
+        (void)out->lpVtbl->SetUINT32(out, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        hr = r->reader->lpVtbl->SetCurrentMediaType(
+            r->reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, out);
+    }
+    MF_REL(out);
+    if (FAILED(hr)) {
+        char text[192];
+        fb_err_set_hresult((uint8_t *)text, sizeof(text), "audio stream rejected", hr);
+        fb_audio_close(audio);
+        mf_audio_degrade(pb, NULL, text);
+        return 0;
+    }
+    IMFMediaType *cur = NULL;
+    UINT32 rate = 0, channels = 0, bits = 0;
+    if (SUCCEEDED(r->reader->lpVtbl->GetCurrentMediaType(
+            r->reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &cur)) &&
+        cur) {
+        (void)cur->lpVtbl->GetUINT32(cur, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+        (void)cur->lpVtbl->GetUINT32(cur, &MF_MT_AUDIO_NUM_CHANNELS, &channels);
+        (void)cur->lpVtbl->GetUINT32(cur, &MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
+    }
+    MF_REL(cur);
+    if (rate != fmt.rate || channels != fmt.channels || bits != 16) {
+        char text[192];
+        snprintf(text, sizeof(text),
+                 "audio PCM output does not match the mix format (%u/%u/%u, want %u/%u/16)",
+                 (unsigned)rate, (unsigned)channels, (unsigned)bits, (unsigned)fmt.rate,
+                 (unsigned)fmt.channels);
+        fb_audio_close(audio);
+        mf_audio_degrade(pb, NULL, text);
+        return 0;
+    }
+    r->audio_rate = fmt.rate;
+    r->audio_channels = fmt.channels;
+    pb->audio = audio;
+    return 1;
+}
+
+// 1 loaded, 0 nothing available yet, -1 end of stream, -2 read failure (degraded).
+static int mf_audio_load(MfPlayback *pb, MfAudioCursor *c) {
+    DWORD actual = 0, flags = 0;
+    LONGLONG ts = 0;
+    IMFSample *s = NULL;
+    HRESULT hr = pb->reader.reader->lpVtbl->ReadSample(
+        pb->reader.reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &actual, &flags,
+        &ts, &s);
+    if (FAILED(hr)) {
+        MF_REL(s);
+        uint8_t text[192];
+        fb_err_set_hresult(text, sizeof(text), "audio ReadSample", hr);
+        mf_audio_degrade(pb, c, (const char *)text);
+        return -2;
+    }
+    if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+        MF_REL(s);
+        return -1;
+    }
+    if (!s) {
+        return 0;
+    }
+    IMFMediaBuffer *mb = NULL;
+    hr = s->lpVtbl->ConvertToContiguousBuffer(s, &mb);
+    if (FAILED(hr) || !mb) {
+        MF_REL(mb);
+        MF_REL(s);
+        uint8_t text[192];
+        fb_err_set_hresult(text, sizeof(text), "IMFSample::ConvertToContiguousBuffer", hr);
+        mf_audio_degrade(pb, c, (const char *)text);
+        return -2;
+    }
+    BYTE *data = NULL;
+    DWORD max_len = 0, cur_len = 0;
+    hr = mb->lpVtbl->Lock(mb, &data, &max_len, &cur_len);
+    if (FAILED(hr) || !data) {
+        MF_REL(mb);
+        MF_REL(s);
+        uint8_t text[192];
+        fb_err_set_hresult(text, sizeof(text), "IMFMediaBuffer::Lock", hr);
+        mf_audio_degrade(pb, c, (const char *)text);
+        return -2;
+    }
+    UINT32 frame_bytes = pb->reader.audio_channels * 2u;
+    UINT32 frames = frame_bytes > 0 ? (UINT32)(cur_len / frame_bytes) : 0;
+    if (frames == 0) {
+        (void)mb->lpVtbl->Unlock(mb);
+        MF_REL(mb);
+        MF_REL(s);
+        return 0;
+    }
+    c->sample = s;
+    c->buf = mb;
+    c->data = data;
+    c->frames = frames;
+    c->off = 0;
+    c->pts = (double)ts / 1e7;
+    return 1;
+}
+
+// Tops up the WASAPI buffer from decoded audio samples. Returns 0 when audio
+// degraded (pb->audio is cleared and the caller continues with video only).
+static int mf_audio_service(MfPlayback *pb, MfAudioCursor *c, double base_wall) {
+    while (pb->audio && !c->eos) {
+        if (!c->sample) {
+            int got = mf_audio_load(pb, c);
+            if (got == 0) {
+                return 1;
+            }
+            if (got == -1) {
+                c->eos = 1;
+                return 1;
+            }
+            if (got == -2) {
+                return 0;
+            }
+        }
+        UINT32 left = c->frames - c->off;
+        double frame_wall = base_wall + c->pts +
+                            (double)c->off / (double)pb->reader.audio_rate;
+        const uint8_t *src = c->data + (size_t)c->off * (size_t)pb->reader.audio_channels * 2u;
+        UINT32 wrote = fb_audio_feed(pb->audio, src, left, pb->reader.audio_channels, frame_wall);
+        if (!fb_audio_alive(pb->audio)) {
+            mf_audio_degrade(pb, c, fb_audio_error(pb->audio));
+            return 0;
+        }
+        if (wrote == 0) {
+            return 1;
+        }
+        c->off += wrote;
+        if (c->off >= c->frames) {
+            mf_audio_cursor_drop(c);
+        }
+    }
+    return 1;
+}
+
+// Feeds audio and starts the client when its aligned wall time arrives.
+static void mf_audio_pump(MfPlayback *pb, MfAudioCursor *c, double base_wall) {
+    if (!pb->audio || base_wall < 0.0) {
+        return;
+    }
+    if (!mf_audio_service(pb, c, base_wall)) {
+        return;
+    }
+    if (pb->audio && !fb_audio_start_due(pb->audio, mf_now_sec())) {
+        mf_audio_degrade(pb, c, fb_audio_error(pb->audio));
+    }
+}
+
+// Loop seam: drop buffered audio and the pending sample; the next loop's first
+// audio pts re-anchors the flush against the continuous base wall clock.
+static void mf_audio_restart(MfPlayback *pb, MfAudioCursor *c) {
+    if (pb->audio) {
+        fb_audio_flush(pb->audio);
+    }
+    mf_audio_cursor_drop(c);
+    c->eos = 0;
+}
+
+static void mf_audio_pause(MfPlayback *pb) {
+    if (pb->audio) {
+        fb_audio_flush(pb->audio);
+    }
+}
+
 static int mf_swap_open(MfSwap *s, MfDevice *d, HWND hwnd, int out_w, int out_h,
                         ID3D11VideoProcessorEnumerator *enumr, uint8_t *err, size_t cap) {
     memset(s, 0, sizeof(*s));
@@ -666,7 +974,7 @@ static int mf_output_open(MfPlayback *pb, MfOutput *o, const FbMfTargetSpec *spe
 }
 
 static int mf_open_all(MfPlayback *pb, const wchar_t *path, double start_sec,
-                       const FbMfTargetSpec *specs, int spec_count,
+                       const FbMfTargetSpec *specs, int spec_count, int sound, uint32_t volume,
                        uint8_t *err, size_t cap) {
     memset(pb, 0, sizeof(*pb));
     if (spec_count <= 0 || spec_count > FB_MAX_TARGETS) {
@@ -679,6 +987,25 @@ static int mf_open_all(MfPlayback *pb, const wchar_t *path, double start_sec,
     if (!mf_reader_open(&pb->reader, &pb->dev, path, start_sec, err, cap)) {
         mf_playback_close(pb);
         return 0;
+    }
+    if (sound) {
+        // A failed audio open or rejected audio type degrades to silent video.
+        (void)mf_reader_enable_audio(pb, volume);
+    }
+    if (pb->audio && start_sec > 0.0) {
+        // Configuring the audio stream after the reader open seek can leave it
+        // at zero; seek both streams together again so audio resumes in place.
+        PROPVARIANT var;
+        memset(&var, 0, sizeof(var));
+        var.vt = VT_I8;
+        var.hVal.QuadPart = (LONGLONG)(start_sec * 1e7);
+        HRESULT hr = pb->reader.reader->lpVtbl->SetCurrentPosition(pb->reader.reader,
+                                                                    &FB_GUID_NULL, &var);
+        if (FAILED(hr)) {
+            uint8_t text[192];
+            fb_err_set_hresult(text, sizeof(text), "audio seek", hr);
+            mf_audio_degrade(pb, NULL, (const char *)text);
+        }
     }
     for (int i = 0; i < spec_count; i++) {
         if (!mf_output_open(pb, &pb->outputs[pb->output_count], &specs[i], err, cap)) {
@@ -1119,6 +1446,8 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
     int eos_without_frame = 0;
     double empty_since = -1.0;
     double no_output_since = -1.0;
+    MfAudioCursor ac;
+    memset(&ac, 0, sizeof(ac));
 
     for (;;) {
         if (mf_stop_requested()) {
@@ -1127,6 +1456,11 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
         }
         if (mf_release_requested()) {
             result = MF_PLAY_RELEASE;
+            break;
+        }
+        if (pb->audio_stuck) {
+            fb_err_set(err, cap, "the audio stream could not be detached from the reader");
+            result = MF_PLAY_REBUILD;
             break;
         }
         if (mf_targets_pending(*applied_epoch)) {
@@ -1157,6 +1491,7 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
         }
         no_output_since = -1.0;
         if (ready && mf_pause_requested()) {
+            mf_audio_pause(pb);
             int w = mf_wait_while_paused(*applied_epoch);
             if (w == MF_PLAY_SYNC) {
                 if (!mf_reconcile_outputs(pb, applied_epoch, err, cap, generation)) {
@@ -1233,6 +1568,12 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
                 break;
             }
             mf_note_wrap();
+            // Restart audio at zero together with the video seek; the next
+            // audio pts re-anchors against the continuous base wall clock.
+            // Audio drift is bounded by this loop re-anchor (probe measured a
+            // 0.65 ms span over 60 s, slope 1.000011), so the design's ~50 ms
+            // resync was deliberately omitted.
+            mf_audio_restart(pb, &ac);
             // Keep the timeline continuous across the seam: the next loop's
             // first frame is due one media duration after the previous first
             // frame, not immediately after the last one (which showed one
@@ -1265,6 +1606,7 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
                     break;
                 }
             }
+            mf_audio_pump(pb, &ac, base_wall);
             Sleep(1);
             continue;
         }
@@ -1314,6 +1656,7 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
                 continue;
             }
             if (ready && mf_pause_requested()) {
+                mf_audio_pause(pb);
                 int w = mf_wait_while_paused(*applied_epoch);
                 if (w == MF_PLAY_SYNC) {
                     if (!mf_reconcile_outputs(pb, applied_epoch, err, cap, generation)) {
@@ -1333,27 +1676,51 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
                 target = base_wall + pts;
                 break;
             }
+            mf_audio_pump(pb, &ac, base_wall);
+            if (pb->audio_stuck) {
+                MF_REL(sample);
+                fb_err_set(err, cap, "the audio stream could not be detached from the reader");
+                result = MF_PLAY_REBUILD;
+                goto done;
+            }
             now = mf_now_sec();
             if (now >= target - 0.00005) {
                 break;
             }
             double remain_ms = (target - now) * 1000.0;
-            HANDLE waits[3];
-            waits[0] = g_mf.stop_event;
-            waits[1] = g_mf.wake_event;
-            waits[2] = htimer;
+            double audio_at = 0.0;
+            if (pb->audio && fb_audio_start_pending(pb->audio, &audio_at)) {
+                double audio_ms = (audio_at - now) * 1000.0;
+                if (audio_ms < remain_ms) {
+                    remain_ms = audio_ms;
+                }
+            }
+            HANDLE waits[4];
+            DWORD base_count = 0;
+            waits[base_count++] = g_mf.stop_event;
+            waits[base_count++] = g_mf.wake_event;
+            if (pb->audio && !ac.eos) {
+                HANDLE aev = fb_audio_event(pb->audio);
+                if (aev) {
+                    waits[base_count++] = aev;
+                }
+            }
             DWORD w;
+            if (remain_ms < 0.0) {
+                remain_ms = 0.0;
+            }
             if (htimer) {
                 LARGE_INTEGER due;
                 due.QuadPart = -(LONGLONG)(remain_ms * 10000.0);
                 if (!SetWaitableTimer(htimer, &due, 0, NULL, NULL, FALSE)) {
-                    w = WaitForMultipleObjects(2, waits, FALSE,
+                    w = WaitForMultipleObjects(base_count, waits, FALSE,
                                                (DWORD)(remain_ms > 1.0 ? remain_ms : 1.0));
                 } else {
-                    w = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+                    waits[base_count] = htimer;
+                    w = WaitForMultipleObjects(base_count + 1, waits, FALSE, INFINITE);
                 }
             } else {
-                w = WaitForMultipleObjects(2, waits, FALSE,
+                w = WaitForMultipleObjects(base_count, waits, FALSE,
                                            (DWORD)(remain_ms > 1.0 ? remain_ms : 1.0));
             }
             if (w == WAIT_FAILED) {
@@ -1402,6 +1769,7 @@ static int mf_play(MfPlayback *pb, double start_pos, int *ready_posted, double *
         }
     }
 done:
+    mf_audio_cursor_drop(&ac);
     if (htimer) {
         CloseHandle(htimer);
     }
@@ -1431,16 +1799,24 @@ static DWORD WINAPI mf_thread_proc(LPVOID arg) {
         mf_post_event(FB_VIDEO_EVENT_START_FAILED, generation);
         return 0;
     }
-    hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-    mf_ok = SUCCEEDED(hr) ? 1 : 0;
+    uint8_t local_start[256];
+    memset(local_start, 0, sizeof(local_start));
+    if (!fb_mf_dlls_ready()) {
+        fb_err_set(local_start, sizeof(local_start), "Media Foundation did not start");
+        mf_ok = 0;
+    } else {
+        hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+        mf_ok = SUCCEEDED(hr) ? 1 : 0;
+        if (!mf_ok) {
+            mf_set_error_hr(local_start, sizeof(local_start), "MFStartup", hr);
+        }
+    }
     if (!mf_ok) {
-        uint8_t local[256];
-        mf_set_error_hr(local, sizeof(local), "MFStartup", hr);
         AcquireSRWLockExclusive(&g_mf.lock);
         g_mf.stats.running = 0;
         size_t i = 0;
-        while (i + 1 < sizeof(g_mf.error) && local[i] != 0) {
-            g_mf.error[i] = local[i];
+        while (i + 1 < sizeof(g_mf.error) && local_start[i] != 0) {
+            g_mf.error[i] = local_start[i];
             i++;
         }
         g_mf.error[i] = 0;
@@ -1454,9 +1830,13 @@ static DWORD WINAPI mf_thread_proc(LPVOID arg) {
 
     wchar_t *path = NULL;
     double start_pos = 0.0;
+    uint32_t volume = 0;
+    int sound = 0;
     AcquireSRWLockExclusive(&g_mf.lock);
     path = g_mf.path;
     start_pos = g_mf.saved_pos;
+    volume = g_mf.volume;
+    sound = g_mf.sound;
     memset(&g_mf.stats, 0, sizeof(g_mf.stats));
     g_mf.stats.running = 1;
     g_mf.stats.saved_pos = start_pos;
@@ -1479,7 +1859,8 @@ static DWORD WINAPI mf_thread_proc(LPVOID arg) {
         MfPlayback pb;
         uint8_t local[256];
         memset(local, 0, sizeof(local));
-        if (!mf_open_all(&pb, path, current_pos, specs, spec_count, local, sizeof(local))) {
+        if (!mf_open_all(&pb, path, current_pos, specs, spec_count, sound, volume, local,
+                         sizeof(local))) {
             if (ready_posted && attempts < MF_MAX_REBUILD) {
                 attempts++;
                 mf_wait_ms(MF_REBUILD_WAIT_MS);
@@ -1521,8 +1902,10 @@ static DWORD WINAPI mf_thread_proc(LPVOID arg) {
             exit_pos_valid = 1;
             break;
         }
-        if (play == MF_PLAY_LOST) {
-            mf_note_lost();
+        if (play == MF_PLAY_LOST || play == MF_PLAY_REBUILD) {
+            if (play == MF_PLAY_LOST) {
+                mf_note_lost();
+            }
             attempts++;
             if (attempts <= MF_MAX_REBUILD) {
                 mf_wait_ms(MF_REBUILD_WAIT_MS);
@@ -1540,8 +1923,13 @@ static DWORD WINAPI mf_thread_proc(LPVOID arg) {
                 }
                 continue;
             }
-            fb_err_set(exit_err, sizeof(exit_err),
-                       "the graphics device was lost and could not be recreated");
+            if (play == MF_PLAY_LOST) {
+                fb_err_set(exit_err, sizeof(exit_err),
+                           "the graphics device was lost and could not be recreated");
+            } else {
+                fb_err_set(exit_err, sizeof(exit_err),
+                           "the audio stream could not be detached and the video could not be restarted");
+            }
             exit_status = ready_posted ? MF_EXIT_ERROR : MF_EXIT_START_FAILED;
             break;
         }
@@ -1745,11 +2133,15 @@ int fb_mf_targets_applied(void) {
     return applied;
 }
 
-int fb_mf_open_start(const uint8_t *path, size_t path_len, uint8_t *err, size_t err_len) {
+int fb_mf_open_start(const uint8_t *path, size_t path_len, uint32_t volume, int sound,
+                     uint8_t *err, size_t err_len) {
     fb_mf_close();
     if (!path || path_len == 0) {
         fb_err_set(err, err_len, "invalid Media Foundation video request");
         return 0;
+    }
+    if (volume > 100) {
+        volume = 100;
     }
     int target_count = 0;
     AcquireSRWLockShared(&g_mf.lock);
@@ -1780,6 +2172,8 @@ int fb_mf_open_start(const uint8_t *path, size_t path_len, uint8_t *err, size_t 
     wide[wide_len] = 0;
     AcquireSRWLockExclusive(&g_mf.lock);
     g_mf.path = wide;
+    g_mf.volume = volume;
+    g_mf.sound = sound ? 1 : 0;
     g_mf.saved_pos = 0.0;
     memset(&g_mf.stats, 0, sizeof(g_mf.stats));
     g_mf.error[0] = 0;
@@ -1850,6 +2244,8 @@ void fb_mf_close(void) {
     }
     g_mf.ui_thread = 0;
     g_mf.saved_pos = 0.0;
+    g_mf.volume = 0;
+    g_mf.sound = 0;
     g_mf.error[0] = 0;
     memset(&g_mf.stats, 0, sizeof(g_mf.stats));
     g_mf.target_stats_count = 0;

@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Scene command arguments and folder validation, pure Blood.
+
+namespace frame_blood
+
+priv fn scene_args_error(args: [str]) -> str {
+    match parse_scene_args(args) {
+        .Ok(req) => {
+            let _ = req
+            ""
+        },
+        .Err(msg) => msg,
+    }
+}
+
+test "scene defaults to automatic pause, all monitors and no manager" {
+    match parse_scene_args(["scene", "C:\\scenes\\Minimalist Guitar"]) {
+        .Ok(req) => {
+            assert req.path == "C:\\scenes\\Minimalist Guitar"
+            assert req.pause
+            assert req.monitor == .All
+            assert req.manager_hwnd == 0u64
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "scene --monitor accepts all, primary and numbers in any position" {
+    match parse_scene_args(["scene", "folder", "--monitor", "primary"]) {
+        .Ok(req) => assert req.monitor == .Primary,
+        .Err(_) => assert false,
+    }
+    match parse_scene_args(["scene", "--monitor", "all", "folder", "--monitor", "2"]) {
+        .Ok(req) => {
+            assert req.path == "folder"
+            assert req.monitor == .Number(2)
+        },
+        .Err(_) => assert false,
+    }
+    match parse_scene_args(["scene", "folder", "--monitor", "2,1"]) {
+        .Ok(req) => assert req.monitor == .List([2u32, 1u32]),
+        .Err(_) => assert false,
+    }
+    assert scene_args_error(["scene", "folder", "--monitor", "left"])
+        == "invalid --monitor 'left' (use all, primary, a number from 1 or a list like 1,2)"
+    assert scene_args_error(["scene", "folder", "--monitor", "0,1"])
+        == "invalid --monitor '0,1' (use all, primary, a number from 1 or a list like 1,2)"
+    assert scene_args_error(["scene", "folder", "--monitor"])
+        == "missing value for --monitor (use all, primary, a number or a list like 1,2)"
+}
+
+test "scene --no-pause disables automatic pause in any position" {
+    match parse_scene_args(["scene", "folder", "--no-pause"]) {
+        .Ok(req) => {
+            assert req.path == "folder"
+            assert !req.pause
+        },
+        .Err(_) => assert false,
+    }
+    match parse_scene_args(["scene", "--no-pause", "folder", "--monitor", "1"]) {
+        .Ok(req) => {
+            assert req.path == "folder"
+            assert !req.pause
+            assert req.monitor == .Number(1)
+        },
+        .Err(_) => assert false,
+    }
+    assert scene_args_error(["scene", "folder", "--no-pause=1"]) == "unknown scene option '--no-pause=1'"
+}
+
+test "scene accepts a manager parent window handle" {
+    match parse_scene_args(["scene", "folder", "--manager-hwnd", "4660"]) {
+        .Ok(req) => assert req.manager_hwnd == 4660u64,
+        .Err(_) => assert false,
+    }
+    assert scene_args_error(["scene", "folder", "--manager-hwnd"]) == "missing value for --manager-hwnd"
+    assert scene_args_error(["scene", "folder", "--manager-hwnd", "0"]) == "invalid --manager-hwnd '0'"
+    assert scene_args_error(["scene", "folder", "--manager-hwnd", "abc"])
+        == "invalid --manager-hwnd 'abc'"
+}
+
+test "scene rejects missing paths, extra paths and unknown options" {
+    assert scene_args_error(["scene"]) == "missing path for scene"
+    assert scene_args_error(["scene", "--no-pause"]) == "missing path for scene"
+    assert scene_args_error(["scene", ""]) == "missing path for scene"
+    assert scene_args_error(["scene", "a", "b"]) == "unexpected argument 'b' for scene"
+    assert scene_args_error(["scene", "--bogus", "a"]) == "unknown scene option '--bogus'"
+}
+
+test "scene folder validation accepts local folders and rejects anything else" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("scenes")?
+        std.sys.Fs.write("scenes.json", [0u8, 1u8])?
+        assert validate_scene_path("scenes") is .Ok(_)
+        assert validate_scene_path("") is .Err(.Empty)
+        assert validate_scene_path("https://example.com/scene") is .Err(.Url)
+        assert validate_scene_path("\\\\server\\share\\scene") is .Err(.NetworkPath)
+        assert validate_scene_path("missing") is .Err(.Missing)
+        assert validate_scene_path("scenes.json") is .Err(.NotFolder)
+    }
+}
+
+test "scene path errors explain what is wrong" {
+    assert scene_path_error_message("", .Empty) == "missing scene folder path"
+    assert scene_path_error_message("https://example.com/s", .Url)
+        == "scene path must be a local folder, not a URL: 'https://example.com/s'"
+    assert scene_path_error_message("\\\\server\\share\\s", .NetworkPath)
+        == "scene path must be a local folder, not a network path: '\\\\server\\share\\s'"
+    assert scene_path_error_message("missing", .Missing) == "scene folder not found: 'missing'"
+    assert scene_path_error_message("file", .NotFolder) == "scene path is not a folder: 'file'"
+}
+
+test "scene command reports a missing folder before touching the desktop" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
+        assert run(["scene", "missing"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: scene folder not found: 'missing'\n"
+    }
+}
+
+test "scene command reports bad options and an absent Wallpaper Engine install" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Desktop, std.sys.Random.Fixed } {
+        assert run(["scene", "folder", "--bogus"])? == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "frame-blood: unknown scene option '--bogus'\n"
+        std.sys.Fs.make_dir_all("folder")?
+        assert run(["scene", "folder"])? == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Wallpaper Engine")
+    }
+}
+
+test "scene option parsing accepts a manager parent window handle and bad values fail" {
+    match parse_scene_args(["scene", "folder", "--manager-hwnd", "1234", "--no-pause", "--monitor", "1,2"]) {
+        .Ok(req) => {
+            assert req.path == "folder"
+            assert req.manager_hwnd == 1234u64
+            assert !req.pause
+            assert req.monitor == .List([1u32, 2u32])
+        },
+        .Err(_) => assert false,
+    }
+}

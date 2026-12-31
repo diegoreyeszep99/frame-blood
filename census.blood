@@ -1,0 +1,943 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Dev-only census of Wallpaper Engine scenes, to compare our parsers against real workshop files.
+// Not wired into the product executable.
+// Usage: blood run frame_blood.census.main -- <workshop dir> [<wallpaper engine assets dir>]
+
+namespace frame_blood.census
+
+priv const MAX_MANIFEST_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_PACKAGE_BYTES: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
+priv const MAX_ASSET_JSON_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+priv enum ShaderClass {
+    Unknown
+    Stock
+    Custom
+}
+
+priv struct SceneStats {
+    id: str = ""
+    pkg_entries: u64 = 0u64
+    tex: u64 = 0u64
+    tex_bad: u64 = 0u64
+    tex_first_err: str = ""
+    dec_ok: u64 = 0u64
+    dec_bad: u64 = 0u64
+    dec_codec: u64 = 0u64
+    dec_video: u64 = 0u64
+    dec_other: u64 = 0u64
+    fmt_rgba: u64 = 0u64
+    fmt_dxt1: u64 = 0u64
+    fmt_dxt3: u64 = 0u64
+    fmt_dxt5: u64 = 0u64
+    fmt_r8: u64 = 0u64
+    fmt_rg88: u64 = 0u64
+    fmt_other: u64 = 0u64
+    scene_err: str = ""
+    has_ortho: bool = false
+    objects: u64 = 0u64
+    dropped_objects: u64 = 0u64
+    img: u64 = 0u64
+    particle: u64 = 0u64
+    text: u64 = 0u64
+    sound: u64 = 0u64
+    light: u64 = 0u64
+    camera: u64 = 0u64
+    model3d: u64 = 0u64
+    other: u64 = 0u64
+    effects: u64 = 0u64
+    custom_effects: u64 = 0u64
+    stock_effects: Vec<str> = []
+    shaders_stock: u64 = 0u64
+    shaders_custom: u64 = 0u64
+    shaders_unknown: u64 = 0u64
+    puppet: bool = false
+    script: bool = false
+    unknown_fields: u64 = 0u64
+    we_assets: Vec<str> = []
+    missing_refs: u64 = 0u64
+}
+
+priv fn out(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(s) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn project_error_tag(e: frame_blood.ProjectError) -> str {
+    match e {
+        .BadJson => "BadJson",
+        .TooMany => "TooMany",
+        .TooLarge => "TooLarge",
+        .InvalidEntryPath => "InvalidEntryPath",
+    }
+}
+
+priv fn scene_error_tag(e: frame_blood.SceneError) -> str {
+    match e {
+        .BadJson => "BadJson",
+        .TooMany => "TooMany",
+        .TooLarge => "TooLarge",
+    }
+}
+
+priv fn pkg_error_tag(e: frame_blood.PkgError) -> str {
+    match e {
+        .Eof => "Eof",
+        .InvalidUtf8 => "InvalidUtf8",
+        .OutOfBounds => "OutOfBounds",
+        .UnsupportedPkgVersion => "UnsupportedPkgVersion",
+        .UnsafeEntryPath => "UnsafeEntryPath",
+        .UnsupportedTexMagic => "UnsupportedTexMagic",
+        .UnsupportedTexFormat { .. } => "UnsupportedTexFormat",
+        .EmbeddedVideoTexture => "EmbeddedVideoTexture",
+        .Lz4Decompress(_) => "Lz4Decompress",
+        .ImageCodec => "ImageCodec",
+        .MissingImageData => "MissingImageData",
+        .DecompressedTooLarge => "DecompressedTooLarge",
+        .MipmapTooLarge => "MipmapTooLarge",
+        .TotalTooLarge => "TotalTooLarge",
+    }
+}
+
+priv fn census_norm(raw: str) -> Option<str> {
+    let t = raw
+    if t.is_empty() || t.byte(0u64) == '/' || t.byte(0u64) == '\\' {
+        return .None
+    }
+    let replaced = t.replace("\\", "/")
+    let clean: str = ""
+    for seg in replaced.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if !frame_blood.safe_path_segment(seg) {
+            return .None
+        }
+        if !clean.is_empty() {
+            clean.push("/")
+        }
+        clean.push(seg)
+    }
+    if clean.is_empty() {
+        return .None
+    }
+    .Some(clean)
+}
+
+priv fn bytes_text(bytes: [u8]) -> Option<str> {
+    let t = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(t)
+}
+
+priv fn pkg_entry_index_ci(archive: frame_blood.PkgArchive, path: str) -> Option<u64> {
+    let .Some(norm) = census_norm(path) else { return .None }
+    for i in 0..archive.entries.len() {
+        let e = archive.entries[i]
+        if frame_blood.text_eq_ascii_ci(e.normalized_path, norm) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn we_exists(assets_dir: str, norm: str) -> bool needs { std.sys.Fs } {
+    if assets_dir.is_empty() {
+        return false
+    }
+    file_exists(std.path.join(assets_dir, norm))
+}
+
+priv fn read_asset_text(
+    archive: frame_blood.PkgArchive, assets_dir: str, path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let .Some(norm) = census_norm(path) else { return .None }
+    match pkg_entry_index_ci(archive, norm) {
+        .Some(idx) => {
+            let e = archive.entries[idx]
+            return bytes_text(frame_blood.pkg_entry_bytes(archive, e))
+        },
+        .None => {},
+    }
+    if assets_dir.is_empty() {
+        return .None
+    }
+    let full = std.path.join(assets_dir, norm)
+    let raw = std.sys.Fs.read_regular_bounded(full, MAX_ASSET_JSON_BYTES) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    bytes_text(raw.view_of())
+}
+
+priv fn note_found(
+    archive: frame_blood.PkgArchive, assets_dir: str, candidate: str, mut st: SceneStats,
+) -> bool needs { std.sys.Fs } {
+    if pkg_entry_index_ci(archive, candidate) is .Some(_) {
+        return true
+    }
+    if we_exists(assets_dir, candidate) {
+        if !st.we_assets.contains(candidate.clone()) {
+            st.we_assets.push(candidate.clone())
+        }
+        return true
+    }
+    false
+}
+
+priv fn check_asset_ref(
+    archive: frame_blood.PkgArchive, assets_dir: str, raw: str, mut st: SceneStats,
+) needs { std.sys.Fs } {
+    let t = raw
+    if t.is_empty() || t.contains("://") {
+        return
+    }
+    let .Some(norm) = census_norm(t) else { return }
+    if note_found(archive, assets_dir, norm, mut st) {
+        return
+    }
+    st.missing_refs += 1u64
+}
+
+priv fn check_texture_ref(
+    archive: frame_blood.PkgArchive, assets_dir: str, raw: str, mut st: SceneStats,
+) needs { std.sys.Fs } {
+    let t = raw
+    if t.is_empty() || t.contains("://") {
+        return
+    }
+    let .Some(norm) = census_norm(t) else { return }
+    let under_materials = if frame_blood.starts_with_ascii_ci(norm, "materials/") {
+        norm.clone()
+    } else {
+        "materials/${norm}"
+    }
+    if note_found(archive, assets_dir, under_materials, mut st) {
+        return
+    }
+    let with_ext = "${under_materials}.tex"
+    if note_found(archive, assets_dir, with_ext, mut st) {
+        return
+    }
+    if note_found(archive, assets_dir, norm, mut st) {
+        return
+    }
+    let norm_ext = "${norm}.tex"
+    if note_found(archive, assets_dir, norm_ext, mut st) {
+        return
+    }
+    st.missing_refs += 1u64
+}
+
+priv fn shader_base(shader: str) -> str {
+    let s = shader.trim().replace("\\", "/")
+    let start = 0u64
+    while start < s.len() && s.byte(start) == '/' {
+        start += 1u64
+    }
+    let t = if start > 0u64 { s[start..s.len()].clone() } else { s }
+    if frame_blood.ends_with_ascii_ci(t, ".vert") {
+        let n = t.len() - 5u64
+        t = t[0..n].clone()
+    } else if frame_blood.ends_with_ascii_ci(t, ".frag") {
+        let n = t.len() - 5u64
+        t = t[0..n].clone()
+    }
+    t
+}
+
+priv fn we_pair_exists(assets_dir: str, prefix: str) -> bool needs { std.sys.Fs } {
+    let v = std.path.join(assets_dir, "${prefix}.vert")
+    let f = std.path.join(assets_dir, "${prefix}.frag")
+    file_exists(v) && file_exists(f)
+}
+
+priv fn classify_shader(assets_dir: str, effect_dirs: [str], shader: str) -> ShaderClass needs { std.sys.Fs } {
+    if assets_dir.is_empty() {
+        return .Unknown
+    }
+    let .Some(base) = census_norm(shader_base(shader)) else { return .Unknown }
+    if we_pair_exists(assets_dir, "shaders/${base}")
+        || we_pair_exists(assets_dir, base)
+        || we_pair_exists(assets_dir, "effects/${base}")
+    {
+        return .Stock
+    }
+    for d in effect_dirs {
+        if we_pair_exists(assets_dir, "effects/${d}/shaders/${base}") {
+            return .Stock
+        }
+    }
+    .Custom
+}
+
+priv fn note_shader(
+    assets_dir: str, effect_dirs: [str],
+    mut shader_cache: std.SecureMap<str, ShaderClass>,
+    shader: str, mut st: SceneStats,
+) needs { std.sys.Fs } {
+    let name = shader.trim().clone()
+    let cls = match shader_cache.get_cloned_str(name) {
+        .Some(v) => v,
+        .None => {
+            let c = classify_shader(assets_dir, effect_dirs, name)
+            shader_cache.insert(name.clone(), c)
+            c
+        },
+    }
+    match cls {
+        .Stock => st.shaders_stock += 1u64,
+        .Custom => st.shaders_custom += 1u64,
+        .Unknown => st.shaders_unknown += 1u64,
+    }
+}
+
+priv fn collect_material_shaders(
+    archive: frame_blood.PkgArchive, assets_dir: str, effect_dirs: [str],
+    mut shader_cache: std.SecureMap<str, ShaderClass>,
+    path: str, mut st: SceneStats,
+) needs { std.sys.Fs } {
+    check_asset_ref(archive, assets_dir, path, mut st)
+    let .Some(text) = read_asset_text(archive, assets_dir, path) else { return }
+    let mat = match frame_blood.parse_material(text) {
+        .Ok(m) => m,
+        .Err(_) => return,
+    }
+    for pi in 0..mat.passes.len() {
+        let pass = mat.passes[pi]
+        match pass.shader {
+            .Some(sh) => note_shader(assets_dir, effect_dirs, mut shader_cache, sh, mut st),
+            .None => {},
+        }
+        for ti in 0..pass.textures.len() {
+            match pass.textures[ti] {
+                .Some(t) => check_texture_ref(archive, assets_dir, t, mut st),
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn process_image(
+    archive: frame_blood.PkgArchive, assets_dir: str, effect_dirs: [str],
+    mut shader_cache: std.SecureMap<str, ShaderClass>,
+    path: str, mut st: SceneStats,
+) needs { std.sys.Fs } {
+    check_asset_ref(archive, assets_dir, path, mut st)
+    let .Some(text) = read_asset_text(archive, assets_dir, path) else { return }
+    let model = match frame_blood.parse_model(text) {
+        .Ok(m) => m,
+        .Err(_) => return,
+    }
+    match model.material {
+        .Some(m) => collect_material_shaders(archive, assets_dir, effect_dirs, mut shader_cache, m, mut st),
+        .None => {},
+    }
+    match model.puppet {
+        .Some(p) => {
+            if !p.trim().is_empty() {
+                st.puppet = true
+                check_asset_ref(archive, assets_dir, p, mut st)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn process_particle(
+    archive: frame_blood.PkgArchive, assets_dir: str, effect_dirs: [str],
+    mut shader_cache: std.SecureMap<str, ShaderClass>,
+    path: str, mut st: SceneStats,
+) needs { std.sys.Fs } {
+    check_asset_ref(archive, assets_dir, path, mut st)
+    let .Some(text) = read_asset_text(archive, assets_dir, path) else { return }
+    let pdef = match frame_blood.parse_particle(text) {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    match pdef.material {
+        .Some(m) => collect_material_shaders(archive, assets_dir, effect_dirs, mut shader_cache, m, mut st),
+        .None => {},
+    }
+}
+
+priv fn effect_stock_name(assets_dir: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(norm) = census_norm(path) else { return .None }
+    let parts = norm.split("/")
+    if parts.len() >= 3u64 && frame_blood.text_eq_ascii_ci(parts[0], "effects") {
+        let name = parts[1].clone()
+        if file_exists(std.path.join(assets_dir, "effects/${name}/effect.json")) {
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+priv fn process_scene_effect(
+    archive: frame_blood.PkgArchive, assets_dir: str, effect_dirs: [str],
+    mut shader_cache: std.SecureMap<str, ShaderClass>,
+    fx: frame_blood.SceneEffect, mut st: SceneStats,
+) needs { std.sys.Fs } {
+    st.effects += 1u64
+    if fx.file.is_empty() {
+        return
+    }
+    check_asset_ref(archive, assets_dir, fx.file, mut st)
+    match effect_stock_name(assets_dir, fx.file) {
+        .Some(name) => {
+            let seen = false
+            for existing in st.stock_effects {
+                if frame_blood.text_eq_ascii_ci(existing, name) {
+                    seen = true
+                }
+            }
+            if !seen {
+                st.stock_effects.push(name)
+            }
+        },
+        .None => st.custom_effects += 1u64,
+    }
+    let .Some(text) = read_asset_text(archive, assets_dir, fx.file) else { return }
+    match frame_blood.parse_effect(text) {
+        .Ok(eff) => {
+            for pi in 0..eff.passes.len() {
+                match eff.passes[pi].material {
+                    .Some(m) => collect_material_shaders(archive, assets_dir, effect_dirs, mut shader_cache, m, mut st),
+                    .None => {},
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+    for pi in 0..fx.passes.len() {
+        for ti in 0..fx.passes[pi].textures.len() {
+            match fx.passes[pi].textures[ti] {
+                .Some(t) => check_texture_ref(archive, assets_dir, t, mut st),
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn process_scene_data(
+    archive: frame_blood.PkgArchive, proj: frame_blood.WallpaperProject,
+    id: str, assets_dir: str, effect_dirs: [str],
+    mut shader_cache: std.SecureMap<str, ShaderClass>,
+) -> SceneStats needs { std.sys.Fs } {
+    let st = SceneStats {
+        id: id.clone()
+        pkg_entries: archive.entries.len()
+    }
+    for i in 0..archive.entries.len() {
+        let e = archive.entries[i]
+        if !frame_blood.ends_with_ascii_ci(e.normalized_path, ".tex") {
+            continue
+        }
+        st.tex += 1u64
+        let bytes = frame_blood.pkg_entry_bytes(archive, e)
+        let tex = frame_blood.parse_tex(bytes) catch {
+            err => {
+                st.tex_bad += 1u64
+                if st.tex_first_err.is_empty() {
+                    st.tex_first_err = pkg_error_tag(err)
+                }
+                continue
+            },
+        }
+        match tex.header.format {
+            .Rgba8888 => st.fmt_rgba += 1u64,
+            .Dxt1 => st.fmt_dxt1 += 1u64,
+            .Dxt3 => st.fmt_dxt3 += 1u64,
+            .Dxt5 => st.fmt_dxt5 += 1u64,
+            .R8 => st.fmt_r8 += 1u64,
+            .Rg88 => st.fmt_rg88 += 1u64,
+            .Unsupported(_) => st.fmt_other += 1u64,
+        }
+        let _ = frame_blood.tex_decode_rgba(tex, 0u64) catch {
+            err => {
+                st.dec_bad += 1u64
+                match err {
+                    .ImageCodec => st.dec_codec += 1u64,
+                    .EmbeddedVideoTexture => st.dec_video += 1u64,
+                    _ => st.dec_other += 1u64,
+                }
+                continue
+            },
+        }
+        st.dec_ok += 1u64
+    }
+
+    let scene_file = if proj.file.trim().is_empty() { "scene.json" } else { proj.file.trim().clone() }
+    let .Some(scene_text) = read_asset_text(archive, assets_dir, scene_file) else {
+        st.scene_err = "MissingScene"
+        return st
+    }
+    let scene = match frame_blood.parse_scene(scene_text) {
+        .Ok(s) => s,
+        .Err(err) => {
+            st.scene_err = scene_error_tag(err)
+            return st
+        },
+    }
+    st.has_ortho = scene.general.orthogonalprojection is .Some(_)
+    st.unknown_fields = scene.collect_all_unknown_fields().len()
+    st.objects = scene.objects.len()
+    st.dropped_objects = scene.dropped_objects
+    for oi in 0..scene.objects.len() {
+        let obj = scene.objects[oi]
+        match obj.kind() {
+            .ImageOrModel => st.img += 1u64,
+            .Particle => st.particle += 1u64,
+            .Text => st.text += 1u64,
+            .Sound => st.sound += 1u64,
+            .Light => st.light += 1u64,
+            .Camera => st.camera += 1u64,
+            .Model3D => st.model3d += 1u64,
+            .Other => st.other += 1u64,
+        }
+        if obj.animation_layers > 0u64 || obj.attachment is .Some(_) {
+            st.puppet = true
+        }
+        if obj.script_any() {
+            st.script = true
+        }
+        match obj.image {
+            .Some(p) => process_image(archive, assets_dir, effect_dirs, mut shader_cache, p, mut st),
+            .None => {},
+        }
+        match obj.sprite {
+            .Some(p) => collect_material_shaders(archive, assets_dir, effect_dirs, mut shader_cache, p, mut st),
+            .None => {},
+        }
+        match obj.model {
+            .Some(p) => check_asset_ref(archive, assets_dir, p, mut st),
+            .None => {},
+        }
+        match obj.particle {
+            .Some(p) => process_particle(archive, assets_dir, effect_dirs, mut shader_cache, p, mut st),
+            .None => {},
+        }
+        for si in 0..obj.sound.len() {
+            check_asset_ref(archive, assets_dir, obj.sound[si], mut st)
+        }
+        for fi in 0..obj.effects.len() {
+            let fx = obj.effects[fi]
+            process_scene_effect(archive, assets_dir, effect_dirs, mut shader_cache, fx, mut st)
+        }
+    }
+    st
+}
+
+priv struct SceneCoverage {
+    objects: u64 = 0u64
+    blocked_kind: bool = false
+    has_particle: bool = false
+    has_text: bool = false
+    has_sound: bool = false
+    has_puppet: bool = false
+    has_script: bool = false
+    stock_effects: Vec<str> = []
+    has_custom_effect: bool = false
+    has_custom_shader: bool = false
+    tex_unsupported: bool = false
+}
+
+priv fn scene_keys(cov: SceneCoverage) -> Vec<str> {
+    // The feature-block bits that every playable scene must not require.
+    let keys: Vec<str> = []
+    if cov.has_particle {
+        keys.push("particle")
+    }
+    if cov.has_text {
+        keys.push("text")
+    }
+    if cov.has_sound {
+        keys.push("sound")
+    }
+    if cov.has_puppet {
+        keys.push("puppet")
+    }
+    if cov.has_script {
+        keys.push("script")
+    }
+    keys
+}
+
+priv fn coverage_playable(
+    cov: SceneCoverage, enabled: Vec<str>, require_tex_ok: bool,
+) -> bool {
+    if cov.objects == 0u64 || cov.blocked_kind || cov.has_custom_effect || cov.has_custom_shader {
+        return false
+    }
+    if require_tex_ok && cov.tex_unsupported {
+        return false
+    }
+    let needed = scene_keys(cov)
+    for key in needed {
+        if !enabled.contains(key) {
+            return false
+        }
+    }
+    for fx in cov.stock_effects {
+        if !enabled.contains(fx.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn count_playable(scenes: [SceneCoverage], enabled: Vec<str>, require_tex_ok: bool) -> u64 {
+    let n = 0u64
+    for i in 0..scenes.len() {
+        if coverage_playable(scenes[i], enabled, require_tex_ok) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn map_count(m: std.SecureMap<str, u64>, key: str) -> u64 {
+    match m.get_cloned_str(key) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+priv fn report_coverage(
+    label: str, scenes: [SceneCoverage],
+    effect_counts: std.SecureMap<str, u64>, require_tex_ok: bool,
+) needs { std.sys.Stdio } {
+    let enabled: Vec<str> = []
+    let current = count_playable(scenes, enabled, require_tex_ok)
+    out("COVERAGE $label base_image_layers=$current\n")
+    // Candidate features: each distinct stock effect plus the five layer kinds.
+    let effects_left: Vec<str> = []
+    for k in effect_counts.keys_view() {
+        effects_left.push(k.clone())
+    }
+    let max_steps = effects_left.len() + 5u64
+    for _ in 0..max_steps {
+        // Pick the candidate that unlocks the most scenes; ties prefer effects with
+        // more scenes globally.
+        let best_kind = ""
+        let best_name = ""
+        let best_total = current
+        let best_weight = 0u64
+        for fx in effects_left {
+            if enabled.contains(fx.clone()) {
+                continue
+            }
+            let trial: Vec<str> = enabled.clone()
+            trial.push(fx.clone())
+            let total = count_playable(scenes, trial, require_tex_ok)
+            let weight = map_count(effect_counts, fx)
+            if total > best_total || (total == best_total && total > current && weight > best_weight) {
+                best_total = total
+                best_weight = weight
+                best_kind = "effect"
+                best_name = fx.clone()
+            }
+        }
+        let kinds: [str] = ["particle", "text", "sound", "puppet", "script"]
+        for kind in kinds {
+            if enabled.contains(kind) {
+                continue
+            }
+            let trial: Vec<str> = enabled.clone()
+            trial.push(kind.clone())
+            let total = count_playable(scenes, trial, require_tex_ok)
+            if total > best_total {
+                best_total = total
+                best_kind = "kind"
+                best_name = kind.clone()
+                best_weight = 0u64
+            }
+        }
+        if best_kind.is_empty() {
+            break
+        }
+        enabled.push(best_name.clone())
+        let delta = best_total - current
+        out("COVERAGE $label add $best_kind=$best_name -> $best_total (+$delta)\n")
+        current = best_total
+    }
+    let blocked = 0u64
+    for i in 0..scenes.len() {
+        if !coverage_playable(scenes[i], enabled, require_tex_ok) {
+            blocked += 1u64
+        }
+    }
+    out("COVERAGE $label remaining_unplayable=$blocked\n")
+}
+
+priv struct Totals {
+    scenes: u64 = 0u64
+    project_bad: u64 = 0u64
+    pkg_ok: u64 = 0u64
+    pkg_bad: u64 = 0u64
+    scene_bad: u64 = 0u64
+    ortho_scenes: u64 = 0u64
+    tex: u64 = 0u64
+    tex_bad: u64 = 0u64
+    dec_ok: u64 = 0u64
+    dec_bad: u64 = 0u64
+    dec_codec: u64 = 0u64
+    dec_video: u64 = 0u64
+    dec_other: u64 = 0u64
+    fmt_rgba: u64 = 0u64
+    fmt_dxt1: u64 = 0u64
+    fmt_dxt3: u64 = 0u64
+    fmt_dxt5: u64 = 0u64
+    fmt_r8: u64 = 0u64
+    fmt_rg88: u64 = 0u64
+    fmt_other: u64 = 0u64
+    img_scenes: u64 = 0u64
+    effect_scenes: u64 = 0u64
+    custom_effect_scenes: u64 = 0u64
+    particle_scenes: u64 = 0u64
+    text_scenes: u64 = 0u64
+    sound_scenes: u64 = 0u64
+    puppet_scenes: u64 = 0u64
+    script_scenes: u64 = 0u64
+    model3d_scenes: u64 = 0u64
+    light_scenes: u64 = 0u64
+    camera_scenes: u64 = 0u64
+    other_scenes: u64 = 0u64
+    tex_unsupported_scenes: u64 = 0u64
+    we_asset_scenes: u64 = 0u64
+    shader_stock_uses: u64 = 0u64
+    shader_custom_uses: u64 = 0u64
+    shader_unknown_uses: u64 = 0u64
+    unknown_fields_total: u64 = 0u64
+    missing_refs_total: u64 = 0u64
+    dropped_objects_total: u64 = 0u64
+}
+
+priv fn record_scene(mut t: Totals, st: SceneStats) {
+    if !st.scene_err.is_empty() {
+        t.scene_bad += 1u64
+    }
+    if st.has_ortho {
+        t.ortho_scenes += 1u64
+    }
+    t.tex += st.tex
+    t.tex_bad += st.tex_bad
+    t.dec_ok += st.dec_ok
+    t.dec_bad += st.dec_bad
+    t.dec_codec += st.dec_codec
+    t.dec_video += st.dec_video
+    t.dec_other += st.dec_other
+    t.fmt_rgba += st.fmt_rgba
+    t.fmt_dxt1 += st.fmt_dxt1
+    t.fmt_dxt3 += st.fmt_dxt3
+    t.fmt_dxt5 += st.fmt_dxt5
+    t.fmt_r8 += st.fmt_r8
+    t.fmt_rg88 += st.fmt_rg88
+    t.fmt_other += st.fmt_other
+    if st.img > 0u64 { t.img_scenes += 1u64 }
+    if st.effects > 0u64 { t.effect_scenes += 1u64 }
+    if st.custom_effects > 0u64 { t.custom_effect_scenes += 1u64 }
+    if st.particle > 0u64 { t.particle_scenes += 1u64 }
+    if st.text > 0u64 { t.text_scenes += 1u64 }
+    if st.sound > 0u64 { t.sound_scenes += 1u64 }
+    if st.puppet { t.puppet_scenes += 1u64 }
+    if st.script { t.script_scenes += 1u64 }
+    if st.model3d > 0u64 { t.model3d_scenes += 1u64 }
+    if st.light > 0u64 { t.light_scenes += 1u64 }
+    if st.camera > 0u64 { t.camera_scenes += 1u64 }
+    if st.other > 0u64 { t.other_scenes += 1u64 }
+    if st.dec_bad > 0u64 { t.tex_unsupported_scenes += 1u64 }
+    if st.we_assets.len() > 0u64 { t.we_asset_scenes += 1u64 }
+    t.shader_stock_uses += st.shaders_stock
+    t.shader_custom_uses += st.shaders_custom
+    t.shader_unknown_uses += st.shaders_unknown
+    t.unknown_fields_total += st.unknown_fields
+    t.missing_refs_total += st.missing_refs
+    t.dropped_objects_total += st.dropped_objects
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let args = std.os.args()
+    if args.len() < 1u64 || args.len() > 2u64 {
+        std.sys.Stdio.eprintln("usage: census <workshop dir> [<wallpaper engine assets dir>]")
+        return 2u8
+    }
+    let root = args[0].clone()
+    let assets_dir: str = if args.len() == 2u64 { args[1].clone() } else { "" }
+    let dirs = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cannot list $root")
+            return 1u8
+        },
+    }
+    let effect_dirs = if assets_dir.is_empty() {
+        Vec.new<str>()
+    } else {
+        let effects_root = std.path.join(assets_dir, "effects")
+        let list: Vec<std.sys.DirEntry> = std.sys.Fs.list(effects_root) catch {
+            std.sys.IoError { .. } => Vec.new(),
+        }
+        let names: Vec<str> = []
+        for entry in list {
+            if entry.kind == .Dir {
+                names.push(entry.name.clone())
+            }
+        }
+        names
+    }
+    let key = std.crypto.SipKey.random() catch {
+        std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16]),
+    }
+    let shader_cache: std.SecureMap<str, ShaderClass> = std.SecureMap.with_key<str, ShaderClass>(key)
+    let effect_scene_counts: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(key)
+    let we_asset_counts: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(key)
+    let coverages: Vec<SceneCoverage> = []
+    let totals = Totals {}
+
+    for entry in dirs {
+        if entry.kind != .Dir {
+            continue
+        }
+        let id = entry.name.clone()
+        let dir = std.path.join(root, id)
+        let pj_path = std.path.join(dir, "project.json")
+        let pj_raw = std.sys.Fs.read_regular_bounded(pj_path, MAX_MANIFEST_BYTES) catch {
+            std.sys.IoError { .. } => {
+                out("$id project=ioerr\n")
+                continue
+            },
+        }
+        let .Some(pj_text) = bytes_text(pj_raw.view_of()) else {
+            totals.project_bad += 1u64
+            out("$id project=InvalidUtf8\n")
+            continue
+        }
+        let proj = match frame_blood.parse_project(pj_text) {
+            .Ok(p) => p,
+            .Err(err) => {
+                totals.project_bad += 1u64
+                let tag = project_error_tag(err)
+                out("$id project=err/$tag\n")
+                continue
+            },
+        }
+        match frame_blood.wallpaper_type(proj) {
+            .Scene => {},
+            _ => continue,
+        }
+        match frame_blood.project_resolve_entry_path(proj, dir) {
+            .Ok(_) => {},
+            .Err(_) => {
+                totals.project_bad += 1u64
+                out("$id project=err/InvalidEntryPath\n")
+                continue
+            },
+        }
+        totals.scenes += 1u64
+        let pkg_name = if proj.file.trim().ends_with(".json") && proj.file.trim().len() > 5u64 {
+            let base = proj.file.trim()[0..proj.file.trim().len() - 5u64].clone()
+            "${base}.pkg"
+        } else {
+            "scene.pkg"
+        }
+        let pkg_path = std.path.join(dir, pkg_name)
+        let pkg_path = if file_exists(pkg_path) { pkg_path } else { std.path.join(dir, "scene.pkg") }
+        let pkg_raw = std.sys.Fs.read_regular_bounded(pkg_path, MAX_PACKAGE_BYTES) catch {
+            std.sys.IoError { .. } => {
+                totals.pkg_bad += 1u64
+                out("$id pkg=ioerr\n")
+                continue
+            },
+        }
+        let archive = frame_blood.parse_pkg(pkg_raw.into_vec(), key) catch {
+            err => {
+                totals.pkg_bad += 1u64
+                let tag = pkg_error_tag(err)
+                out("$id pkg=err/$tag\n")
+                continue
+            },
+        }
+        totals.pkg_ok += 1u64
+        let st = process_scene_data(
+            archive, proj, id, assets_dir, effect_dirs, mut shader_cache,
+        )
+        record_scene(mut totals, st)
+        for fx in st.stock_effects {
+            effect_scene_counts.insert(fx.clone(), map_count(effect_scene_counts, fx) + 1u64)
+        }
+        for wa in st.we_assets {
+            we_asset_counts.insert(wa.clone(), map_count(we_asset_counts, wa) + 1u64)
+        }
+
+        let line = "id=${st.id} tex=${st.tex} texbad=${st.tex_bad} decok=${st.dec_ok} decbad=${st.dec_bad} obj=${st.objects} dropped=${st.dropped_objects} img=${st.img} fx=${st.effects} sfxstock=${st.stock_effects.len()} sfxcustom=${st.custom_effects} part=${st.particle} text=${st.text} snd=${st.sound} light=${st.light} cam=${st.camera} m3d=${st.model3d} other=${st.other} puppet=${st.puppet} script=${st.script} shader=${st.shaders_stock}/${st.shaders_custom}/${st.shaders_unknown} unsat=${st.unknown_fields} we=${st.we_assets.len()} missing=${st.missing_refs}"
+        out(line)
+        if !st.tex_first_err.is_empty() {
+            out(" texfirst=${st.tex_first_err}")
+        }
+        if !st.scene_err.is_empty() {
+            out(" sceneerr=${st.scene_err}")
+        }
+        if st.stock_effects.len() > 0u64 {
+            out(" sfx=")
+            for i in 0..st.stock_effects.len() {
+                if i > 0u64 {
+                    out("+")
+                }
+                out(st.stock_effects[i])
+            }
+        }
+        out("\n")
+
+        let cov = SceneCoverage {
+            objects: st.objects
+            blocked_kind: st.light > 0u64 || st.camera > 0u64 || st.model3d > 0u64 || st.other > 0u64
+            has_particle: st.particle > 0u64
+            has_text: st.text > 0u64
+            has_sound: st.sound > 0u64
+            has_puppet: st.puppet
+            has_script: st.script
+            stock_effects: st.stock_effects.clone()
+            has_custom_effect: st.custom_effects > 0u64
+            has_custom_shader: st.shaders_custom > 0u64
+            tex_unsupported: st.dec_bad > 0u64
+        }
+        coverages.push(cov)
+    }
+
+    let shader_distinct_stock = 0u64
+    let shader_distinct_custom = 0u64
+    let shader_distinct_unknown = 0u64
+    for name in shader_cache.keys_view() {
+        match shader_cache.get_cloned_str(name) {
+            .Some(.Stock) => shader_distinct_stock += 1u64,
+            .Some(.Custom) => shader_distinct_custom += 1u64,
+            _ => shader_distinct_unknown += 1u64,
+        }
+    }
+    out("TOTAL scenes=${totals.scenes} project_bad=${totals.project_bad} pkg_ok=${totals.pkg_ok} pkg_bad=${totals.pkg_bad} scene_bad=${totals.scene_bad} ortho=${totals.ortho_scenes} dropped=${totals.dropped_objects_total}\n")
+    out("TOTAL tex=${totals.tex} tex_bad=${totals.tex_bad} dec_ok=${totals.dec_ok} dec_bad=${totals.dec_bad} dec_codec=${totals.dec_codec} dec_video=${totals.dec_video} dec_other=${totals.dec_other} fmt_rgba=${totals.fmt_rgba} fmt_dxt1=${totals.fmt_dxt1} fmt_dxt3=${totals.fmt_dxt3} fmt_dxt5=${totals.fmt_dxt5} fmt_r8=${totals.fmt_r8} fmt_rg88=${totals.fmt_rg88} fmt_other=${totals.fmt_other} tex_unsupported_scenes=${totals.tex_unsupported_scenes}\n")
+    out("FEATURES img=${totals.img_scenes} effects=${totals.effect_scenes} custom_effects=${totals.custom_effect_scenes} particles=${totals.particle_scenes} text=${totals.text_scenes} sound=${totals.sound_scenes} puppet=${totals.puppet_scenes} script=${totals.script_scenes} model3d=${totals.model3d_scenes} light=${totals.light_scenes} camera=${totals.camera_scenes} other=${totals.other_scenes}\n")
+    out("SHADERS stock_uses=${totals.shader_stock_uses} custom_uses=${totals.shader_custom_uses} unknown_uses=${totals.shader_unknown_uses} stock_names=$shader_distinct_stock custom_names=$shader_distinct_custom unknown_names=$shader_distinct_unknown\n")
+    out("WE_ASSETS scenes=${totals.we_asset_scenes} distinct=${we_asset_counts.len()} missing_refs=${totals.missing_refs_total}\n")
+    let we_names = we_asset_counts.keys_view()
+    for i in 0..we_names.len() {
+        if i >= 20u64 {
+            break
+        }
+        let name = we_names[i]
+        out("WE_ASSET $name=${map_count(we_asset_counts, name)}\n")
+    }
+    out("UNKNOWN_FIELDS total=${totals.unknown_fields_total}\n")
+
+    report_coverage("all", coverages, effect_scene_counts, false)
+    report_coverage("tex_ok", coverages, effect_scene_counts, true)
+    0u8
+}

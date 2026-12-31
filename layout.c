@@ -326,7 +326,7 @@ void layout_finish_pending_removals(void) {
     if (g_removing_count <= 0) {
         return;
     }
-    if (!fb_mf_targets_applied()) {
+    if (!host_player_targets_applied()) {
         layout_schedule_pending_tick();
         return;
     }
@@ -586,7 +586,7 @@ static int apply_selected_layout(const FbMonInfo *mons, int mon_count, const uin
         if (find_old_target(g_targets, sel_count, ot->id) >= 0) {
             continue;
         }
-        if (g_host_kind == FB_HOST_VIDEO && g_video_player == FB_PLAYER_MF) {
+        if (host_threaded_player()) {
             layout_defer_removal(ot);
         } else {
             destroy_target_window(ot);
@@ -596,9 +596,9 @@ static int apply_selected_layout(const FbMonInfo *mons, int mon_count, const uin
         image_sizes_prune();
     }
 
-    if (g_host_kind == FB_HOST_VIDEO && g_video_player == FB_PLAYER_MF) {
+    if (host_threaded_player()) {
         if (!host_video_sync_targets()) {
-            fb_err_set(err, err_len, "could not update the Media Foundation targets");
+            fb_err_set(err, err_len, "could not update the wallpaper targets");
             return 0;
         }
         // Destroy pending windows if the player already confirmed the epoch;
@@ -614,7 +614,7 @@ static int apply_selected_layout(const FbMonInfo *mons, int mon_count, const uin
 
     if (!initial) {
         int show = 1;
-        if (g_host_kind == FB_HOST_VIDEO && g_video_player == FB_PLAYER_MF) {
+        if (host_threaded_player()) {
             show = (g_content_ready && !g_video_released) ? 1 : 0;
         }
         if (g_host_kind == FB_HOST_VIDEO && g_video_player == FB_PLAYER_MPV) {
@@ -626,7 +626,7 @@ static int apply_selected_layout(const FbMonInfo *mons, int mon_count, const uin
                     show_window(g_targets[i].hwnd, g_insert_after);
                 }
             }
-        } else if (g_host_kind == FB_HOST_VIDEO && g_video_released) {
+        } else if (host_threaded_player() && g_video_released) {
             for (int i = 0; i < g_target_count; i++) {
                 if (g_targets[i].active && g_targets[i].hwnd) {
                     ShowWindow(g_targets[i].hwnd, SW_HIDE);

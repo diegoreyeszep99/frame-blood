@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Shared synthetic Wallpaper Engine package and media builders for tests.
+namespace frame_blood
+
+priv fn test_pkg(files: [(str, Vec<u8>)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(8u32)
+    out.push_str("PKGV0002")
+    out.push_u32_le(files.len().to_u32())
+    let next_offset = 0u32
+    for f in files {
+        out.push_u32_le(f.0.len().to_u32())
+        out.push_str(f.0)
+        out.push_u32_le(next_offset)
+        out.push_u32_le(f.1.len().to_u32())
+        next_offset += f.1.len().to_u32()
+    }
+    for f in files {
+        out.push_bytes(f.1.view_of())
+    }
+    out.into_vec()
+}
+
+/// Minimal MP4 header accepted by the media sniffer (ftyp/isom).
+priv fn test_mp4_bytes() -> Vec<u8> {
+    [0u8, 0u8, 0u8, 24u8, 102u8, 116u8, 121u8, 112u8, 105u8, 115u8, 111u8, 109u8, 0u8, 0u8, 2u8, 0u8,
+     105u8, 115u8, 111u8, 109u8, 117u8, 115u8, 111u8, 50u8, 97u8, 118u8, 99u8, 49u8]
+}

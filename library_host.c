@@ -20,6 +20,8 @@
 
 #define LH_MAX_READS 150u
 #define LH_PICK_LIMIT 500u
+// Project previews are untrusted picture files: at most 4096 x 4096 pixels.
+#define LH_PREVIEW_MAX_PIXELS 16777216ull
 
 void fb_library_free(uint64_t handle);
 
@@ -309,6 +311,10 @@ static int32_t thumb_frame_impl(const uint8_t *path, size_t path_len, uint32_t d
     } else if (hr != RPC_E_CHANGED_MODE) {
         lh_err_hr(err, err_len, "the video reader could not initialize COM", hr);
         return 1;
+    }
+    if (!fb_mf_dlls_ready()) {
+        fb_err_set(err, err_len, "Media Foundation did not start");
+        goto done;
     }
     hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     if (FAILED(hr)) {
@@ -601,9 +607,1152 @@ done:
     return rc;
 }
 
+// ---------------------------------------------------------------------------
+// Thumbnail disk cache and internal child process.
+
+#define LH_THUMB_HEADER_SIZE 16u
+#define LH_THUMB_VERSION 1u
+#define LH_THUMB_TIMEOUT_MS 30000u
+#define LH_THUMB_CACHE_LIMIT (128ull * 1024ull * 1024ull)
+#define LH_PATH_CAP 1024u
+#define LH_WBUF_CAP 32768u
+
+static wchar_t g_thumb_test_cache[LH_PATH_CAP];
+static int g_thumb_test_cache_set;
+static uint64_t g_thumb_test_limit;
+static wchar_t g_thumb_test_localappdata[LH_PATH_CAP];
+static int g_thumb_test_localappdata_set;
+static wchar_t g_thumb_test_child_mode[64];
+static volatile LONG g_thumb_temp_seq;
+static volatile LONG g_thumb_test_spawn_count;
+static volatile LONG g_thumb_test_last_pid;
+
+static int lh_wcopy(wchar_t *dst, size_t cap, const wchar_t *src) {
+    size_t n = wcslen(src);
+    if (n >= cap) {
+        return 0;
+    }
+    memcpy(dst, src, (n + 1u) * sizeof(wchar_t));
+    return 1;
+}
+
+static int lh_wpath_join(wchar_t *dst, size_t cap, const wchar_t *dir, const wchar_t *leaf) {
+    size_t a = wcslen(dir);
+    size_t b = wcslen(leaf);
+    if (a + 1u + b >= cap) {
+        return 0;
+    }
+    memcpy(dst, dir, a * sizeof(wchar_t));
+    dst[a] = L'\\';
+    memcpy(dst + a + 1u, leaf, (b + 1u) * sizeof(wchar_t));
+    return 1;
+}
+
+static int64_t lh_wide_to_utf8_out(const wchar_t *src, uint8_t *out, size_t cap) {
+    if (!src || !out || cap == 0) {
+        return -1;
+    }
+    int need = WideCharToMultiByte(CP_UTF8, 0, src, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) {
+        return -1;
+    }
+    int got = WideCharToMultiByte(CP_UTF8, 0, src, -1, (char *)out, (int)cap, NULL, NULL);
+    if (got <= 1) {
+        return -1;
+    }
+    return (int64_t)(got - 1);
+}
+
+static int lh_thumb_localappdata_ok(const wchar_t *path) {
+    if (!path) {
+        return 0;
+    }
+    if (!((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'))) {
+        return 0;
+    }
+    if (path[1] != L':') {
+        return 0;
+    }
+    return path[2] == L'\\' || path[2] == L'/';
+}
+
+static int lh_thumb_cache_dir(wchar_t *out, size_t cap) {
+    if (g_thumb_test_cache_set) {
+        return lh_wcopy(out, cap, g_thumb_test_cache);
+    }
+    wchar_t local[LH_PATH_CAP];
+    if (g_thumb_test_localappdata_set) {
+        if (!lh_wcopy(local, LH_PATH_CAP, g_thumb_test_localappdata)) {
+            return 0;
+        }
+    } else {
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, (DWORD)cap);
+        if (n == 0 || n >= cap) {
+            return 0;
+        }
+    }
+    if (!lh_thumb_localappdata_ok(local)) {
+        return 0;
+    }
+    static const wchar_t tail[] = L"\\frame-blood\\thumbs";
+    size_t len = wcslen(local);
+    size_t tlen = wcslen(tail);
+    if (len + tlen >= cap) {
+        return 0;
+    }
+    memcpy(out, local, len * sizeof(wchar_t));
+    memcpy(out + len, tail, (tlen + 1u) * sizeof(wchar_t));
+    return 1;
+}
+
+static int lh_thumb_ensure_dir(const wchar_t *dir) {
+    size_t len = wcslen(dir);
+    if (len == 0 || len >= LH_PATH_CAP) {
+        return 0;
+    }
+    wchar_t buf[LH_PATH_CAP];
+    memcpy(buf, dir, (len + 1u) * sizeof(wchar_t));
+    for (size_t i = 3u; i <= len; i++) {
+        if (i == len || buf[i] == L'\\' || buf[i] == L'/') {
+            wchar_t saved = buf[i];
+            buf[i] = 0;
+            if (!CreateDirectoryW(buf, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                buf[i] = saved;
+                return 0;
+            }
+            buf[i] = saved;
+        }
+    }
+    DWORD attrs = GetFileAttributesW(dir);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+                   !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+               ? 1
+               : 0;
+}
+
+static int lh_thumb_source_info(const wchar_t *wpath, uint64_t *size, uint64_t *mtime) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) {
+        return 0;
+    }
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        return 0;
+    }
+    *size = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+    *mtime = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) |
+             (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+    return 1;
+}
+
+static uint64_t lh_fnv1a(uint64_t h, const uint8_t *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static void lh_put_u32le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void lh_put_u64le(uint8_t *p, uint64_t v) {
+    lh_put_u32le(p, (uint32_t)(v & 0xFFFFFFFFu));
+    lh_put_u32le(p + 4u, (uint32_t)(v >> 32));
+}
+
+static uint32_t lh_get_u32le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void lh_thumb_key(const uint8_t *path, size_t path_len, uint64_t size, uint64_t mtime,
+                         uint32_t w, uint32_t h, wchar_t key[33]) {
+    uint8_t meta[24];
+    lh_put_u32le(meta, w);
+    lh_put_u32le(meta + 4u, h);
+    lh_put_u64le(meta + 8u, size);
+    lh_put_u64le(meta + 16u, mtime);
+    uint64_t a = lh_fnv1a(14695981039346656037ull, meta, sizeof(meta));
+    a = lh_fnv1a(a, path, path_len);
+    uint64_t b = lh_fnv1a(1099511628211ull, path, path_len);
+    b = lh_fnv1a(b, meta, sizeof(meta));
+    static const wchar_t hex[] = L"0123456789abcdef";
+    for (int i = 0; i < 16; i++) {
+        key[i] = hex[(a >> (60 - i * 4)) & 0xFu];
+        key[16 + i] = hex[(b >> (60 - i * 4)) & 0xFu];
+    }
+    key[32] = 0;
+}
+
+static void lh_u64_hex16(uint64_t v, wchar_t out[17]) {
+    static const wchar_t hex[] = L"0123456789abcdef";
+    for (int i = 0; i < 16; i++) {
+        out[i] = hex[(v >> (60 - i * 4)) & 0xFu];
+    }
+    out[16] = 0;
+}
+
+static uint64_t lh_thumb_temp_tag(void) {
+    uint64_t seq = (uint64_t)InterlockedIncrement(&g_thumb_temp_seq);
+    uint64_t pid = (uint64_t)GetCurrentProcessId();
+    uint64_t tick = GetTickCount64();
+    return ((pid & 0xFFFFull) << 48) ^ (seq * 0x9E3779B97F4A7C15ull) ^
+           (tick * 0xBF58476D1CE4E5B9ull);
+}
+
+static int lh_thumb_entry_paths(const wchar_t *dir, const uint8_t *path, size_t path_len,
+                                uint64_t size, uint64_t mtime, uint32_t w, uint32_t h,
+                                wchar_t *entry, wchar_t *temp) {
+    wchar_t key[33];
+    lh_thumb_key(path, path_len, size, mtime, w, h, key);
+    wchar_t base[LH_PATH_CAP];
+    if (!lh_wpath_join(base, LH_PATH_CAP, dir, key)) {
+        return 0;
+    }
+    size_t bl = wcslen(base);
+    if (bl + 22u >= LH_PATH_CAP) {
+        return 0;
+    }
+    memcpy(entry, base, bl * sizeof(wchar_t));
+    memcpy(entry + bl, L".thm", 5u * sizeof(wchar_t));
+    wchar_t tag[17];
+    lh_u64_hex16(lh_thumb_temp_tag(), tag);
+    memcpy(temp, base, bl * sizeof(wchar_t));
+    temp[bl] = L'_';
+    memcpy(temp + bl + 1u, tag, 16u * sizeof(wchar_t));
+    memcpy(temp + bl + 17u, L".tmp", 5u * sizeof(wchar_t));
+    return 1;
+}
+
+static void lh_thumb_header(uint8_t *hdr, uint32_t w, uint32_t h) {
+    hdr[0] = 'F';
+    hdr[1] = 'B';
+    hdr[2] = 'T';
+    hdr[3] = 'H';
+    lh_put_u32le(hdr + 4u, LH_THUMB_VERSION);
+    lh_put_u32le(hdr + 8u, w);
+    lh_put_u32le(hdr + 12u, h);
+}
+
+static int lh_thumb_header_ok(const uint8_t *hdr, uint32_t w, uint32_t h) {
+    return hdr[0] == 'F' && hdr[1] == 'B' && hdr[2] == 'T' && hdr[3] == 'H' &&
+           lh_get_u32le(hdr + 4u) == LH_THUMB_VERSION &&
+           lh_get_u32le(hdr + 8u) == w && lh_get_u32le(hdr + 12u) == h;
+}
+
+static int lh_read_exact(HANDLE f, uint8_t *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        size_t left = n - got;
+        DWORD chunk = left > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)left;
+        DWORD r = 0;
+        if (!ReadFile(f, buf + got, chunk, &r, NULL) || r == 0) {
+            return 0;
+        }
+        got += (size_t)r;
+    }
+    return 1;
+}
+
+static int lh_write_exact(HANDLE f, const uint8_t *buf, size_t n) {
+    size_t put = 0;
+    while (put < n) {
+        size_t left = n - put;
+        DWORD chunk = left > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)left;
+        DWORD w = 0;
+        if (!WriteFile(f, buf + put, chunk, &w, NULL) || w == 0) {
+            return 0;
+        }
+        put += (size_t)w;
+    }
+    return 1;
+}
+
+static int lh_thumb_cache_read(const wchar_t *entry, uint32_t w, uint32_t h, uint8_t *out,
+                               size_t need) {
+    DWORD attrs = GetFileAttributesW(entry);
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        return 0;
+    }
+    HANDLE f = CreateFileW(entry, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    int ok = 0;
+    LARGE_INTEGER sz;
+    uint64_t expected = (uint64_t)LH_THUMB_HEADER_SIZE + (uint64_t)need;
+    if (GetFileSizeEx(f, &sz) && sz.QuadPart >= 0 && (uint64_t)sz.QuadPart == expected) {
+        uint8_t hdr[LH_THUMB_HEADER_SIZE];
+        if (lh_read_exact(f, hdr, sizeof(hdr)) && lh_thumb_header_ok(hdr, w, h) &&
+            lh_read_exact(f, out, need)) {
+            ok = 1;
+        }
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+static int lh_thumb_write_cache_file(const uint8_t *out, size_t out_len, uint32_t w, uint32_t h,
+                                     const uint8_t *pixels, size_t need) {
+    wchar_t *wout = lh_utf8_to_wide(out, out_len);
+    if (!wout) {
+        return 0;
+    }
+    HANDLE f = CreateFileW(wout, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    int ok = 0;
+    if (f != INVALID_HANDLE_VALUE) {
+        uint8_t hdr[LH_THUMB_HEADER_SIZE];
+        lh_thumb_header(hdr, w, h);
+        if (lh_write_exact(f, hdr, sizeof(hdr)) && lh_write_exact(f, pixels, need)) {
+            ok = 1;
+        }
+        CloseHandle(f);
+        if (!ok) {
+            (void)DeleteFileW(wout);
+        }
+    }
+    free(wout);
+    return ok;
+}
+
+typedef struct LhWBuf {
+    wchar_t *p;
+    size_t len;
+} LhWBuf;
+
+static int lh_wb_init(LhWBuf *b) {
+    b->len = 0u;
+    b->p = (wchar_t *)malloc(LH_WBUF_CAP * sizeof(wchar_t));
+    if (!b->p) {
+        return 0;
+    }
+    b->p[0] = 0;
+    return 1;
+}
+
+static void lh_wb_free(LhWBuf *b) {
+    free(b->p);
+    b->p = NULL;
+    b->len = 0u;
+}
+
+static int lh_wb_append(LhWBuf *b, const wchar_t *s, size_t n) {
+    if (n >= LH_WBUF_CAP || b->len + n + 1u > LH_WBUF_CAP) {
+        return 0;
+    }
+    memcpy(b->p + b->len, s, n * sizeof(wchar_t));
+    b->len += n;
+    b->p[b->len] = 0;
+    return 1;
+}
+
+static int lh_wb_char(LhWBuf *b, wchar_t c) {
+    return lh_wb_append(b, &c, 1u);
+}
+
+static int lh_wb_repeat(LhWBuf *b, wchar_t c, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (!lh_wb_char(b, c)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int lh_wb_u32(LhWBuf *b, uint32_t v) {
+    wchar_t digits[16];
+    int n = 0;
+    do {
+        digits[n++] = (wchar_t)(L'0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u && n < 16);
+    for (int i = n - 1; i >= 0; i--) {
+        if (!lh_wb_char(b, digits[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Twin of frame_blood.quote_arg in manager.blood; keep Windows quoting rules in sync.
+static int lh_wb_quoted(LhWBuf *b, const wchar_t *arg) {
+    size_t n = wcslen(arg);
+    int quote = n == 0;
+    for (size_t i = 0; i < n && !quote; i++) {
+        wchar_t c = arg[i];
+        if (c == L' ' || c == L'\t' || c == L'"' || c == L'\n' || c == L'\v') {
+            quote = 1;
+        }
+    }
+    if (!quote) {
+        return lh_wb_append(b, arg, n);
+    }
+    if (!lh_wb_char(b, L'"')) {
+        return 0;
+    }
+    size_t bs = 0;
+    for (size_t i = 0; i < n; i++) {
+        wchar_t c = arg[i];
+        if (c == L'\\') {
+            bs++;
+        } else if (c == L'"') {
+            if (!lh_wb_repeat(b, L'\\', bs * 2u + 1u) || !lh_wb_char(b, L'"')) {
+                return 0;
+            }
+            bs = 0;
+        } else {
+            if (!lh_wb_repeat(b, L'\\', bs) || !lh_wb_char(b, c)) {
+                return 0;
+            }
+            bs = 0;
+        }
+    }
+    if (!lh_wb_repeat(b, L'\\', bs * 2u)) {
+        return 0;
+    }
+    return lh_wb_char(b, L'"');
+}
+
+static wchar_t *lh_self_exe(void) {
+    size_t cap = 1024u;
+    for (;;) {
+        wchar_t *buf = (wchar_t *)malloc(cap * sizeof(wchar_t));
+        if (!buf) {
+            return NULL;
+        }
+        DWORD n = GetModuleFileNameW(NULL, buf, (DWORD)cap);
+        if (n == 0u) {
+            free(buf);
+            return NULL;
+        }
+        if ((size_t)n < cap) {
+            return buf;
+        }
+        free(buf);
+        if (cap >= 32768u) {
+            return NULL;
+        }
+        cap *= 2u;
+    }
+}
+
+static int lh_thumb_build_cmd(const wchar_t *wsrc, const wchar_t *wtemp, uint32_t w, uint32_t h,
+                              LhWBuf *cmd) {
+    wchar_t *exe = lh_self_exe();
+    if (!exe) {
+        return 0;
+    }
+    int ok = lh_wb_init(cmd);
+    if (ok) {
+        ok = lh_wb_quoted(cmd, exe);
+        if (ok && g_thumb_test_child_mode[0] != 0) {
+            ok = lh_wb_append(cmd, L" --fb-thumb-test ", 17u) &&
+                 lh_wb_quoted(cmd, g_thumb_test_child_mode);
+        }
+        ok = ok && lh_wb_append(cmd, L" thumbnail ", 11u) && lh_wb_u32(cmd, w) &&
+             lh_wb_char(cmd, L' ') && lh_wb_u32(cmd, h) && lh_wb_char(cmd, L' ') &&
+             lh_wb_quoted(cmd, wsrc) && lh_wb_char(cmd, L' ') && lh_wb_quoted(cmd, wtemp);
+    }
+    free(exe);
+    if (!ok) {
+        lh_wb_free(cmd);
+    }
+    return ok;
+}
+
+static int lh_thumb_run_child(wchar_t *wcmd, HANDLE cancel_event, const volatile int *cancel,
+                              uint8_t *err, size_t err_len) {
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job) {
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+        return 0;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    memset(&limits, 0, sizeof(limits));
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        CloseHandle(job);
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+        return 0;
+    }
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL created = CreateProcessW(NULL, wcmd, NULL, NULL, FALSE,
+                                  CREATE_SUSPENDED | CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (!created) {
+        CloseHandle(job);
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+        return 0;
+    }
+    (void)InterlockedIncrement(&g_thumb_test_spawn_count);
+    (void)InterlockedExchange(&g_thumb_test_last_pid, (LONG)pi.dwProcessId);
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        (void)TerminateProcess(pi.hProcess, 1);
+        (void)WaitForSingleObject(pi.hProcess, 500u);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(job);
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+        return 0;
+    }
+    if (ResumeThread(pi.hThread) == (DWORD)-1) {
+        (void)TerminateProcess(pi.hProcess, 1);
+        (void)WaitForSingleObject(pi.hProcess, 500u);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(job);
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    int ok = 0;
+    if (cancel && *cancel) {
+        (void)TerminateProcess(pi.hProcess, 1);
+        (void)WaitForSingleObject(pi.hProcess, 500u);
+    } else {
+        HANDLE waits[2];
+        DWORD n = 1u;
+        waits[0] = pi.hProcess;
+        if (cancel_event) {
+            waits[1] = cancel_event;
+            n = 2u;
+        }
+        DWORD w = WaitForMultipleObjects(n, waits, FALSE, LH_THUMB_TIMEOUT_MS);
+        if (w == WAIT_OBJECT_0) {
+            DWORD code = 1u;
+            if (GetExitCodeProcess(pi.hProcess, &code) && code == 0u) {
+                ok = 1;
+            }
+        } else {
+            (void)TerminateProcess(pi.hProcess, 1);
+            (void)WaitForSingleObject(pi.hProcess, 500u);
+        }
+    }
+    CloseHandle(job);
+    CloseHandle(pi.hProcess);
+    if (!ok) {
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+    }
+    return ok;
+}
+
+static int32_t thumb_video_fetch(const uint8_t *path, size_t path_len, uint32_t dst_w,
+                                 uint32_t dst_h, uint8_t *out, size_t out_cap, uint8_t *err,
+                                 size_t err_len, HANDLE cancel_event, const volatile int *cancel) {
+    fb_err_clear(err, err_len);
+    if (!path || path_len == 0) {
+        fb_err_set(err, err_len, "invalid video path");
+        return 1;
+    }
+    if (!out || dst_w == 0 || dst_h == 0 || dst_w > FB_MAX_DIMENSION || dst_h > FB_MAX_DIMENSION ||
+        (uint64_t)dst_w * (uint64_t)dst_h > FB_MAX_PIXELS) {
+        fb_err_set(err, err_len, "invalid thumbnail size");
+        return 1;
+    }
+    uint64_t need = (uint64_t)dst_w * (uint64_t)dst_h * 4u;
+    if ((uint64_t)out_cap < need) {
+        fb_err_set(err, err_len, "thumbnail buffer is too small");
+        return 1;
+    }
+    wchar_t *wsrc = lh_utf8_to_wide(path, path_len);
+    if (!wsrc) {
+        fb_err_set(err, err_len, "invalid video path");
+        return 1;
+    }
+    uint64_t size = 0;
+    uint64_t mtime = 0;
+    if (!lh_thumb_source_info(wsrc, &size, &mtime)) {
+        free(wsrc);
+        fb_err_set(err, err_len, "video file not found");
+        return 1;
+    }
+    wchar_t dir[LH_PATH_CAP];
+    if (!lh_thumb_cache_dir(dir, LH_PATH_CAP) || !lh_thumb_ensure_dir(dir)) {
+        free(wsrc);
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+        return 1;
+    }
+    wchar_t entry[LH_PATH_CAP];
+    wchar_t temp[LH_PATH_CAP];
+    if (!lh_thumb_entry_paths(dir, path, path_len, size, mtime, dst_w, dst_h, entry, temp)) {
+        free(wsrc);
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+        return 1;
+    }
+    if (lh_thumb_cache_read(entry, dst_w, dst_h, out, (size_t)need)) {
+        free(wsrc);
+        return 0;
+    }
+    if (cancel_event) {
+        ResetEvent(cancel_event);
+    }
+    if (cancel && *cancel) {
+        free(wsrc);
+        fb_err_set(err, err_len, "cancelled");
+        return 1;
+    }
+    LhWBuf cmd;
+    if (!lh_thumb_build_cmd(wsrc, temp, dst_w, dst_h, &cmd)) {
+        free(wsrc);
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+        return 1;
+    }
+    int ok = lh_thumb_run_child(cmd.p, cancel_event, cancel, err, err_len);
+    lh_wb_free(&cmd);
+    free(wsrc);
+    if (!ok) {
+        (void)DeleteFileW(temp);
+        return 1;
+    }
+    if (!lh_thumb_cache_read(temp, dst_w, dst_h, out, (size_t)need)) {
+        (void)DeleteFileW(temp);
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+        return 1;
+    }
+    if (!MoveFileExW(temp, entry, MOVEFILE_REPLACE_EXISTING)) {
+        (void)DeleteFileW(temp);
+        fb_err_set(err, err_len, "the video thumbnail could not be made");
+        return 1;
+    }
+    fb_err_clear(err, err_len);
+    return 0;
+}
+
 int32_t fb_thumb_frame(const uint8_t *path, size_t path_len, uint32_t dst_w, uint32_t dst_h,
                        uint8_t *out, size_t out_cap, uint8_t *err, size_t err_len) {
-    return thumb_frame_impl(path, path_len, dst_w, dst_h, out, out_cap, err, err_len, NULL);
+    return thumb_video_fetch(path, path_len, dst_w, dst_h, out, out_cap, err, err_len, NULL, NULL);
+}
+
+// Internal child subcommand: decode one frame and write the cache file to the given output.
+int32_t fb_thumb_cli(uint32_t w, uint32_t h, const uint8_t *src, size_t src_len,
+                     const uint8_t *out, size_t out_len) {
+    if (!src || src_len == 0 || !out || out_len == 0) {
+        return 1;
+    }
+    if (w == 0 || h == 0 || w > FB_MAX_DIMENSION || h > FB_MAX_DIMENSION ||
+        (uint64_t)w * (uint64_t)h > FB_MAX_PIXELS) {
+        return 1;
+    }
+    uint64_t need = (uint64_t)w * (uint64_t)h * 4u;
+    uint8_t *pix = (uint8_t *)malloc(need ? (size_t)need : 1u);
+    if (!pix) {
+        return 1;
+    }
+    uint8_t err[256];
+    int32_t rc = thumb_frame_impl(src, src_len, w, h, pix, (size_t)need, err, sizeof(err), NULL);
+    if (rc == 0 && !lh_thumb_write_cache_file(out, out_len, w, h, pix, (size_t)need)) {
+        rc = 1;
+    }
+    free(pix);
+    return rc != 0 ? 1 : 0;
+}
+
+// Makes one cached thumbnail from a picture file (jpg, png, gif first frame, bmp) with
+// Windows Imaging Component in the calling worker thread.
+static int32_t thumb_picture_fetch(const uint8_t *path, size_t path_len, uint32_t dst_w,
+                                   uint32_t dst_h, uint8_t *out, size_t out_cap, uint8_t *err,
+                                   size_t err_len, const volatile int *cancel) {
+    fb_err_clear(err, err_len);
+    if (!path || path_len == 0) {
+        fb_err_set(err, err_len, "invalid picture path");
+        return 1;
+    }
+    if (!out || dst_w == 0 || dst_h == 0 || dst_w > FB_MAX_DIMENSION || dst_h > FB_MAX_DIMENSION ||
+        (uint64_t)dst_w * (uint64_t)dst_h > FB_MAX_PIXELS) {
+        fb_err_set(err, err_len, "invalid thumbnail size");
+        return 1;
+    }
+    uint64_t need = (uint64_t)dst_w * (uint64_t)dst_h * 4u;
+    if ((uint64_t)out_cap < need) {
+        fb_err_set(err, err_len, "thumbnail buffer is too small");
+        return 1;
+    }
+    wchar_t *wpath = lh_utf8_to_wide(path, path_len);
+    if (!wpath) {
+        fb_err_set(err, err_len, "invalid picture path");
+        return 1;
+    }
+    uint64_t size = 0;
+    uint64_t mtime = 0;
+    if (!lh_thumb_source_info(wpath, &size, &mtime) || size == 0u || size > 134217728ull) {
+        free(wpath);
+        fb_err_set(err, err_len, "picture file not found or too large");
+        return 1;
+    }
+    wchar_t dir[LH_PATH_CAP];
+    wchar_t entry[LH_PATH_CAP];
+    wchar_t temp[LH_PATH_CAP];
+    int have_entry = 0;
+    if (lh_thumb_cache_dir(dir, LH_PATH_CAP) && lh_thumb_ensure_dir(dir) &&
+        lh_thumb_entry_paths(dir, path, path_len, size, mtime, dst_w, dst_h, entry, temp)) {
+        have_entry = 1;
+        if (lh_thumb_cache_read(entry, dst_w, dst_h, out, (size_t)need)) {
+            free(wpath);
+            return 0;
+        }
+    }
+    if (cancel && *cancel) {
+        free(wpath);
+        fb_err_set(err, err_len, "cancelled");
+        return 1;
+    }
+    int com_owned = 0;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) {
+        com_owned = 1;
+    } else if (hr != RPC_E_CHANGED_MODE) {
+        free(wpath);
+        lh_err_hr(err, err_len, "the picture decoder could not initialize COM", hr);
+        return 1;
+    }
+    IWICImagingFactory *factory = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICBitmapClipper *clipper = NULL;
+    IWICBitmapScaler *scaler = NULL;
+    IWICFormatConverter *converter = NULL;
+    int32_t rc = 1;
+    hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IWICImagingFactory, (void **)&factory);
+    if (FAILED(hr) || !factory) {
+        lh_err_hr(err, err_len, "the picture decoder could not start", hr);
+        goto done;
+    }
+    hr = factory->lpVtbl->CreateDecoderFromFilename(factory, wpath, NULL, GENERIC_READ,
+                                                    WICDecodeMetadataCacheOnLoad, &decoder);
+    if (FAILED(hr) || !decoder) {
+        fb_err_set(err, err_len, "not a supported picture");
+        goto done;
+    }
+    GUID container;
+    memset(&container, 0, sizeof(container));
+    hr = decoder->lpVtbl->GetContainerFormat(decoder, &container);
+    if (FAILED(hr) ||
+        !(IsEqualGUID(&container, &GUID_ContainerFormatPng) ||
+          IsEqualGUID(&container, &GUID_ContainerFormatJpeg) ||
+          IsEqualGUID(&container, &GUID_ContainerFormatGif) ||
+          IsEqualGUID(&container, &GUID_ContainerFormatBmp))) {
+        fb_err_set(err, err_len, "not a supported picture");
+        goto done;
+    }
+    // Frame 0 is the first frame of an animated GIF.
+    hr = decoder->lpVtbl->GetFrame(decoder, 0, &frame);
+    if (FAILED(hr) || !frame) {
+        fb_err_set(err, err_len, "not a supported picture");
+        goto done;
+    }
+    UINT pw = 0;
+    UINT ph = 0;
+    hr = frame->lpVtbl->GetSize(frame, &pw, &ph);
+    if (FAILED(hr) || pw == 0 || ph == 0 || (uint64_t)pw > FB_MAX_DIMENSION ||
+        (uint64_t)ph > FB_MAX_DIMENSION ||
+        (uint64_t)pw * (uint64_t)ph > LH_PREVIEW_MAX_PIXELS) {
+        fb_err_set(err, err_len, "image dimensions are not supported");
+        goto done;
+    }
+    if (cancel && *cancel) {
+        fb_err_set(err, err_len, "cancelled");
+        goto done;
+    }
+    uint64_t crop[4] = { 0, 0, 0, 0 };
+    if (!frame_blood_cover_crop((uint64_t)pw, (uint64_t)ph, (uint64_t)dst_w, (uint64_t)dst_h,
+                                (uint64_t)(uintptr_t)crop) ||
+        crop[2] == 0 || crop[3] == 0 || crop[0] + crop[2] > (uint64_t)pw ||
+        crop[1] + crop[3] > (uint64_t)ph) {
+        fb_err_set(err, err_len, "the thumbnail crop could not be calculated");
+        goto done;
+    }
+    // Crop and scale through WIC's streaming source chain so no full-size RGBA buffer is
+    // allocated for a stranger's preview file.
+    hr = factory->lpVtbl->CreateBitmapClipper(factory, &clipper);
+    if (FAILED(hr) || !clipper) {
+        lh_err_hr(err, err_len, "the picture decoder could not start", hr);
+        goto done;
+    }
+    WICRect crop_rect;
+    crop_rect.X = (INT)crop[0];
+    crop_rect.Y = (INT)crop[1];
+    crop_rect.Width = (INT)crop[2];
+    crop_rect.Height = (INT)crop[3];
+    hr = clipper->lpVtbl->Initialize(clipper, (IWICBitmapSource *)frame, &crop_rect);
+    if (FAILED(hr)) {
+        fb_err_set(err, err_len, "not a supported picture");
+        goto done;
+    }
+    hr = factory->lpVtbl->CreateBitmapScaler(factory, &scaler);
+    if (FAILED(hr) || !scaler) {
+        lh_err_hr(err, err_len, "the picture decoder could not start", hr);
+        goto done;
+    }
+    hr = scaler->lpVtbl->Initialize(scaler, (IWICBitmapSource *)clipper, dst_w, dst_h,
+                                    WICBitmapInterpolationModeFant);
+    if (FAILED(hr)) {
+        fb_err_set(err, err_len, "not a supported picture");
+        goto done;
+    }
+    hr = factory->lpVtbl->CreateFormatConverter(factory, &converter);
+    if (FAILED(hr) || !converter) {
+        lh_err_hr(err, err_len, "the picture decoder could not start", hr);
+        goto done;
+    }
+    hr = converter->lpVtbl->Initialize(converter, (IWICBitmapSource *)scaler,
+                                       &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
+                                       NULL, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) {
+        fb_err_set(err, err_len, "not a supported picture");
+        goto done;
+    }
+    if (cancel && *cancel) {
+        fb_err_set(err, err_len, "cancelled");
+        goto done;
+    }
+    hr = converter->lpVtbl->CopyPixels(converter, NULL, dst_w * 4u, (UINT)need, out);
+    if (FAILED(hr)) {
+        fb_err_set(err, err_len, "not a supported picture");
+        goto done;
+    }
+    rc = 0;
+    if (have_entry) {
+        HANDLE f = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            uint8_t hdr[LH_THUMB_HEADER_SIZE];
+            lh_thumb_header(hdr, dst_w, dst_h);
+            int wrote = lh_write_exact(f, hdr, sizeof(hdr)) && lh_write_exact(f, out, (size_t)need);
+            CloseHandle(f);
+            if (wrote) {
+                (void)MoveFileExW(temp, entry, MOVEFILE_REPLACE_EXISTING);
+            } else {
+                (void)DeleteFileW(temp);
+            }
+        }
+    }
+
+done:
+    LH_REL(converter);
+    LH_REL(scaler);
+    LH_REL(clipper);
+    LH_REL(frame);
+    LH_REL(decoder);
+    LH_REL(factory);
+    if (com_owned) {
+        CoUninitialize();
+    }
+    free(wpath);
+    return rc;
+}
+
+static int lh_hex_lower(wchar_t c) {
+    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+}
+
+static int lh_cache_name_kind(const wchar_t *name) {
+    size_t n = wcslen(name);
+    if (n != 36u && n != 53u) {
+        return 0;
+    }
+    for (size_t i = 0; i < 32u; i++) {
+        if (!lh_hex_lower(name[i])) {
+            return 0;
+        }
+    }
+    if (n == 36u) {
+        return wcscmp(name + 32u, L".thm") == 0 ? 1 : 0;
+    }
+    if (name[32] != L'_' || wcscmp(name + 49u, L".tmp") != 0) {
+        return 0;
+    }
+    for (size_t i = 33u; i < 49u; i++) {
+        if (!lh_hex_lower(name[i])) {
+            return 0;
+        }
+    }
+    return 2;
+}
+
+typedef struct LhCacheEntry {
+    wchar_t name[40];
+    uint64_t size;
+    FILETIME mtime;
+} LhCacheEntry;
+
+static int lh_filetime_less(const FILETIME *a, const FILETIME *b) {
+    return a->dwHighDateTime < b->dwHighDateTime ||
+           (a->dwHighDateTime == b->dwHighDateTime && a->dwLowDateTime < b->dwLowDateTime);
+}
+
+static int lh_cache_entry_cmp(const void *sa, const void *sb) {
+    const LhCacheEntry *a = (const LhCacheEntry *)sa;
+    const LhCacheEntry *b = (const LhCacheEntry *)sb;
+    if (lh_filetime_less(&a->mtime, &b->mtime)) {
+        return -1;
+    }
+    if (lh_filetime_less(&b->mtime, &a->mtime)) {
+        return 1;
+    }
+    return 0;
+}
+
+static void lh_thumb_cache_cleanup(const volatile int *cancel) {
+    if (cancel && *cancel) {
+        return;
+    }
+    wchar_t dir[LH_PATH_CAP];
+    if (!lh_thumb_cache_dir(dir, LH_PATH_CAP)) {
+        return;
+    }
+    DWORD attrs = GetFileAttributesW(dir);
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return;
+    }
+    wchar_t pattern[LH_PATH_CAP];
+    if (!lh_wpath_join(pattern, LH_PATH_CAP, dir, L"*")) {
+        return;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    LhCacheEntry *ents = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    do {
+        if (cancel && *cancel) {
+            break;
+        }
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+            continue;
+        }
+        int kind = lh_cache_name_kind(fd.cFileName);
+        if (kind == 0) {
+            continue;
+        }
+        wchar_t full[LH_PATH_CAP];
+        if (!lh_wpath_join(full, LH_PATH_CAP, dir, fd.cFileName)) {
+            continue;
+        }
+        if (kind == 2) {
+            (void)DeleteFileW(full);
+            continue;
+        }
+        if (count == cap) {
+            size_t ncap = cap ? cap * 2u : 16u;
+            LhCacheEntry *ne = (LhCacheEntry *)realloc(ents, ncap * sizeof(LhCacheEntry));
+            if (!ne) {
+                break;
+            }
+            ents = ne;
+            cap = ncap;
+        }
+        size_t nl = wcslen(fd.cFileName);
+        if (nl >= sizeof(ents[count].name) / sizeof(ents[count].name[0])) {
+            continue;
+        }
+        memcpy(ents[count].name, fd.cFileName, (nl + 1u) * sizeof(wchar_t));
+        ents[count].size = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+        ents[count].mtime = fd.ftLastWriteTime;
+        count++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (cancel && *cancel) {
+        free(ents);
+        return;
+    }
+    uint64_t limit = g_thumb_test_limit ? g_thumb_test_limit : LH_THUMB_CACHE_LIMIT;
+    uint64_t total = 0;
+    for (size_t i = 0; i < count; i++) {
+        total += ents[i].size;
+    }
+    if (count > 1u) {
+        qsort(ents, count, sizeof(ents[0]), lh_cache_entry_cmp);
+    }
+    size_t i = 0;
+    while (total > limit && i < count) {
+        if (cancel && *cancel) {
+            break;
+        }
+        wchar_t full[LH_PATH_CAP];
+        if (lh_wpath_join(full, LH_PATH_CAP, dir, ents[i].name) && DeleteFileW(full)) {
+            if (ents[i].size >= total) {
+                total = 0;
+            } else {
+                total -= ents[i].size;
+            }
+        }
+        i++;
+    }
+    free(ents);
+}
+
+int32_t fb_thumb_test_cache(const uint8_t *dir, size_t dir_len) {
+    if (!dir || dir_len == 0) {
+        g_thumb_test_cache_set = 0;
+        g_thumb_test_cache[0] = 0;
+        return 1;
+    }
+    wchar_t *wd = lh_utf8_to_wide(dir, dir_len);
+    if (!wd) {
+        return 0;
+    }
+    int ok = lh_wcopy(g_thumb_test_cache, LH_PATH_CAP, wd);
+    free(wd);
+    g_thumb_test_cache_set = ok;
+    return ok;
+}
+
+int32_t fb_thumb_test_limit(uint64_t limit) {
+    g_thumb_test_limit = limit;
+    return 1;
+}
+
+int32_t fb_thumb_test_child_mode(const uint8_t *mode, size_t mode_len) {
+    if (!mode || mode_len == 0) {
+        g_thumb_test_child_mode[0] = 0;
+        return 1;
+    }
+    wchar_t *wm = lh_utf8_to_wide(mode, mode_len);
+    if (!wm) {
+        return 0;
+    }
+    int ok = lh_wcopy(g_thumb_test_child_mode, 64u, wm);
+    free(wm);
+    return ok ? 1 : 0;
+}
+
+void fb_thumb_test_reset(void) {
+    g_thumb_test_cache_set = 0;
+    g_thumb_test_cache[0] = 0;
+    g_thumb_test_limit = 0;
+    g_thumb_test_localappdata_set = 0;
+    g_thumb_test_localappdata[0] = 0;
+    g_thumb_test_child_mode[0] = 0;
+    (void)InterlockedExchange(&g_thumb_test_spawn_count, 0);
+    (void)InterlockedExchange(&g_thumb_test_last_pid, 0);
+}
+
+uint32_t fb_thumb_test_child_count(void) {
+    return (uint32_t)InterlockedCompareExchange(&g_thumb_test_spawn_count, 0, 0);
+}
+
+int32_t fb_thumb_test_last_child_alive(void) {
+    DWORD pid = (DWORD)InterlockedCompareExchange(&g_thumb_test_last_pid, 0, 0);
+    if (pid == 0u) {
+        return 0;
+    }
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        return 0;
+    }
+    DWORD code = 0;
+    BOOL ok = GetExitCodeProcess(h, &code);
+    CloseHandle(h);
+    return ok && code == STILL_ACTIVE ? 1 : 0;
+}
+
+int64_t fb_thumb_test_entry(const uint8_t *source, size_t source_len, uint32_t w, uint32_t h,
+                            uint8_t *out, size_t out_cap) {
+    if (!source || source_len == 0) {
+        return -1;
+    }
+    wchar_t *wsrc = lh_utf8_to_wide(source, source_len);
+    if (!wsrc) {
+        return -1;
+    }
+    uint64_t size = 0;
+    uint64_t mtime = 0;
+    wchar_t dir[LH_PATH_CAP];
+    wchar_t entry[LH_PATH_CAP];
+    wchar_t temp[LH_PATH_CAP];
+    int ok = lh_thumb_source_info(wsrc, &size, &mtime);
+    free(wsrc);
+    if (!ok || !lh_thumb_cache_dir(dir, LH_PATH_CAP)) {
+        return -1;
+    }
+    if (!lh_thumb_entry_paths(dir, source, source_len, size, mtime, w, h, entry, temp)) {
+        return -1;
+    }
+    return lh_wide_to_utf8_out(entry, out, out_cap);
+}
+
+int32_t fb_thumb_test_localappdata(const uint8_t *value, size_t value_len) {
+    g_thumb_test_localappdata_set = 1;
+    g_thumb_test_localappdata[0] = 0;
+    if (!value || value_len == 0) {
+        return 1;
+    }
+    wchar_t *v = lh_utf8_to_wide(value, value_len);
+    if (!v) {
+        return 0;
+    }
+    int ok = lh_wcopy(g_thumb_test_localappdata, LH_PATH_CAP, v);
+    free(v);
+    return ok ? 1 : 0;
+}
+
+int64_t fb_thumb_test_quote(const uint8_t *arg, size_t arg_len, uint8_t *out, size_t out_cap) {
+    if (!arg) {
+        return -1;
+    }
+    wchar_t *wa = NULL;
+    if (arg_len == 0) {
+        wa = (wchar_t *)malloc(sizeof(wchar_t));
+        if (wa) {
+            wa[0] = 0;
+        }
+    } else {
+        wa = lh_utf8_to_wide(arg, arg_len);
+    }
+    if (!wa) {
+        return -1;
+    }
+    LhWBuf b;
+    if (!lh_wb_init(&b)) {
+        free(wa);
+        return -1;
+    }
+    int ok = lh_wb_quoted(&b, wa);
+    free(wa);
+    if (!ok) {
+        lh_wb_free(&b);
+        return -1;
+    }
+    int64_t n = lh_wide_to_utf8_out(b.p, out, out_cap);
+    lh_wb_free(&b);
+    return n;
+}
+
+int32_t fb_thumb_test_touch(const uint8_t *path, size_t path_len, uint64_t ticks) {
+    wchar_t *wp = lh_utf8_to_wide(path, path_len);
+    if (!wp) {
+        return 0;
+    }
+    HANDLE f = CreateFileW(wp, FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (f == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    FILETIME ft;
+    ft.dwLowDateTime = (DWORD)(ticks & 0xFFFFFFFFu);
+    ft.dwHighDateTime = (DWORD)(ticks >> 32);
+    BOOL ok = SetFileTime(f, NULL, NULL, &ft);
+    CloseHandle(f);
+    return ok ? 1 : 0;
 }
 
 // Decodes the whole picture with the Windows Imaging Component so corrupt or
@@ -837,8 +1986,9 @@ static int pick_collect_items(IShellItemArray *items, PickBuf *buf, uint32_t *ke
 
 static PickResult *pick_files_in_apartment(uint64_t owner_hwnd, const uint8_t *filter_name,
                                            size_t name_len, const uint8_t *filter_pattern,
-                                           size_t pattern_len, uint32_t *out_count,
-                                           uint64_t *out_bytes, uint8_t *err, size_t err_len) {
+                                           size_t pattern_len, int folder_mode,
+                                           uint32_t *out_count, uint64_t *out_bytes,
+                                           uint8_t *err, size_t err_len) {
     wchar_t *w_name = NULL;
     wchar_t *w_pattern = NULL;
     IFileOpenDialog *dlg = NULL;
@@ -849,11 +1999,13 @@ static PickResult *pick_files_in_apartment(uint64_t owner_hwnd, const uint8_t *f
     uint32_t count = 0;
     PickResult *result = NULL;
 
-    w_name = lh_utf8_to_wide(filter_name, name_len);
-    w_pattern = lh_utf8_to_wide(filter_pattern, pattern_len);
-    if (!w_name || !w_pattern) {
-        fb_err_set(err, err_len, "invalid file filter");
-        goto done;
+    if (!folder_mode) {
+        w_name = lh_utf8_to_wide(filter_name, name_len);
+        w_pattern = lh_utf8_to_wide(filter_pattern, pattern_len);
+        if (!w_name || !w_pattern) {
+            fb_err_set(err, err_len, "invalid file filter");
+            goto done;
+        }
     }
     HRESULT hr = CoCreateInstance(&LH_CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
                                   &LH_IID_IFileOpenDialog, (void **)&dlg);
@@ -867,25 +2019,32 @@ static PickResult *pick_files_in_apartment(uint64_t owner_hwnd, const uint8_t *f
         lh_err_hr(err, err_len, "the file dialog could not be configured", hr);
         goto done;
     }
-    opts |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST |
-            FOS_ALLOWMULTISELECT | FOS_NOCHANGEDIR;
+    opts |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+    if (folder_mode) {
+        opts |= FOS_PICKFOLDERS;
+        opts &= ~((DWORD)FOS_ALLOWMULTISELECT);
+    } else {
+        opts |= FOS_ALLOWMULTISELECT;
+    }
     hr = dlg->lpVtbl->SetOptions(dlg, opts);
     if (FAILED(hr)) {
         lh_err_hr(err, err_len, "the file dialog could not be configured", hr);
         goto done;
     }
-    COMDLG_FILTERSPEC spec;
-    spec.pszName = w_name;
-    spec.pszSpec = w_pattern;
-    hr = dlg->lpVtbl->SetFileTypes(dlg, 1, &spec);
-    if (FAILED(hr)) {
-        lh_err_hr(err, err_len, "the file dialog could not be configured", hr);
-        goto done;
-    }
-    hr = dlg->lpVtbl->SetFileTypeIndex(dlg, 1);
-    if (FAILED(hr)) {
-        lh_err_hr(err, err_len, "the file dialog could not be configured", hr);
-        goto done;
+    if (!folder_mode) {
+        COMDLG_FILTERSPEC spec;
+        spec.pszName = w_name;
+        spec.pszSpec = w_pattern;
+        hr = dlg->lpVtbl->SetFileTypes(dlg, 1, &spec);
+        if (FAILED(hr)) {
+            lh_err_hr(err, err_len, "the file dialog could not be configured", hr);
+            goto done;
+        }
+        hr = dlg->lpVtbl->SetFileTypeIndex(dlg, 1);
+        if (FAILED(hr)) {
+            lh_err_hr(err, err_len, "the file dialog could not be configured", hr);
+            goto done;
+        }
     }
     hr = dlg->lpVtbl->Show(dlg, (HWND)(uintptr_t)owner_hwnd);
     if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) || hr == E_ABORT) {
@@ -961,6 +2120,7 @@ typedef struct PickSession {
     DWORD thread_id;
     int active;
     int abandoned;
+    int folder_mode;
     uint64_t owner_hwnd;
     uint8_t *filter_name;
     size_t name_len;
@@ -985,8 +2145,8 @@ static DWORD WINAPI pick_thread_proc(LPVOID arg) {
     }
     g_pick.result = pick_files_in_apartment(g_pick.owner_hwnd, g_pick.filter_name, g_pick.name_len,
                                             g_pick.filter_pattern, g_pick.pattern_len,
-                                            &g_pick.out_count, &g_pick.out_bytes, g_pick.err,
-                                            sizeof(g_pick.err));
+                                            g_pick.folder_mode, &g_pick.out_count,
+                                            &g_pick.out_bytes, g_pick.err, sizeof(g_pick.err));
     CoUninitialize();
     SetEvent(g_pick.done);
     return 0;
@@ -1046,6 +2206,7 @@ int32_t fb_pick_start(const uint8_t *filter_name, size_t name_len,
     g_pick.name_len = name_len;
     g_pick.filter_pattern = pattern_copy;
     g_pick.pattern_len = pattern_len;
+    g_pick.folder_mode = 0;
     g_pick.active = 1;
     g_pick.thread = CreateThread(NULL, 0, pick_thread_proc, NULL, 0, NULL);
     if (!g_pick.thread) {
@@ -1056,6 +2217,45 @@ int32_t fb_pick_start(const uint8_t *filter_name, size_t name_len,
         g_pick.done = NULL;
         g_pick.filter_name = NULL;
         g_pick.filter_pattern = NULL;
+        fb_err_set_win32(err, err_len, "the file dialog thread could not start",
+                         (unsigned long)GetLastError());
+        return 0;
+    }
+    g_pick.thread_id = GetThreadId(g_pick.thread);
+    return 1;
+}
+
+// Single-folder picker for adding one Wallpaper Engine project folder.
+int32_t fb_pick_folder_start(uint8_t *err, size_t err_len) {
+    fb_err_clear(err, err_len);
+    if (g_pick.active) {
+        fb_err_set(err, err_len, "a file picker is already open");
+        return 0;
+    }
+    if (g_pick.abandoned) {
+        fb_err_set(err, err_len, "the file picker is closing");
+        return 0;
+    }
+    HANDLE done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!done) {
+        fb_err_set_win32(err, err_len, "the file dialog could not start",
+                         (unsigned long)GetLastError());
+        return 0;
+    }
+    memset(&g_pick, 0, sizeof(g_pick));
+    g_pick.done = done;
+    g_pick.owner_hwnd = fb_library_picker_owner();
+    g_pick.filter_name = NULL;
+    g_pick.name_len = 0;
+    g_pick.filter_pattern = NULL;
+    g_pick.pattern_len = 0;
+    g_pick.folder_mode = 1;
+    g_pick.active = 1;
+    g_pick.thread = CreateThread(NULL, 0, pick_thread_proc, NULL, 0, NULL);
+    if (!g_pick.thread) {
+        g_pick.active = 0;
+        CloseHandle(done);
+        g_pick.done = NULL;
         fb_err_set_win32(err, err_len, "the file dialog thread could not start",
                          (unsigned long)GetLastError());
         return 0;
@@ -1200,6 +2400,17 @@ int32_t fb_library_process_stats(uint32_t *handles, uint64_t *private_kb) {
     *handles = (uint32_t)handle_count;
     *private_kb = (uint64_t)pmc.PrivateUsage / 1024u;
     return 0;
+}
+
+// Test tool helper: this process's peak working set in KiB.
+uint64_t fb_test_process_peak_working_set_kb(void) {
+    PROCESS_MEMORY_COUNTERS pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    pmc.cb = (DWORD)sizeof(pmc);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, (DWORD)sizeof(pmc))) {
+        return 0;
+    }
+    return (uint64_t)pmc.PeakWorkingSetSize / 1024u;
 }
 
 // Process image path compared case-insensitively with our executable. Same process always matches.
@@ -1386,9 +2597,16 @@ void fb_library_release_single(void) {
 // ---------------------------------------------------------------------------
 // Video thumbnail worker: one background thread, one job at a time.
 
+enum {
+    LH_THUMB_JOB_VIDEO = 0,
+    LH_THUMB_JOB_VALIDATE = 1,
+    LH_THUMB_JOB_PICTURE = 2
+};
+
 typedef struct ThumbWorker {
     HANDLE thread;
     HANDLE wake;
+    HANDLE cancel_event;
     CRITICAL_SECTION lock;
     int lock_ready;
     int started;
@@ -1416,6 +2634,7 @@ static ThumbWorker g_tw;
 
 static DWORD WINAPI thumb_worker_proc(LPVOID arg) {
     (void)arg;
+    lh_thumb_cache_cleanup(&g_tw.cancel);
     for (;;) {
         (void)WaitForSingleObject(g_tw.wake, INFINITE);
         EnterCriticalSection(&g_tw.lock);
@@ -1446,16 +2665,26 @@ static DWORD WINAPI thumb_worker_proc(LPVOID arg) {
             }
             continue;
         }
-        size_t need = jkind == 0 ? (size_t)jw * (size_t)jh * 4u : 0u;
+        size_t need = jkind != LH_THUMB_JOB_VALIDATE ? (size_t)jw * (size_t)jh * 4u : 0u;
         uint8_t *pix = NULL;
         int ok = 0;
-        if (jkind == 1) {
+        if (jkind == LH_THUMB_JOB_VALIDATE) {
             uint8_t err[512];
             ok = validate_picture_file(jp, jpl, err, sizeof(err), &g_tw.cancel) == 0 ? 1 : 0;
         } else {
             pix = (uint8_t *)malloc(need ? need : 1u);
             uint8_t err[512];
-            if (pix && thumb_frame_impl(jp, jpl, jw, jh, pix, need, err, sizeof(err), &g_tw.cancel) == 0) {
+            int rc = 1;
+            if (pix) {
+                if (jkind == LH_THUMB_JOB_PICTURE) {
+                    rc = thumb_picture_fetch(jp, jpl, jw, jh, pix, need, err, sizeof(err),
+                                             &g_tw.cancel);
+                } else {
+                    rc = thumb_video_fetch(jp, jpl, jw, jh, pix, need, err, sizeof(err),
+                                           g_tw.cancel_event, &g_tw.cancel);
+                }
+            }
+            if (rc == 0) {
                 ok = 1;
             }
         }
@@ -1470,8 +2699,8 @@ static DWORD WINAPI thumb_worker_proc(LPVOID arg) {
             g_tw.res_bytes = ok ? need : 0;
             g_tw.res_id = jid;
             g_tw.res_ok = ok;
-            g_tw.res_w = jkind == 1 ? 0u : jw;
-            g_tw.res_h = jkind == 1 ? 0u : jh;
+            g_tw.res_w = jkind == LH_THUMB_JOB_VALIDATE ? 0u : jw;
+            g_tw.res_h = jkind == LH_THUMB_JOB_VALIDATE ? 0u : jh;
             g_tw.has_result = 1;
             pix = NULL;
         }
@@ -1498,7 +2727,16 @@ int32_t fb_thumb_worker_start(void) {
     InitializeCriticalSection(&g_tw.lock);
     g_tw.lock_ready = 1;
     g_tw.wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!g_tw.wake) {
+    g_tw.cancel_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_tw.wake || !g_tw.cancel_event) {
+        if (g_tw.wake) {
+            CloseHandle(g_tw.wake);
+            g_tw.wake = NULL;
+        }
+        if (g_tw.cancel_event) {
+            CloseHandle(g_tw.cancel_event);
+            g_tw.cancel_event = NULL;
+        }
         DeleteCriticalSection(&g_tw.lock);
         g_tw.lock_ready = 0;
         return 0;
@@ -1507,6 +2745,8 @@ int32_t fb_thumb_worker_start(void) {
     if (!g_tw.thread) {
         CloseHandle(g_tw.wake);
         g_tw.wake = NULL;
+        CloseHandle(g_tw.cancel_event);
+        g_tw.cancel_event = NULL;
         DeleteCriticalSection(&g_tw.lock);
         g_tw.lock_ready = 0;
         return 0;
@@ -1520,7 +2760,7 @@ static int32_t thumb_worker_submit_kind(uint64_t id, const uint8_t *path, size_t
     if (!g_tw.started || !path || path_len == 0) {
         return 0;
     }
-    if (kind == 0 && (w == 0 || h == 0)) {
+    if (kind != LH_THUMB_JOB_VALIDATE && (w == 0 || h == 0)) {
         return 0;
     }
     EnterCriticalSection(&g_tw.lock);
@@ -1548,11 +2788,16 @@ static int32_t thumb_worker_submit_kind(uint64_t id, const uint8_t *path, size_t
 
 int32_t fb_thumb_worker_submit(uint64_t id, const uint8_t *path, size_t path_len,
                                uint32_t w, uint32_t h) {
-    return thumb_worker_submit_kind(id, path, path_len, w, h, 0);
+    return thumb_worker_submit_kind(id, path, path_len, w, h, LH_THUMB_JOB_VIDEO);
+}
+
+int32_t fb_thumb_worker_submit_picture(uint64_t id, const uint8_t *path, size_t path_len,
+                                       uint32_t w, uint32_t h) {
+    return thumb_worker_submit_kind(id, path, path_len, w, h, LH_THUMB_JOB_PICTURE);
 }
 
 int32_t fb_thumb_worker_validate_submit(uint64_t id, const uint8_t *path, size_t path_len) {
-    return thumb_worker_submit_kind(id, path, path_len, 0u, 0u, 1);
+    return thumb_worker_submit_kind(id, path, path_len, 0u, 0u, LH_THUMB_JOB_VALIDATE);
 }
 
 int32_t fb_thumb_worker_poll(uint64_t *out_id, uint32_t *out_w, uint32_t *out_h,
@@ -1633,6 +2878,9 @@ void fb_thumb_worker_stop(void) {
     g_tw.res_bytes = 0;
     g_tw.has_result = 0;
     LeaveCriticalSection(&g_tw.lock);
+    if (g_tw.cancel_event) {
+        SetEvent(g_tw.cancel_event);
+    }
     SetEvent(g_tw.wake);
     if (g_tw.thread) {
         DWORD waited = WaitForSingleObject(g_tw.thread, 2000u);
@@ -1645,6 +2893,10 @@ void fb_thumb_worker_stop(void) {
         }
         CloseHandle(g_tw.thread);
         g_tw.thread = NULL;
+    }
+    if (g_tw.cancel_event) {
+        CloseHandle(g_tw.cancel_event);
+        g_tw.cancel_event = NULL;
     }
     if (g_tw.wake) {
         CloseHandle(g_tw.wake);

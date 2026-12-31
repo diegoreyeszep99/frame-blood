@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/scene/src/project.rs and flex.rs tests, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+priv fn test_bom() -> str {
+    std.text.from_utf8_slice([0xEFu8, 0xBBu8, 0xBFu8]) ?? ""
+}
+
+test "parses video project json case insensitively" {
+    let raw = r#"{
+        "title": "Cyber Rain Loop",
+        "type": "Video",
+        "file": "rain_4k.mp4",
+        "preview": "preview.jpg",
+        "tags": ["Cyberpunk", "Rain"],
+        "general": {
+            "supportsaudioprocessing": false,
+            "properties": {
+                "schemecolor": {
+                    "order": 0,
+                    "text": "ui_browse_properties_scheme_color",
+                    "type": "color",
+                    "value": "0.1 0.2 0.3"
+                }
+            }
+        }
+    }"#
+    let proj = parse_project(raw)?
+    assert proj.title == "Cyber Rain Loop"
+    assert wallpaper_type(proj) == .Video
+    assert proj.general.properties.len() == 1u64
+    let preview = proj.preview
+    match preview {
+        .Some(p) => assert p == "preview.jpg",
+        .None => assert false,
+    }
+    let resolved = project_resolve_entry_path(proj, "C:/wallpapers/123")?
+    assert resolved == "C:/wallpapers/123/rain_4k.mp4"
+}
+
+test "rejects directory traversal in project entry file" {
+    let raw = r#"{ "title": "Bad", "type": "video", "file": "../../evil.mp4" }"#
+    let proj = parse_project(raw)?
+    assert project_resolve_entry_path(proj, "C:/wallpapers/123") is .Err(_)
+
+    let raw2 = r#"{ "title": "Bad", "type": "video", "file": "sub/../../evil.mp4" }"#
+    let proj2 = parse_project(raw2)?
+    assert project_resolve_entry_path(proj2, "C:/wallpapers/123") is .Err(_)
+
+    let raw3 = r#"{ "title": "Bad", "type": "video", "file": "" }"#
+    let proj3 = parse_project(raw3)?
+    assert project_resolve_entry_path(proj3, "C:/wallpapers/123") is .Err(_)
+}
+
+test "rejects unsafe project entry paths on every segment" {
+    let invalid: [str] = [
+        "/abs/scene.json",
+        "\\abs\\scene.json",
+        "//server/share/scene.json",
+        "\\\\server\\share\\scene.json",
+        "C:scene.json",
+        "C:/scene.json",
+        "dir/a:b.json",
+        "a:b",
+        "dir/../scene.json",
+        "..",
+        "CON",
+        "con.txt",
+        "dir/prn.json",
+        "aux",
+        "NUL",
+        "com1",
+        "COM9.txt",
+        "LPT1",
+        "lpt9.json",
+        "conin$",
+        "CONOUT$.log",
+        "foo.",
+        "dir/file.",
+        "dir/file ",
+        "dir/foo. /scene.json",
+        "dir /scene.json",
+    ]
+    for path in invalid {
+        let proj = WallpaperProject { file: path.clone() }
+        assert project_resolve_entry_path(proj, "C:/wallpapers/123") is .Err(.InvalidEntryPath)
+    }
+    let nul_path = std.text.from_utf8_slice([97u8, 0u8, 98u8])?
+    let nul_proj = WallpaperProject { file: nul_path }
+    assert project_resolve_entry_path(nul_proj, "C:/wallpapers/123") is .Err(.InvalidEntryPath)
+    let ctrl_path = std.text.from_utf8_slice([97u8, 1u8, 98u8])?
+    let ctrl_proj = WallpaperProject { file: ctrl_path }
+    assert project_resolve_entry_path(ctrl_proj, "C:/wallpapers/123") is .Err(.InvalidEntryPath)
+
+    let ok_paths: [str] = [
+        "scene.json",
+        "sub/./scene.json",
+        "materials/Mixed Case.json",
+        "CONFIG.json",
+        "com10.txt",
+        "a..b.json",
+    ]
+    for path in ok_paths {
+        let proj = WallpaperProject { file: path.clone() }
+        assert project_resolve_entry_path(proj, "C:/wallpapers/123") is .Ok(_)
+    }
+}
+
+test "preview and other project-relative paths use the same strict rules" {
+    assert project_resolve_relative("preview.jpg", "C:/wallpapers/123")? == "C:/wallpapers/123/preview.jpg"
+    assert project_resolve_relative("sub\\preview.png", "C:/wallpapers/123/")? == "C:/wallpapers/123/sub/preview.png"
+    assert project_clean_relative("./a/./b.gif")? == "a/b.gif"
+    assert project_resolve_relative("../evil.jpg", "C:/wallpapers/123") is .Err(.InvalidEntryPath)
+    assert project_resolve_relative("/abs.jpg", "C:/wallpapers/123") is .Err(.InvalidEntryPath)
+    assert project_resolve_relative("", "C:/wallpapers/123") is .Err(.InvalidEntryPath)
+    assert project_clean_relative("C:/abs.jpg") is .Err(.InvalidEntryPath)
+}
+
+test "infers wallpaper type from file extension when type is omitted" {
+    let raw = r#"{ "title": "Techno", "file": "techno.json" }"#
+    let proj = parse_project(raw)?
+    assert wallpaper_type(proj) == .Scene
+}
+
+test "null project general block is treated as empty" {
+    let raw = r#"{"file":"a.mp4","general":null,"title":"Old video","type":"video"}"#
+    let proj = parse_project(raw)?
+    assert proj.title == "Old video"
+    assert proj.general.properties.len() == 0u64
+}
+
+test "parses workshop preset dependency and property overrides" {
+    let raw = r#"{
+        "title": "blue ness",
+        "dependency": "2156479578",
+        "preset": {
+            "background_color": "0 0.02 0.04",
+            "speed": 2.5,
+            "Texte": null
+        }
+    }"#
+    let proj = parse_project(raw)?
+    assert wallpaper_type(proj) == .Preset
+    match preset_target(proj) {
+        .Some(t) => assert t == "2156479578",
+        .None => assert false,
+    }
+    assert proj.preset_overrides.len() == 2u64
+    match preset_override_text(proj, "background_color") {
+        .Some(v) => assert v == "0 0.02 0.04",
+        .None => assert false,
+    }
+}
+
+priv fn inspect_project_bytes(bytes: Vec<u8>) {
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => return
+    }
+    match parse_project(text) {
+        .Ok(proj) => {
+            let _ = wallpaper_type(proj)
+            let _ = preset_target(proj)
+            let _ = preset_override_text(proj, "x")
+            let _ = project_resolve_entry_path(proj, "C:/wallpapers/123")
+            for named in proj.general.properties {
+                let _ = named.property.order
+                let _ = named.property.min
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+test "arbitrary project json never traps" (seed: u64, mut t: std.Tape) {
+    let arbitrary: Vec<u8> = t.bytes(256u64)
+    assert arbitrary.len() <= 256u64
+    inspect_project_bytes(arbitrary)
+    let seed_json = r#"{ "title": "x", "type": "scene", "file": "scene.json", "general": { "properties": { "a": { "order": 1, "value": "1 2 3" } } } }"#
+    let seed_bytes = std.bytes.of_str(seed_json)
+    let seed_len = seed_bytes.len()
+    let mutated = mutate_bytes(seed_bytes, mut t)
+    assert mutated.len() <= seed_len
+    inspect_project_bytes(mutated)
+}
+
+test "project jsonc bom and type drift parse leniently" {
+    let bom = test_bom()
+    let raw = "${bom}{\n  /* trailing comma + type drift */\n  \"title\": \"Test\",\n  \"type\": \"Scene\",\n  \"tags\": null,\n  \"general\": {\n    \"supportsaudioprocessing\": 1,\n    \"properties\": {\n      \"speed\": { \"order\": \"10\", \"text\": null, \"type\": \"slider\", \"min\": \"0.1\", \"max\": 5, \"options\": null, },\n    },\n  },\n}"
+    let proj = parse_project(raw)?
+    assert proj.general.supportsaudioprocessing
+    assert proj.general.properties.len() == 1u64
+    let prop = proj.general.properties[0]
+    assert prop.name == "speed"
+    assert prop.property.order == 10i32
+    match prop.property.min {
+        .Some(v) => assert v > 0.09f64 && v < 0.11f64,
+        .None => assert false,
+    }
+    match prop.property.max {
+        .Some(v) => assert v == 5.0f64,
+        .None => assert false,
+    }
+}

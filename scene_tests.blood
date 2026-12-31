@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/scene/src/scene.rs and flex.rs tests, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+test "parses scene json with dynamic bindings and surfaces unknown fields" {
+    let json = r#"{
+        "camera": { "center": "960 540 0", "eye": "960 540 100", "up": "0 1 0", "paths": ["scripts/camera_00.json"] },
+        "general": {
+            "clearcolor": "0 0 0",
+            "bloom": true,
+            "orthogonalprojection": { "width": 1920, "height": 1080 },
+            "future_experimental_flag": 42
+        },
+        "objects": [
+            {
+                "id": 1,
+                "name": "Background",
+                "image": "models/bg.json",
+                "origin": "960 540 0",
+                "alpha": { "user": "bg_opacity", "value": 0.9 },
+                "visible": { "script": "export function update(v) { return v; }", "value": true },
+                "config": { "passthrough": true },
+                "instance": { "textures": ["a.tex"] },
+                "effects": [
+                    {
+                        "file": "effects/waterwaves/effect.json",
+                        "name": "Water Waves",
+                        "visible": true,
+                        "passes": [
+                            {
+                                "combos": { "MASK": 1 },
+                                "constantshadervalues": { "speed": 2.5 },
+                                "textures": [null, "masks/water_mask.tex"]
+                            }
+                        ]
+                    }
+                ],
+                "unmodeled_layer_key": "hello"
+            }
+        ]
+    }"#
+    let doc = parse_scene(json)?
+    assert doc.objects.len() == 1u64
+    let obj = doc.objects[0]
+    assert obj.kind() == .ImageOrModel
+    match obj.alpha {
+        .Some(alpha) => {
+            match dynamic_user_binding(alpha) {
+                .Some(binding) => assert binding == "bg_opacity",
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    match obj.origin {
+        .Some(origin) => match dynamic_vec3_value(origin) {
+            .Some(v) => assert v[0] == 960.0f32 && v[1] == 540.0f32 && v[2] == 0.0f32,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    assert obj.script_binding_count() == 1u64
+    assert doc.objects[0].effects.len() == 1u64
+    let fx = doc.objects[0].effects[0]
+    assert fx.file == "effects/waterwaves/effect.json"
+    match fx.name {
+        .Some(n) => assert n == "Water Waves",
+        .None => assert false,
+    }
+    assert fx.passes.len() == 1u64
+    assert fx.passes[0].textures.len() == 2u64
+    match fx.passes[0].textures[1] {
+        .Some(t) => assert t == "masks/water_mask.tex",
+        .None => assert false,
+    }
+    match doc.camera.center {
+        .Some(c) => match parse_vec3_str(c) {
+            .Some(v) => assert v[0] == 960.0f32 && v[1] == 540.0f32 && v[2] == 0.0f32,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let unknowns = doc.collect_all_unknown_fields()
+    let has_general = false
+    let has_object = false
+    let has_bloom = false
+    let has_paths = false
+    let has_instance = false
+    for u in unknowns {
+        if u == "general.future_experimental_flag" {
+            has_general = true
+        }
+        if u == "objects[0].unmodeled_layer_key" {
+            has_object = true
+        }
+        if u == "general.bloom" {
+            has_bloom = true
+        }
+        if u == "camera.paths" {
+            has_paths = true
+        }
+        if u == "objects[0].instance" {
+            has_instance = true
+        }
+    }
+    assert has_general
+    assert has_object
+    assert has_bloom
+    assert has_paths
+    assert has_instance
+}
+
+test "resolves conditional user property bindings accurately" {
+    let json = r#"{
+        "objects": [
+            {
+                "id": 1,
+                "name": "Original",
+                "image": "models/orig.json",
+                "visible": { "user": { "name": "background", "condition": "1" }, "value": true }
+            },
+            {
+                "id": 2,
+                "name": "Improved",
+                "image": "models/imp.json",
+                "visible": { "user": { "name": "background", "condition": "2" }, "value": false }
+            }
+        ]
+    }"#
+    let doc = parse_scene(json)?
+    let props: [UserProp] = [
+        UserProp { name: "background", comparable: "1" },
+    ]
+    let objs = doc.objects
+    match objs[0].visible {
+        .Some(visible) => assert dynamic_resolve_bool(visible, props) == .Some(true),
+        .None => assert false,
+    }
+    match objs[1].visible {
+        .Some(visible) => assert dynamic_resolve_bool(visible, props) == .Some(false),
+        .None => assert false,
+    }
+    let props2: [UserProp] = [
+        UserProp { name: "background", comparable: "2" },
+    ]
+    match objs[0].visible {
+        .Some(visible) => assert dynamic_resolve_bool(visible, props2) == .Some(false),
+        .None => assert false,
+    }
+    match objs[1].visible {
+        .Some(visible) => assert dynamic_resolve_bool(visible, props2) == .Some(true),
+        .None => assert false,
+    }
+}
+
+test "classifies camera relative sprite object" {
+    let json = r#"{
+        "objects": [
+            {
+                "id": 9,
+                "name": "sun",
+                "camerarelative": true,
+                "origin": "-1 0 1",
+                "scale": "1 1 1",
+                "sprite": "materials/sprites/sunsprite.json"
+            }
+        ]
+    }"#
+    let doc = parse_scene(json)?
+    let obj = doc.objects[0]
+    assert obj.kind() == .ImageOrModel
+    match obj.sprite {
+        .Some(s) => assert s == "materials/sprites/sunsprite.json",
+        .None => assert false,
+    }
+    assert obj.camerarelative == .Some(true)
+    match obj.origin {
+        .Some(o) => match dynamic_vec3_value(o) {
+            .Some(v) => assert v[0] == -1.0f32 && v[1] == 0.0f32 && v[2] == 1.0f32,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "parses text padding as scalar or vec2 string" {
+    let json = r#"{
+        "objects": [
+            {
+                "id": 1,
+                "name": "clock_vec2_padding",
+                "text": "12:00",
+                "padding": "32.00000 16.00000"
+            },
+            {
+                "id": 2,
+                "name": "clock_num_padding",
+                "text": "12:00",
+                "padding": 24
+            }
+        ]
+    }"#
+    let doc = parse_scene(json)?
+    assert scene_object_padding_px(doc.objects[0]) == 32.0f32
+    assert scene_object_padding_px(doc.objects[1]) == 24.0f32
+    assert doc.objects[0].kind() == .Text
+}
+
+test "parses parent and puppet attachment fields" {
+    let json = r#"{
+        "objects": [
+            {
+                "id": 22,
+                "name": "body",
+                "image": "models/body.json"
+            },
+            {
+                "id": 114,
+                "parent": 22,
+                "attachment": "head",
+                "name": "hair",
+                "image": "models/hair.json"
+            }
+        ]
+    }"#
+    let doc = parse_scene(json)?
+    assert doc.objects[0].parent is .None
+    assert doc.objects[0].attachment is .None
+    assert doc.objects[1].parent == .Some(22u64)
+    match doc.objects[1].attachment {
+        .Some(a) => assert a == "head",
+        .None => assert false,
+    }
+}
+
+test "isolates malformed scene objects and handles jsonc with bom" {
+    let bom = test_bom()
+    let raw_scene = "${bom}{\n  // Workshop comment\n  \"general\": { \"orthogonalprojection\": { \"width\": \"1920\", \"height\": 1080.0, }, },\n  \"objects\": [\n    { \"id\": 1, \"name\": \"Valid\", \"image\": \"models/bg.json\", },\n    \"completely_alien_future_node\",\n  ],\n}"
+    let doc = parse_scene(raw_scene)?
+    assert doc.objects.len() == 1u64
+    assert doc.dropped_objects == 1u64
+    assert doc.objects[0].name == "Valid"
+    assert doc.objects[0].kind() == .ImageOrModel
+    match doc.general.orthogonalprojection {
+        .Some(ortho) => {
+            assert ortho.width == 1920u32
+            assert ortho.height == 1080u32
+        },
+        .None => assert false,
+    }
+}
+
+priv fn inspect_scene_bytes(bytes: Vec<u8>) {
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => return
+    }
+    match parse_scene(text) {
+        .Ok(doc) => {
+            let _ = doc.collect_all_unknown_fields()
+            let props: [UserProp] = []
+            for i in 0..doc.objects.len() {
+                let obj = doc.objects[i]
+                let _ = obj.kind()
+                let _ = scene_object_padding_px(obj)
+                let _ = obj.script_binding_count()
+                if obj.visible is .Some(d) {
+                    let _ = dynamic_resolve_bool(d, props)
+                    let _ = dynamic_resolve_f32(d, props)
+                }
+                if obj.origin is .Some(d) {
+                    let _ = dynamic_vec3_value(d)
+                    let _ = dynamic_user_binding(d)
+                    let _ = d.has_script
+                }
+                for fi in 0..obj.effects.len() {
+                    let fx = obj.effects[fi]
+                    let _ = fx.visible is .Some(_)
+                    for pi in 0..fx.passes.len() {
+                        let _ = fx.passes[pi].textures.len()
+                    }
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+test "arbitrary scene json never traps" (seed: u64, mut t: std.Tape) {
+    let arbitrary: Vec<u8> = t.bytes(256u64)
+    assert arbitrary.len() <= 256u64
+    inspect_scene_bytes(arbitrary)
+    let seed_json = r#"{ "camera": { "center": "1 2 3", "eye": "0 0 1", "up": "0 1 0" }, "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [ { "id": 1, "name": "bg", "image": "models/a.json", "origin": "1 2 3", "alpha": { "user": "p", "value": 0.5 }, "visible": { "script": "x", "value": true }, "effects": [ { "file": "effects/a/effect.json", "passes": [ { "combos": { "A": 1 }, "textures": [null, "a.tex"] } ] } ] } ] }"#
+    let seed_bytes = std.bytes.of_str(seed_json)
+    let seed_len = seed_bytes.len()
+    let mutated = mutate_bytes(seed_bytes, mut t)
+    assert mutated.len() <= seed_len
+    inspect_scene_bytes(mutated)
+}
+
+test "detects scripts inside particle instance overrides" {
+    let json = r#"{
+        "objects": [
+            {
+                "id": 1,
+                "particle": "particles/rain.json",
+                "instanceoverride": {
+                    "alpha": 0.7,
+                    "rate": { "script": "export function update() { return 1; }", "value": 1 }
+                }
+            }
+        ]
+    }"#
+    let doc = parse_scene(json)?
+    assert doc.objects[0].kind() == .Particle
+    assert doc.objects[0].script_any()
+    assert doc.objects[0].instanceoverride.len() == 2u64
+}
+
+test "counts dropped objects when an object fails validation" {
+    let json = "{\"objects\":[{\"id\":1},{\"id\":2,\"instanceoverride\":{"
+    for i in 0..4097u64 {
+        if i > 0u64 {
+            json.push(",")
+        }
+        json.push("\"k")
+        std.text.push_u64(mut json, i)
+        json.push("\":1")
+    }
+    json.push("}}]}")
+    let doc = parse_scene(json)?
+    assert doc.objects.len() == 1u64
+    assert doc.objects[0].id == .Some(1u64)
+    assert doc.dropped_objects == 1u64
+}
+
+test "parses object kinds from their primary payload" {
+    let json = r#"{
+        "objects": [
+            { "id": 1, "particle": "particles/rain.json" },
+            { "id": 2, "sound": "sounds/rain.mp3" },
+            { "id": 3, "text": "hello" },
+            { "id": 4, "light": "point" },
+            { "id": 5, "camera": "default" },
+            { "id": 6, "model": "models/mesh.mdl" },
+            { "id": 7, "solid": true, "color": "1 0 0" },
+            { "id": 8, "name": "empty" }
+        ]
+    }"#
+    let doc = parse_scene(json)?
+    assert doc.objects[0].kind() == .Particle
+    assert doc.objects[1].kind() == .Sound
+    assert doc.objects[2].kind() == .Text
+    assert doc.objects[3].kind() == .Light
+    assert doc.objects[4].kind() == .Camera
+    assert doc.objects[5].kind() == .Model3D
+    assert doc.objects[6].kind() == .ImageOrModel
+    assert doc.objects[7].kind() == .Other
+}

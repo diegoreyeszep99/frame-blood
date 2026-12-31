@@ -29,6 +29,29 @@ test "round trips synthetic PKGV0002 archive" {
     }
 }
 
+test "entry lookup from a prefix finds spans and bounds the table" {
+    let files: [(str, [u8])] = [
+        ("materials\\bg.tex", b"TEXV0005\0dummy"),
+        ("scene.json", b"{\"objects\":[]}"),
+    ]
+    let pkg_bytes = build_synthetic_pkg("PKGV0002", files)
+    let len = pkg_bytes.len()
+    let all = pkg_bytes.view_of()
+    let span = pkg_find_entry_in_prefix(all, len, "scene.json")?
+    assert span.length == 14u64
+    assert std.bytes.eq(all[span.offset .. span.offset + span.length], b"{\"objects\":[]}")
+    let bg = pkg_find_entry_in_prefix(all, len, "materials/bg.tex")?
+    assert bg.length == 14u64
+    // Case-insensitive match, a shorter prefix still covers the table, a cut table fails.
+    assert pkg_find_entry_in_prefix(all, len, "SCENE.JSON") is .Ok(_)
+    assert pkg_find_entry_in_prefix(all[0..66u64], len, "scene.json") is .Ok(_)
+    assert pkg_find_entry_in_prefix(all[0..8u64], len, "scene.json") is .Err(.Eof)
+    assert pkg_find_entry_in_prefix(all, len, "../escape.txt") is .Err(.UnsafeEntryPath)
+    assert pkg_find_entry_in_prefix(all, len, "missing.json") is .Err(.OutOfBounds)
+    // A span past the real file length is rejected.
+    assert pkg_find_entry_in_prefix(all, 10u64, "scene.json") is .Err(.OutOfBounds)
+}
+
 test "rejects unsupported pkg versions and path traversal" {
     let empty: [(str, [u8])] = []
     assert pkg_result(build_synthetic_pkg("NOTAPKG!", empty)) is .Err(.UnsupportedPkgVersion)
@@ -198,6 +221,17 @@ test "malformed pkg input fails with typed errors and never traps" {
     assert pkg_result(bad_utf8.into_vec()) is .Err(.InvalidUtf8)
 }
 
+test "parse_pkg still accepts legacy lenient entry names" {
+    let files: [(str, [u8])] = [
+        ("dir/a:b.txt", b"x"),
+        ("CON", b"x"),
+        ("trail. ", b"x"),
+        ("space /file.txt", b"x"),
+    ]
+    let archive = pkg_result(build_synthetic_pkg("PKGV0002", files))?
+    assert archive.entries.len() == 4u64
+}
+
 test "every prefix of a valid pkg is rejected cleanly" {
     let files: [(str, [u8])] = [
         ("scene.json", b"{}"),
@@ -208,4 +242,9 @@ test "every prefix of a valid pkg is rejected cleanly" {
         let prefix = full.view_of()[0..cut].to_vec()
         assert pkg_result(prefix) is .Err(_)
     }
+}
+
+test "device name with a space before the extension is not a safe segment" {
+    assert !safe_path_segment("con .txt")
+    assert safe_path_segment("console.txt")
 }

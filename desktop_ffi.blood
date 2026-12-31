@@ -6,10 +6,16 @@ namespace frame_blood
 extern service Desktop {
     fn run_image(pixels: [u8], w: u32, h: u32, monitor_kind: u32, monitor_index: u32, mut err: [u8]) -> i32 = "fb_run_image"
     fn run_video(path: [u8], volume: u32, sound: u32, gif: u32, pause: u32, monitor_kind: u32, monitor_index: u32, mut err: [u8]) -> i32 = "fb_run_video"
+    fn scene_store_plan(plan: [u8]) -> i32 = "fb_scene_store_plan"
+    fn run_scene(pause: u32, monitor_kind: u32, monitor_index: u32, mut err: [u8]) -> i32 = "fb_run_scene"
+    fn scene_steam_root(mut out: [u8]) -> i32 = "fb_scene_steam_root"
+    fn scene_render_offscreen(plan: [u8], time_bits: u32, step_fps: u32, mut pixels: [u8], mut err: [u8]) -> i32 = "fb_scene_render_offscreen"
+    fn scene_test_trim_measure(mut report: [u8]) -> i32 = "fb_scene_test_trim_measure"
     fn set_manager(hwnd: u64) -> i32 = "fb_set_manager"
     fn test_composition(pixels: [u8], w: u32, h: u32, mut err: [u8]) -> i32 = "fb_test_composition"
     fn test_video(path: [u8], run_ms: u32, mut report: [u8], mut err: [u8]) -> i32 = "fb_test_video"
     fn test_missing_dll(mut err: [u8]) -> i32 = "fb_test_missing_dll"
+    fn test_mf_dlls_missing(on: i32) = "fb_mf_test_dlls_missing"
     fn test_pause(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_pause"
     fn test_mf(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_mf"
     fn test_mf_file(path: [u8], gif: u32, mut report: [u8], mut err: [u8]) -> i32 = "fb_test_mf_file"
@@ -20,6 +26,7 @@ extern service Desktop {
     fn test_callbacks(mut report: [u8], mut err: [u8]) -> i32 = "fb_test_callbacks"
     fn test_two_mpv_sound(path: [u8], mut report: [u8], mut err: [u8]) -> i32 = "fb_test_two_mpv_sound"
     fn test_crash_report(mut report: [u8], mut err: [u8]) -> i32 = "fb_test_crash_report"
+    fn test_scene_plan_lifetime(dir: [u8]) -> i32 = "fb_scene_test_plan_lifetime"
 }
 
 @c_fn("frame_blood_select_target")
@@ -262,8 +269,9 @@ fn video_backend_cb(
     libmpv_available: u64,
     mf_failed: u64,
 ) -> i32 {
+    let _ = sound
     let kind = if gif != 0 { MediaKind.Gif } else { MediaKind.Video }
-    match choose_backend(kind, sound != 0, libmpv_available != 0, mf_failed != 0) {
+    match choose_backend(kind, libmpv_available != 0, mf_failed != 0) {
         .MediaFoundation => 1,
         .LibMpv => 2,
         .Unsupported => 0,

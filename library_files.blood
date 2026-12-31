@@ -6,13 +6,27 @@ namespace frame_blood
 
 extern service LibraryHost {
     fn thumbnail(path: [u8], w: u32, h: u32, mut pixels: [u8], mut err: [u8]) -> i32 = "fb_thumb_frame"
+    fn thumbnail_cli(w: u32, h: u32, source: [u8], out: [u8]) -> i32 = "fb_thumb_cli"
+    fn test_thumb_cache(dir: [u8]) -> i32 = "fb_thumb_test_cache"
+    fn test_thumb_limit(limit: u64) -> i32 = "fb_thumb_test_limit"
+    fn test_thumb_child_mode(mode: [u8]) -> i32 = "fb_thumb_test_child_mode"
+    fn test_thumb_reset() = "fb_thumb_test_reset"
+    fn test_thumb_child_count() -> u32 = "fb_thumb_test_child_count"
+    fn test_thumb_last_child_alive() -> i32 = "fb_thumb_test_last_child_alive"
+    fn test_thumb_entry(source: [u8], w: u32, h: u32, mut out: [u8]) -> i64 = "fb_thumb_test_entry"
+    fn test_thumb_localappdata(value: [u8]) -> i32 = "fb_thumb_test_localappdata"
+    fn test_thumb_touch(path: [u8], ticks: u64) -> i32 = "fb_thumb_test_touch"
+    fn test_thumb_quote(arg: [u8], mut out: [u8]) -> i64 = "fb_thumb_test_quote"
     fn pick_start(filter_name: [u8], filter_pattern: [u8], mut err: [u8]) -> i32 = "fb_pick_start"
+    fn pick_folder_start(mut err: [u8]) -> i32 = "fb_pick_folder_start"
+    fn steam_root(mut out: [u8]) -> i32 = "fb_scene_steam_root"
     fn pick_status() -> i32 = "fb_pick_status"
     fn pick_finish(mut out_count: u32, mut out_bytes: u64, mut err: [u8]) -> u64 = "fb_pick_finish"
     fn pick_cancel() = "fb_pick_cancel"
     fn pick_copy(handle: u64, mut out: [u8]) -> i32 = "fb_pick_copy"
     fn free_result(handle: u64) = "fb_library_free"
     fn process_stats(mut handles: u32, mut private_kb: u64) -> i32 = "fb_library_process_stats"
+    fn test_peak_working_set_kb() -> u64 = "fb_test_process_peak_working_set_kb"
     fn focus_existing() -> i32 = "fb_library_focus_existing"
     fn picker_owner() -> u64 = "fb_library_picker_owner"
     fn test_library_window_visible() -> u64 = "fb_test_library_window_visible"
@@ -25,6 +39,7 @@ extern service LibraryHost {
     fn test_library_mutex_name(name: [u8]) -> i32 = "fb_test_library_mutex_name"
     fn thumb_worker_start() -> i32 = "fb_thumb_worker_start"
     fn thumb_worker_submit(id: u64, path: [u8], w: u32, h: u32) -> i32 = "fb_thumb_worker_submit"
+    fn thumb_worker_submit_picture(id: u64, path: [u8], w: u32, h: u32) -> i32 = "fb_thumb_worker_submit_picture"
     fn thumb_worker_validate_submit(id: u64, path: [u8]) -> i32 = "fb_thumb_worker_validate_submit"
     fn thumb_worker_poll(mut id: u64, mut w: u32, mut h: u32, mut ok: i32) -> i32 = "fb_thumb_worker_poll"
     fn thumb_worker_copy(mut pixels: [u8]) -> i32 = "fb_thumb_worker_copy"
@@ -48,9 +63,9 @@ pub enum AddedFileKind {
     Video
 }
 
-pub const PICK_FILTER_NAME: str = "Videos, GIFs and pictures"
+pub const PICK_FILTER_NAME: str = "Videos, GIFs, pictures and Wallpaper Engine projects"
 pub const PICK_FILTER_PATTERN: str =
-    "*.mp4;*.webm;*.mkv;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.qoi;*.ppm"
+    "*.mp4;*.webm;*.mkv;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.qoi;*.ppm;project.json"
 
 priv fn c_error_text(buf: [u8]) -> str {
     let n: u64 = 0
@@ -107,6 +122,7 @@ priv fn validate_added_meta(path: str) -> Result<Option<AddedFileKind>, str> nee
                 .Ok(.Gif) => return .Ok(.Some(.Gif)),
                 .Ok(.Video) => return .Ok(.Some(.Video)),
                 .Ok(.Picture) => return .Ok(.Some(.Picture)),
+                .Ok(.Scene) => {},
                 .Err(.Missing) => return .Err("file not found"),
                 .Err(.NotRegular) => return .Err("not a regular file"),
                 .Err(_) => {},
@@ -263,6 +279,25 @@ pub fn pick_start() -> Result<(), str> needs { LibraryHost } {
     .Ok(())
 }
 
+/// Starts the single-folder picker for adding one Wallpaper Engine project folder.
+pub fn pick_folder_start() -> Result<(), str> needs { LibraryHost } {
+    let err_buf: Vec<u8> = std.Vec.filled(512, 0)
+    let rc = LibraryHost.pick_folder_start(mut err_buf.view_of_mut())
+    if rc == 0 {
+        return .Err(picker_failed(err_buf.view_of()))
+    }
+    .Ok(())
+}
+
+/// Steam install root from the Windows registry, or "" when Steam is not installed.
+pub fn library_steam_root() -> str needs { LibraryHost } {
+    let buf: Vec<u8> = std.Vec.filled(1024u64, 0u8)
+    if LibraryHost.steam_root(mut buf.view_of_mut()) == 0 {
+        return ""
+    }
+    c_error_text(buf.view_of())
+}
+
 pub fn pick_status() -> PickerStatus needs { LibraryHost } {
     match LibraryHost.pick_status() {
         1 => .Pending,
@@ -306,10 +341,58 @@ pub fn pick_finish() -> Result<Vec<str>, str> needs { LibraryHost } {
 pub fn pick_cancel() needs { LibraryHost } {
     LibraryHost.pick_cancel()
 }
-/// Decodes one early frame of a video, cover-cropped and resized to `w x h`,
-/// as straight RGBA pixels. Synchronous and blocking, so it may be called off
-/// the UI thread. The host tries CoInitializeEx(MTA) and MFStartup for the
-/// call and releases both before returning; an existing apartment is reused.
+pub struct ThumbnailRequest {
+    pub w: u32
+    pub h: u32
+    pub source: str
+    pub out: str
+}
+
+priv fn parse_thumb_dim(raw: str) -> Option<u32> {
+    if raw.is_empty() || raw.byte(0) < '0' || raw.byte(0) > '9' {
+        return .None
+    }
+    let value = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if value > MAX_DIMENSION.to_u64() {
+        return .None
+    }
+    .Some(value.to_u32())
+}
+
+pub fn parse_thumbnail_args(args: [str]) -> Result<ThumbnailRequest, str> {
+    if args.len() != 5 || args[0] != "thumbnail" {
+        return .Err("usage: frame-blood thumbnail <w> <h> <source> <out>")
+    }
+    let w = match parse_thumb_dim(args[1]) {
+        .Some(v) => v,
+        .None => return .Err("invalid thumbnail size"),
+    }
+    let h = match parse_thumb_dim(args[2]) {
+        .Some(v) => v,
+        .None => return .Err("invalid thumbnail size"),
+    }
+    if !dimensions_ok(w, h) {
+        return .Err("invalid thumbnail size")
+    }
+    if args[3].is_empty() || args[4].is_empty() {
+        return .Err("missing thumbnail path")
+    }
+    .Ok(ThumbnailRequest { w, h, source: args[3].clone(), out: args[4].clone() })
+}
+
+pub fn run_thumbnail(req: ThumbnailRequest) -> u8 needs { LibraryHost } {
+    let src = std.bytes.of_str(req.source)
+    let out = std.bytes.of_str(req.out)
+    let rc = LibraryHost.thumbnail_cli(req.w, req.h, src.view_of(), out.view_of())
+    if rc == 0 { 0 } else { 1 }
+}
+
+/// Makes one early frame thumbnail of a video, cover-cropped and resized to
+/// `w x h`, as straight RGBA pixels. Synchronous and blocking; video decoding
+/// runs in the internal thumbnail child process and its disk cache.
 priv fn video_thumbnail(path: str, w: u32, h: u32) -> Result<image.Image, str> needs { LibraryHost } {
     if !dimensions_ok(w, h) {
         return .Err("invalid thumbnail size")

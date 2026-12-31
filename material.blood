@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/scene/src/material.rs, v3.5.0 commit 01f5067.
+// Only the fields needed to list the shaders a scene uses are modeled.
+
+namespace frame_blood
+
+pub struct ModelDefinition {
+    pub material: Option<str> = .None
+    pub puppet: Option<str> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub fullscreen: Option<bool> = .None
+    pub passthrough: Option<bool> = .None
+}
+
+pub struct MaterialPass {
+    pub blending: Option<str> = .None
+    pub alphawriting: Option<str> = .None
+    pub cullmode: Option<str> = .None
+    pub depthtest: Option<str> = .None
+    pub depthwrite: Option<str> = .None
+    pub shader: Option<str> = .None
+    pub textures: Vec<Option<str>> = []
+    pub combos: Vec<NamedDynamic> = []
+    pub constantshadervalues: Vec<NamedDynamic> = []
+    pub has_usertextures: bool = false
+}
+
+pub struct MaterialDefinition {
+    pub passes: Vec<MaterialPass> = []
+}
+
+pub struct EffectBind {
+    pub name: str = ""
+    pub index: u32 = 0u32
+}
+
+pub struct EffectPassSpec {
+    pub material: Option<str> = .None
+    pub target: Option<str> = .None
+    pub bind: Vec<EffectBind> = []
+    pub command: Option<str> = .None
+    pub source: Option<str> = .None
+    pub combos: Vec<NamedDynamic> = []
+    pub constantshadervalues: Vec<NamedDynamic> = []
+}
+
+pub struct EffectFbo {
+    pub name: str = ""
+    pub scale: f64 = 1.0f64
+    pub format: str = ""
+    pub unique: bool = false
+}
+
+pub struct EffectDefinition {
+    pub version: Option<u32> = .None
+    pub name: Option<str> = .None
+    pub passes: Vec<EffectPassSpec> = []
+    pub fbos: Vec<EffectFbo> = []
+}
+
+pub struct ParticleDefinition {
+    pub material: Option<str> = .None
+}
+
+priv fn parse_root(text: str) -> Result<std.json.Doc, SceneError> {
+    let doc = parse_json_object(text) catch {
+        JsonRootError.TooLarge => return .Err(.TooLarge),
+        JsonRootError.BadJson => return .Err(.BadJson),
+    }
+    .Ok(doc)
+}
+
+pub fn parse_model(text: str) -> Result<ModelDefinition, SceneError> {
+    let doc = parse_root(text)?
+    let root = doc.root()
+    .Ok(ModelDefinition {
+        material: json_opt_string_field(root, "material")
+        puppet: json_opt_string_field(root, "puppet")
+        width: json_opt_f64_field(root, "width")
+        height: json_opt_f64_field(root, "height")
+        fullscreen: json_opt_bool_field(root, "fullscreen")
+        passthrough: json_opt_bool_field(root, "passthrough")
+    })
+}
+
+priv fn parse_effect_bind(node: std.json.DocNode) -> EffectBind {
+    let idx = json_opt_u32_field(node, "index") ?? 0u32
+    EffectBind {
+        name: json_string_or_default_field(node, "name")
+        index: if idx > 64u32 { 64u32 } else { idx }
+    }
+}
+
+priv fn parse_effect_fbo(node: std.json.DocNode) -> EffectFbo {
+    let scale = match json_opt_f64_field(node, "scale") {
+        .Some(v) => if std.f64.is_finite(v) && v > 0.0f64 { v } else { 1.0f64 },
+        .None => 1.0f64,
+    }
+    EffectFbo {
+        name: json_string_or_default_field(node, "name")
+        scale
+        format: json_string_or_default_field(node, "format")
+        unique: json_opt_bool_field(node, "unique") ?? false
+    }
+}
+
+priv fn parse_material_pass(item: std.json.DocNode) -> Result<MaterialPass, SceneError> {
+    let has_usertex = match item.get("usertextures") {
+        .Some(f) => f.is_array() && f.len() > 0u64,
+        .None => false,
+    }
+    .Ok(MaterialPass {
+        blending: json_opt_string_field(item, "blending")
+        alphawriting: json_opt_string_field(item, "alphawriting")
+        cullmode: json_opt_string_field(item, "cullmode")
+        depthtest: json_opt_string_field(item, "depthtest")
+        depthwrite: json_opt_string_field(item, "depthwrite")
+        shader: json_opt_string_field(item, "shader")
+        textures: json_vec_opt_string_field(item, "textures", JSON_MAX_COLLECTION)
+        combos: parse_named_dynamic_map(item, "combos")?
+        constantshadervalues: parse_named_dynamic_map(item, "constantshadervalues")?
+        has_usertextures: has_usertex
+    })
+}
+
+pub fn parse_material(text: str) -> Result<MaterialDefinition, SceneError> {
+    let doc = parse_root(text)?
+    let root = doc.root()
+    let mat = MaterialDefinition {}
+    let .Some(passes) = root.get("passes") else { return .Ok(mat) }
+    if passes.is_null() {
+        return .Ok(mat)
+    }
+    if !passes.is_array() {
+        return .Ok(mat)
+    }
+    if passes.len() > JSON_MAX_COLLECTION {
+        return .Err(.TooMany)
+    }
+    let it = passes.elems()
+    while it.next(passes) is .Some(item) {
+        if !item.is_object() {
+            continue
+        }
+        match parse_material_pass(item) {
+            .Ok(pass) => mat.passes.push(pass),
+            .Err(err) => return .Err(err),
+        }
+    }
+    .Ok(mat)
+}
+
+pub fn parse_effect(text: str) -> Result<EffectDefinition, SceneError> {
+    let doc = parse_root(text)?
+    let root = doc.root()
+    let eff = EffectDefinition {
+        version: json_opt_u32_field(root, "version")
+        name: json_opt_string_field(root, "name")
+    }
+    match root.get("fbos") {
+        .Some(fb) if fb.is_array() => {
+            if fb.len() > JSON_MAX_COLLECTION {
+                return .Err(.TooMany)
+            }
+            let it = fb.elems()
+            while it.next(fb) is .Some(item) {
+                if !item.is_object() {
+                    continue
+                }
+                eff.fbos.push(parse_effect_fbo(item))
+            }
+        },
+        _ => {},
+    }
+    let .Some(passes) = root.get("passes") else { return .Ok(eff) }
+    if passes.is_null() {
+        return .Ok(eff)
+    }
+    if !passes.is_array() {
+        return .Ok(eff)
+    }
+    if passes.len() > JSON_MAX_COLLECTION {
+        return .Err(.TooMany)
+    }
+    let it = passes.elems()
+    while it.next(passes) is .Some(item) {
+        if !item.is_object() {
+            continue
+        }
+        let binds: Vec<EffectBind> = []
+        match item.get("bind") {
+            .Some(bn) if bn.is_array() => {
+                if bn.len() > JSON_MAX_COLLECTION {
+                    return .Err(.TooMany)
+                }
+                let bit = bn.elems()
+                while bit.next(bn) is .Some(bi) {
+                    if bi.is_object() {
+                        binds.push(parse_effect_bind(bi))
+                    }
+                }
+            },
+            _ => {},
+        }
+        eff.passes.push(EffectPassSpec {
+            material: json_opt_string_field(item, "material")
+            target: json_opt_string_field(item, "target")
+            bind: binds
+            command: json_opt_string_field(item, "command")
+            source: json_opt_string_field(item, "source")
+            combos: parse_named_dynamic_map(item, "combos")?
+            constantshadervalues: parse_named_dynamic_map(item, "constantshadervalues")?
+        })
+    }
+    .Ok(eff)
+}
+
+pub fn parse_particle(text: str) -> Result<ParticleDefinition, SceneError> {
+    let doc = parse_root(text)?
+    let root = doc.root()
+    .Ok(ParticleDefinition {
+        material: json_opt_string_field(root, "material")
+    })
+}

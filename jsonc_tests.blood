@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/scene/src/jsonc.rs tests, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+test "strips bom comments and trailing commas preserving strings" {
+    let bom = std.text.from_utf8_slice([0xEFu8, 0xBBu8, 0xBFu8])?
+    let raw = "${bom}{\n  // line comment\n  \"url\": \"https://example.com/*not_comment*/\",\n  /* block\n     comment */\n  \"arr\": [1, 2, 3, ],\n  \"nested\": { \"a\": \"x, }\", },\n}"
+    let clean = sanitize_jsonc(raw)
+    let parsed = std.json.Value.parse(clean)?
+    let url = parsed.get_view("url")
+    assert url is .Some(_)
+    match url {
+        .Some(v) => {
+            let text = v.as_str()
+            match text {
+                .Some(s) => assert s == "https://example.com/*not_comment*/",
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    let arr = parsed.get_view("arr")
+    match arr {
+        .Some(v) => assert v.len() == 3u64,
+        .None => assert false,
+    }
+    let nested = parsed.get_view("nested")
+    match nested {
+        .Some(obj) => {
+            let a = obj.get_view("a")
+            match a {
+                .Some(v) => match v.as_str() {
+                    .Some(s) => assert s == "x, }",
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}

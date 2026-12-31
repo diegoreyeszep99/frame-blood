@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/scene/src/scene.rs, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+/// Errors returned by the `scene.json` and material/effect plane parsers.
+@derive(Copy, Eq, Show)
+pub enum SceneError {
+    BadJson
+    TooMany
+    TooLarge
+}
+
+@derive(Copy, Eq, Show)
+pub enum SceneObjectKind {
+    ImageOrModel
+    Model3D
+    Particle
+    Sound
+    Text
+    Light
+    Camera
+    Other
+}
+
+pub struct SceneCamera {
+    pub center: Option<str> = .None
+    pub eye: Option<str> = .None
+    pub up: Option<str> = .None
+    pub unknown_fields: Vec<str> = []
+}
+
+pub struct OrthogonalProjection {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub unknown_fields: Vec<str> = []
+}
+
+pub struct SceneGeneral {
+    pub clearcolor: Option<DynamicValue> = .None
+    pub clearenabled: Option<bool> = .None
+    pub fov: Option<f32> = .None
+    pub nearz: Option<f32> = .None
+    pub farz: Option<f32> = .None
+    pub orthogonalprojection: Option<OrthogonalProjection> = .None
+    pub unknown_fields: Vec<str> = []
+}
+
+pub struct NamedDynamic {
+    pub name: str = ""
+    pub value: DynamicValue = DynamicValue {}
+}
+
+pub struct EffectPassOverride {
+    pub id: Option<u64> = .None
+    pub combos: Vec<NamedDynamic> = []
+    pub constantshadervalues: Vec<NamedDynamic> = []
+    pub textures: Vec<Option<str>> = []
+    pub unknown_fields: Vec<str> = []
+}
+
+pub struct SceneEffect {
+    pub file: str = ""
+    pub id: Option<u64> = .None
+    pub name: Option<str> = .None
+    pub visible: Option<DynamicValue> = .None
+    pub passes: Vec<EffectPassOverride> = []
+    pub unknown_fields: Vec<str> = []
+}
+
+pub struct SceneObject {
+    pub id: Option<u64> = .None
+    pub name: str = ""
+    pub parent: Option<u64> = .None
+    pub attachment: Option<str> = .None
+    pub image: Option<str> = .None
+    pub model: Option<str> = .None
+    pub camera: Option<str> = .None
+    pub fov: Option<f32> = .None
+    pub zoom: Option<DynamicValue> = .None
+    pub path: Option<str> = .None
+    pub queuemode: Option<str> = .None
+    pub reflected: Option<bool> = .None
+    pub particle: Option<str> = .None
+    pub sound: Vec<str> = []
+    pub text: Option<DynamicValue> = .None
+    pub light: Option<str> = .None
+    pub origin: Option<DynamicValue> = .None
+    pub scale: Option<DynamicValue> = .None
+    pub angles: Option<DynamicValue> = .None
+    pub size: Option<str> = .None
+    pub parallax_depth: Option<DynamicValue> = .None
+    pub parallax_depth_camel: Option<DynamicValue> = .None
+    pub alignment: Option<str> = .None
+    pub visible: Option<DynamicValue> = .None
+    pub alpha: Option<DynamicValue> = .None
+    pub color: Option<DynamicValue> = .None
+    pub brightness: Option<DynamicValue> = .None
+    pub color_blend_mode: Option<i32> = .None
+    pub solid: Option<bool> = .None
+    pub disablepropagation: Option<bool> = .None
+    pub shape: Option<str> = .None
+    pub copybackground: Option<bool> = .None
+    pub fullscreen: Option<bool> = .None
+    pub perspective: Option<bool> = .None
+    pub locktransforms: Option<bool> = .None
+    pub effects: Vec<SceneEffect> = []
+    pub instanceoverride: Vec<NamedDynamic> = []
+    pub animation_layers: u64 = 0u64
+    pub playbackmode: Option<str> = .None
+    pub mintime: Option<f32> = .None
+    pub maxtime: Option<f32> = .None
+    pub startsilent: Option<bool> = .None
+    pub volume: Option<DynamicValue> = .None
+    pub radius: Option<DynamicValue> = .None
+    pub intensity: Option<DynamicValue> = .None
+    pub innercone: Option<DynamicValue> = .None
+    pub outercone: Option<DynamicValue> = .None
+    pub exponent: Option<DynamicValue> = .None
+    pub castshadow: Option<bool> = .None
+    pub sprite: Option<str> = .None
+    pub camerarelative: Option<bool> = .None
+    pub font: Option<str> = .None
+    pub pointsize: Option<DynamicValue> = .None
+    pub horizontalalign: Option<str> = .None
+    pub verticalalign: Option<str> = .None
+    pub padding_pixels: f32 = 0.0f32
+    pub opaquebackground: Option<bool> = .None
+    pub backgroundcolor: Option<DynamicValue> = .None
+    pub backgroundbrightness: Option<DynamicValue> = .None
+    pub anchor: Option<str> = .None
+    pub limitwidth: Option<bool> = .None
+    pub maxwidth: Option<f32> = .None
+    pub limitrows: Option<bool> = .None
+    pub maxrows: Option<u32> = .None
+    pub limituseellipsis: Option<bool> = .None
+    pub config_passthrough: bool = false
+    pub unknown_fields: Vec<str> = []
+}
+
+pub struct SceneDocument {
+    pub camera: SceneCamera = SceneCamera {}
+    pub general: SceneGeneral = SceneGeneral {}
+    pub objects: Vec<SceneObject> = []
+    pub version: Option<u32> = .None
+    pub dropped_objects: u64 = 0u64
+    pub unknown_fields: Vec<str> = []
+}
+
+priv fn collect_unknown_fields_into(
+    node: std.json.DocNode, known: [str], mut out: Vec<str>,
+) {
+    let it = node.fields()
+    while it.next(node) is .Some(field) {
+        if out.len() >= JSON_MAX_UNKNOWN_FIELDS {
+            break
+        }
+        let key = field.key_str()
+        let found = false
+        for k in known {
+            if key == k {
+                found = true
+            }
+        }
+        if !found {
+            out.push(key)
+        }
+    }
+}
+
+priv fn parse_camera(root: std.json.DocNode) -> SceneCamera {
+    let camera = SceneCamera {}
+    let .Some(cnode) = root.get("camera") else { return camera }
+    if !cnode.is_object() {
+        return camera
+    }
+    camera.center = json_opt_string_field(cnode, "center")
+    camera.eye = json_opt_string_field(cnode, "eye")
+    camera.up = json_opt_string_field(cnode, "up")
+    let known: [str] = ["center", "eye", "up"]
+    collect_unknown_fields_into(cnode, known, mut camera.unknown_fields)
+    camera
+}
+
+priv fn parse_orthogonal(node: std.json.DocNode) -> OrthogonalProjection {
+    let ortho = OrthogonalProjection {
+        width: json_u32_or_default_field(node, "width")
+        height: json_u32_or_default_field(node, "height")
+    }
+    let known: [str] = ["width", "height"]
+    collect_unknown_fields_into(node, known, mut ortho.unknown_fields)
+    ortho
+}
+
+priv fn parse_general(root: std.json.DocNode) -> SceneGeneral {
+    let g = SceneGeneral {}
+    let .Some(gnode) = root.get("general") else { return g }
+    if !gnode.is_object() {
+        return g
+    }
+    g.clearcolor = json_opt_dynamic_field(gnode, "clearcolor")
+    g.clearenabled = json_opt_bool_field(gnode, "clearenabled")
+    g.fov = json_opt_f32_field(gnode, "fov")
+    g.nearz = json_opt_f32_field(gnode, "nearz")
+    g.farz = json_opt_f32_field(gnode, "farz")
+    match gnode.get("orthogonalprojection") {
+        .Some(op) if op.is_object() => g.orthogonalprojection = .Some(parse_orthogonal(op)),
+        _ => {},
+    }
+    let known: [str] = [
+        "clearcolor", "clearenabled", "fov", "nearz", "farz", "orthogonalprojection",
+    ]
+    collect_unknown_fields_into(gnode, known, mut g.unknown_fields)
+    g
+}
+
+priv fn parse_named_dynamic_map(
+    node: std.json.DocNode, key: str,
+) -> Result<Vec<NamedDynamic>, SceneError> {
+    let out: Vec<NamedDynamic> = []
+    let .Some(map) = node.get(key) else { return .Ok(out) }
+    if map.is_null() || !map.is_object() {
+        return .Ok(out)
+    }
+    if map.len() > JSON_MAX_COLLECTION {
+        return .Err(.TooMany)
+    }
+    let it = map.fields()
+    while it.next(map) is .Some(field) {
+        let name = field.key_str()
+        let .Some(v) = map.get(name) else { continue }
+        out.push(NamedDynamic { name, value: parse_dynamic(v) })
+    }
+    .Ok(out)
+}
+
+priv fn parse_effect_pass(node: std.json.DocNode) -> Result<EffectPassOverride, SceneError> {
+    let pass = EffectPassOverride {
+        id: json_opt_u64_field(node, "id")
+        combos: parse_named_dynamic_map(node, "combos")?
+        constantshadervalues: parse_named_dynamic_map(node, "constantshadervalues")?
+        textures: json_vec_opt_string_loose_field(node, "textures", JSON_MAX_COLLECTION)
+    }
+    let known: [str] = ["id", "combos", "constantshadervalues", "textures"]
+    collect_unknown_fields_into(node, known, mut pass.unknown_fields)
+    .Ok(pass)
+}
+
+priv fn parse_scene_effect(node: std.json.DocNode) -> Result<SceneEffect, SceneError> {
+    let fx = SceneEffect {
+        file: json_string_or_default_field(node, "file")
+        id: json_opt_u64_field(node, "id")
+        name: json_opt_string_field(node, "name")
+        visible: json_opt_dynamic_field(node, "visible")
+    }
+    match node.get("passes") {
+        .Some(pnode) if pnode.is_array() => {
+            if pnode.len() > JSON_MAX_COLLECTION {
+                return .Err(.TooMany)
+            }
+            let it = pnode.elems()
+            while it.next(pnode) is .Some(item) {
+                if !item.is_object() {
+                    continue
+                }
+                match parse_effect_pass(item) {
+                    .Ok(p) => fx.passes.push(p),
+                    .Err(err) => return .Err(err),
+                }
+            }
+        },
+        _ => {},
+    }
+    let known: [str] = ["file", "id", "name", "visible", "passes"]
+    collect_unknown_fields_into(node, known, mut fx.unknown_fields)
+    .Ok(fx)
+}
+
+priv fn parse_animation_layers(node: std.json.DocNode) -> Result<u64, SceneError> {
+    let .Some(v) = node.get("animationlayers") else { return .Ok(0u64) }
+    if v.is_null() {
+        return .Ok(0u64)
+    }
+    if !v.is_array() {
+        return .Ok(0u64)
+    }
+    if v.len() > JSON_MAX_COLLECTION {
+        return .Err(.TooMany)
+    }
+    .Ok(v.len())
+}
+
+priv fn parse_config_passthrough(node: std.json.DocNode) -> bool {
+    let .Some(cfg) = node.get("config") else { return false }
+    if cfg.is_null() || !cfg.is_object() {
+        return false
+    }
+    json_opt_bool_field(cfg, "passthrough") ?? false
+}
+
+priv fn parse_scene_object(node: std.json.DocNode) -> Result<SceneObject, SceneError> {
+    let obj = SceneObject {
+        id: json_opt_u64_field(node, "id")
+        name: json_string_or_default_field(node, "name")
+        parent: json_opt_u64_field(node, "parent")
+        attachment: json_opt_string_field(node, "attachment")
+        image: json_opt_string_field(node, "image")
+        model: json_opt_string_field(node, "model")
+        camera: json_opt_string_field(node, "camera")
+        fov: json_opt_f32_field(node, "fov")
+        zoom: json_opt_dynamic_field(node, "zoom")
+        path: json_opt_string_field(node, "path")
+        queuemode: json_opt_string_field(node, "queuemode")
+        reflected: json_opt_bool_field(node, "reflected")
+        particle: json_opt_string_field(node, "particle")
+        sound: json_vec_string_or_single_field(node, "sound", JSON_MAX_COLLECTION)
+        text: json_opt_dynamic_field(node, "text")
+        light: json_opt_string_field(node, "light")
+        origin: json_opt_dynamic_field(node, "origin")
+        scale: json_opt_dynamic_field(node, "scale")
+        angles: json_opt_dynamic_field(node, "angles")
+        size: json_opt_string_field(node, "size")
+        parallax_depth: json_opt_dynamic_field(node, "parallax_depth")
+        parallax_depth_camel: json_opt_dynamic_field(node, "parallaxDepth")
+        alignment: json_opt_string_field(node, "alignment")
+        visible: json_opt_dynamic_field(node, "visible")
+        alpha: json_opt_dynamic_field(node, "alpha")
+        color: json_opt_dynamic_field(node, "color")
+        brightness: json_opt_dynamic_field(node, "brightness")
+        color_blend_mode: json_opt_i32_field(node, "colorBlendMode")
+        solid: json_opt_bool_field(node, "solid")
+        disablepropagation: json_opt_bool_field(node, "disablepropagation")
+        shape: json_opt_string_field(node, "shape")
+        copybackground: json_opt_bool_field(node, "copybackground")
+        fullscreen: json_opt_bool_field(node, "fullscreen")
+        perspective: json_opt_bool_field(node, "perspective")
+        locktransforms: json_opt_bool_field(node, "locktransforms")
+        instanceoverride: parse_named_dynamic_map(node, "instanceoverride")?
+        animation_layers: parse_animation_layers(node)?
+        playbackmode: json_opt_string_field(node, "playbackmode")
+        mintime: json_opt_f32_field(node, "mintime")
+        maxtime: json_opt_f32_field(node, "maxtime")
+        startsilent: json_opt_bool_field(node, "startsilent")
+        volume: json_opt_dynamic_field(node, "volume")
+        radius: json_opt_dynamic_field(node, "radius")
+        intensity: json_opt_dynamic_field(node, "intensity")
+        innercone: json_opt_dynamic_field(node, "innercone")
+        outercone: json_opt_dynamic_field(node, "outercone")
+        exponent: json_opt_dynamic_field(node, "exponent")
+        castshadow: json_opt_bool_field(node, "castshadow")
+        sprite: json_opt_string_field(node, "sprite")
+        camerarelative: json_opt_bool_field(node, "camerarelative")
+        font: json_opt_string_field(node, "font")
+        pointsize: json_opt_dynamic_field(node, "pointsize")
+        horizontalalign: json_opt_string_field(node, "horizontalalign")
+        verticalalign: json_opt_string_field(node, "verticalalign")
+        padding_pixels: json_padding_px_field(node, "padding")
+        opaquebackground: json_opt_bool_field(node, "opaquebackground")
+        backgroundcolor: json_opt_dynamic_field(node, "backgroundcolor")
+        backgroundbrightness: json_opt_dynamic_field(node, "backgroundbrightness")
+        anchor: json_opt_string_field(node, "anchor")
+        limitwidth: json_opt_bool_field(node, "limitwidth")
+        maxwidth: json_opt_f32_field(node, "maxwidth")
+        limitrows: json_opt_bool_field(node, "limitrows")
+        maxrows: json_opt_u32_field(node, "maxrows")
+        limituseellipsis: json_opt_bool_field(node, "limituseellipsis")
+        config_passthrough: parse_config_passthrough(node)
+    }
+    match node.get("effects") {
+        .Some(enode) if enode.is_array() => {
+            if enode.len() > JSON_MAX_COLLECTION {
+                return .Err(.TooMany)
+            }
+            let it = enode.elems()
+            while it.next(enode) is .Some(item) {
+                if !item.is_object() {
+                    continue
+                }
+                match parse_scene_effect(item) {
+                    .Ok(fx) => obj.effects.push(fx),
+                    .Err(err) => return .Err(err),
+                }
+            }
+        },
+        _ => {},
+    }
+    let known: [str] = [
+        "id", "name", "parent", "attachment", "image", "model", "camera", "fov",
+        "zoom", "path", "queuemode", "reflected", "particle", "sound", "text",
+        "light", "origin", "scale", "angles", "size", "parallax_depth",
+        "parallaxDepth", "alignment", "visible", "alpha", "color", "brightness",
+        "colorBlendMode", "solid", "disablepropagation", "shape",
+        "copybackground", "fullscreen", "perspective", "locktransforms", "effects",
+        "instanceoverride", "animationlayers", "playbackmode", "mintime",
+        "maxtime", "startsilent", "volume", "radius", "intensity", "innercone",
+        "outercone", "exponent", "castshadow", "sprite", "camerarelative", "font",
+        "pointsize", "horizontalalign", "verticalalign", "padding", "opaquebackground",
+        "backgroundcolor", "backgroundbrightness", "anchor", "limitwidth", "maxwidth",
+        "limitrows", "maxrows", "limituseellipsis", "config",
+    ]
+    collect_unknown_fields_into(node, known, mut obj.unknown_fields)
+    .Ok(obj)
+}
+
+pub fn parse_scene(text: str) -> Result<SceneDocument, SceneError> {
+    let doc = parse_json_object(text) catch {
+        JsonRootError.TooLarge => return .Err(.TooLarge),
+        JsonRootError.BadJson => return .Err(.BadJson),
+    }
+    let root = doc.root()
+    let scene = SceneDocument {
+        camera: parse_camera(root)
+        general: parse_general(root)
+        version: json_opt_u32_field(root, "version")
+    }
+    match root.get("objects") {
+        .Some(objs) if objs.is_array() => {
+            if objs.len() > JSON_MAX_COLLECTION {
+                return .Err(.TooMany)
+            }
+            let it = objs.elems()
+            while it.next(objs) is .Some(item) {
+                if !item.is_object() {
+                    scene.dropped_objects += 1u64
+                    continue
+                }
+                match parse_scene_object(item) {
+                    .Ok(obj) => scene.objects.push(obj),
+                    .Err(_) => scene.dropped_objects += 1u64,
+                }
+            }
+        },
+        _ => {},
+    }
+    let known: [str] = ["camera", "general", "objects", "version"]
+    collect_unknown_fields_into(root, known, mut scene.unknown_fields)
+    .Ok(scene)
+}
+
+priv fn prefixed(prefix: str, key: str) -> str {
+    "${prefix}.${key}"
+}
+
+pub fn SceneDocument.collect_all_unknown_fields(scene: SceneDocument) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in scene.unknown_fields {
+        out.push(key.clone())
+    }
+    for key in scene.camera.unknown_fields {
+        out.push(prefixed("camera", key))
+    }
+    for key in scene.general.unknown_fields {
+        out.push(prefixed("general", key))
+    }
+    match scene.general.orthogonalprojection {
+        .Some(ortho) => {
+            for key in ortho.unknown_fields {
+                out.push(prefixed("general.orthogonalprojection", key))
+            }
+        },
+        .None => {},
+    }
+    for idx in 0..scene.objects.len() {
+        let obj = scene.objects[idx]
+        let prefix = "objects[${idx}]"
+        for key in obj.unknown_fields {
+            out.push(prefixed(prefix, key))
+        }
+        if obj.origin is .Some(d) {
+            for key in d.unknown_fields {
+                out.push(prefixed("${prefix}.origin", key))
+            }
+        }
+        if obj.scale is .Some(d) {
+            for key in d.unknown_fields {
+                out.push(prefixed("${prefix}.scale", key))
+            }
+        }
+        if obj.angles is .Some(d) {
+            for key in d.unknown_fields {
+                out.push(prefixed("${prefix}.angles", key))
+            }
+        }
+        if obj.visible is .Some(d) {
+            for key in d.unknown_fields {
+                out.push(prefixed("${prefix}.visible", key))
+            }
+        }
+        if obj.alpha is .Some(d) {
+            for key in d.unknown_fields {
+                out.push(prefixed("${prefix}.alpha", key))
+            }
+        }
+        if obj.color is .Some(d) {
+            for key in d.unknown_fields {
+                out.push(prefixed("${prefix}.color", key))
+            }
+        }
+        for fi in 0..obj.effects.len() {
+            let fx = obj.effects[fi]
+            let fx_prefix = "${prefix}.effects[${fi}]"
+            for key in fx.unknown_fields {
+                out.push(prefixed(fx_prefix, key))
+            }
+            for pi in 0..fx.passes.len() {
+                let pass = fx.passes[pi]
+                let pass_prefix = "${fx_prefix}.passes[${pi}]"
+                for key in pass.unknown_fields {
+                    out.push(prefixed(pass_prefix, key))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn SceneObject.kind(obj: SceneObject) -> SceneObjectKind {
+    if obj.particle is .Some(_) {
+        return .Particle
+    }
+    if obj.sound.len() > 0u64 {
+        return .Sound
+    }
+    if obj.text is .Some(_) {
+        return .Text
+    }
+    if obj.light is .Some(_) {
+        return .Light
+    }
+    if obj.camera is .Some(_) {
+        return .Camera
+    }
+    if obj.model is .Some(_) {
+        return .Model3D
+    }
+    let shape_quad = match obj.shape {
+        .Some(s) => text_eq_ascii_ci(s.trim(), "quad"),
+        .None => false,
+    }
+    if obj.image is .Some(_) || obj.sprite is .Some(_) || obj.solid == .Some(true) || shape_quad {
+        return .ImageOrModel
+    }
+    .Other
+}
+
+priv fn scene_object_padding_px(obj: SceneObject) -> f32 {
+    obj.padding_pixels
+}
+
+/// True if any parsed property or effect pass override carries a SceneScript binding.
+pub fn SceneObject.script_any(obj: SceneObject) -> bool {
+    if obj.script_binding_count() > 0u64 {
+        return true
+    }
+    if obj.zoom is .Some(d) {
+        if d.has_script {
+            return true
+        }
+    }
+    if obj.parallax_depth is .Some(d) {
+        if d.has_script {
+            return true
+        }
+    }
+    if obj.parallax_depth_camel is .Some(d) {
+        if d.has_script {
+            return true
+        }
+    }
+    if obj.innercone is .Some(d) {
+        if d.has_script {
+            return true
+        }
+    }
+    if obj.outercone is .Some(d) {
+        if d.has_script {
+            return true
+        }
+    }
+    if obj.exponent is .Some(d) {
+        if d.has_script {
+            return true
+        }
+    }
+    if obj.backgroundcolor is .Some(d) {
+        if d.has_script {
+            return true
+        }
+    }
+    if obj.backgroundbrightness is .Some(d) {
+        if d.has_script {
+            return true
+        }
+    }
+    for ii in 0..obj.instanceoverride.len() {
+        if obj.instanceoverride[ii].value.has_script {
+            return true
+        }
+    }
+    for fi in 0..obj.effects.len() {
+        let fx = obj.effects[fi]
+        for pi in 0..fx.passes.len() {
+            let pass = fx.passes[pi]
+            for ni in 0..pass.combos.len() {
+                if pass.combos[ni].value.has_script {
+                    return true
+                }
+            }
+            for ni in 0..pass.constantshadervalues.len() {
+                if pass.constantshadervalues[ni].value.has_script {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn SceneObject.script_binding_count(obj: SceneObject) -> u64 {
+    let count = 0u64
+    if obj.origin is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.scale is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.angles is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.visible is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.alpha is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.color is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.brightness is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.text is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.volume is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.radius is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.intensity is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    if obj.pointsize is .Some(d) {
+        if d.has_script {
+            count += 1u64
+        }
+    }
+    for i in 0..obj.effects.len() {
+        let fx = obj.effects[i]
+        if fx.visible is .Some(d) {
+            if d.has_script {
+                count += 1u64
+            }
+        }
+    }
+    count
+}

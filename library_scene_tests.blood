@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace frame_blood
+
+priv fn lsec_scene_folder(folder: str, title: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text("${folder}\\preview.jpg", "j")?
+    let scene_json = r#"{"objects":[{"name":"p","particle":"p.json"},{"name":"img","image":"m.json"}]}"#
+    let pkg = test_pkg([("scene.json", std.bytes.of_str(scene_json))])
+    std.sys.Fs.write("${folder}\\scene.pkg", pkg)?
+    let pj = "{\"title\":\"${title}\",\"type\":\"scene\",\"file\":\"scene.json\",\"preview\":\"preview.jpg\"}"
+    std.sys.write_text("${folder}\\project.json", pj)?
+}
+
+test "scene kind, filters, labels and separator-insensitive paths" {
+    assert kind_label(.Scene) == "Scene"
+    assert filter_matches(.All, .Scene)
+    assert filter_matches(.Scenes, .Scene)
+    assert !filter_matches(.Scenes, .Video)
+    assert !filter_matches(.Videos, .Scene)
+    assert filter_matches(.Videos, .Gif)
+    assert !filter_matches(.Pictures, .Scene)
+    assert filter_title(.Scenes) == "Scenes"
+    assert same_path("C:\\a\\b.mp4", "c:/A/B.MP4")
+    assert same_path("C:\\a\\b", "C:/a/b")
+    assert !same_path("C:\\a\\b", "C:\\a\\c")
+    let item = LibraryItem { path: "C:\\scenes\\100", name: "100", kind: .Scene, partial: "particles, sound" }
+    let s = LibraryState {}
+    s.items.push(item)
+    assert item_status_label(s, 0u64) == "Partial: particles, sound"
+    assert item_detail_label(s.items[0]) == "Scene · partial: particles, sound"
+    let complete = LibraryItem { path: "C:\\scenes\\101", name: "Done", kind: .Scene }
+    s.items.push(complete)
+    assert item_status_label(s, 1u64) == "Scene"
+    assert item_detail_label(s.items[1]) == "Scene"
+}
+
+test "workshop summary text reports added, duplicates, left out types and the cap" {
+    let s = WorkshopAddSummary { scenes: 168, videos: 44, web: 9, other: 2, rejected: 1 }
+    let text = workshop_summary_text(s)
+    assert text.contains("Added 212 (168 scenes, 44 videos).")
+    assert text.contains("9 web projects left out (web wallpapers are not supported).")
+    assert text.contains("2 other types left out (not scene or video).")
+    assert text.contains("1 could not be read.")
+    let dup = workshop_summary_text(WorkshopAddSummary { duplicates: 212, web: 9 })
+    assert dup.contains("212 already added.")
+    assert dup.contains("9 web projects left out")
+    let full = workshop_summary_text(WorkshopAddSummary { scenes: 1, full: 10 })
+    assert full.contains("Library full (500 items); 10 not added.")
+    assert workshop_summary_text(WorkshopAddSummary {}).contains("No Wallpaper Engine scenes or videos found.")
+}
+
+test "new item for a folder is a scene and carries project metadata labels" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-scene-item")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.join("100")?
+        std.sys.Fs.make_dir_all(folder)?
+        let item = new_library_item(folder)
+        assert item.kind == .Scene
+        assert !item.missing
+        assert item.name == "100"
+        let project = project_library_item(native_path(folder), true, "Particle Night", native_path("${folder}\\preview.jpg"), "particles")
+        assert project.kind == .Scene
+        assert project.name == "Particle Night"
+        assert project.preview.ends_with("preview.jpg")
+        assert project.partial == "particles"
+        let s = LibraryState {}
+        s.items.push(project)
+        assert item_status_label(s, 0u64) == "Partial: particles"
+    }
+}
+
+test "adding one project folder or its project.json asks the worker and applies its result" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, LibraryHost } {
+        let td = std.r#test.TempDir.with_prefix("fb-scene-add")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = td.join("100")?
+        lsec_scene_folder(folder, "Particle Night")?
+        let lib_path = td.join("library.json")?
+        let app = library_app(LibraryState {})
+        let jobs_ch = std.sync.Channel.new<LibraryBgJob>(0)
+        let jobs_sink = jobs_ch.sink()
+        let res_ch = std.sync.Channel.new<LibraryBgResult>(0)
+        let paths: Vec<str> = ["${folder}\\project.json", folder.clone()]
+        assert apply_picked_files(mut app, paths, lib_path)
+        assert app.pending_paths.len() == 2u64
+        assert step_pending_add_bg(mut app, jobs_sink)
+        assert same_path(app.picked_inspect, "${folder}\\project.json")
+        assert app.state.notice == "Checking the project…"
+        let job = match jobs_ch.try_recv() {
+            .Ok(j) => j,
+            .Err(_) => {
+                assert false
+                LibraryBgJob.ScanWorkshop { steam_root: "" }
+            },
+        }
+        let source = match job {
+            .InspectPicked { path } => path,
+            _ => {
+                assert false
+                "".clone()
+            },
+        }
+        assert same_path(source, "${folder}\\project.json")
+        let info = match probe_picked_input(source) {
+            .Some(i) => i,
+            .None => {
+                assert false
+                ProjectInfo {}
+            },
+        }
+        let entry = BgEntry { path: info.path, is_scene: true, title: info.title, preview: info.preview, partial: info.partial }
+        match res_ch.try_send(.PickedInspected { source, found: true, entry }) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        assert poll_bg_results(mut app, res_ch, lib_path)
+        assert app.picked_inspect == ""
+        assert step_pending_add_bg(mut app, jobs_sink)
+        assert app.state.items.len() == 1u64
+        assert app.state.items[0].kind == .Scene
+        assert app.state.items[0].name == "Particle Night"
+        assert app.state.items[0].preview.ends_with("preview.jpg")
+        assert app.state.items[0].partial == "particles"
+        assert app.state.notice == "Added 1 file. 1 already in library."
+        let saved = load_library_at(lib_path).library
+        assert saved.items.len() == 1u64
+        assert same_path(saved.items[0], folder)
+        // Newly added paths are sent for background resolution too.
+        assert app.resolve_queue.len() == 1u64
+        assert flush_resolve_queue(mut app, jobs_sink)
+        assert app.resolve_pending
+        let next = match jobs_ch.try_recv() {
+            .Ok(j) => j,
+            .Err(_) => {
+                assert false
+                LibraryBgJob.ScanWorkshop { steam_root: "" }
+            },
+        }
+        match next {
+            .Resolve { paths } => {
+                assert paths.len() == 1u64
+                assert same_path(paths[0], native_path(folder))
+            },
+            _ => assert false,
+        }
+        std.sync.Sink.release(move jobs_sink)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Channel.release(move jobs_ch)
+    }
+}
+
+test "resolved metadata updates a newly added item and clears the resolve wait" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-scene-resolve")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let lib_path = td.join("library.json")?
+        let s = LibraryState {}
+        s.items.push(LibraryItem { path: "C:\\ws\\200\\clip.mp4", name: "clip", kind: .Video })
+        let app = library_app(move s)
+        app.resolve_pending = true
+        let res_ch = std.sync.Channel.new<LibraryBgResult>(0)
+        let entries: Vec<BgEntry> = []
+        entries.push(BgEntry { path: "C:\\ws\\200\\clip.mp4", is_scene: false, title: "Rain Loop", preview: "C:\\ws\\200\\preview.png", partial: "" })
+        match res_ch.try_send(.Resolved { entries }) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        assert poll_bg_results(mut app, res_ch, lib_path)
+        std.sync.Channel.release(move res_ch)
+        assert !app.resolve_pending
+        assert app.state.items[0].name == "Rain Loop"
+        assert app.state.items[0].preview.ends_with("preview.png")
+        assert app.state.items[0].kind == .Video
+    }
+}
+
+test "removals during a scan are recorded and keep the item out of the scan result" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-scene-removed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let lib_path = td.join("library.json")?
+        let kept = td.join("kept")?
+        std.sys.Fs.make_dir_all(kept)?
+        let gone = td.join("gone")?
+        std.sys.Fs.make_dir_all(gone)?
+        std.sys.write_text(lib_path, "{\"version\":1,\"items\":[\"${kept}\",\"${gone}\"]}")?
+        let app = library_app(LibraryState {})
+        app.state.scanning = true
+        assert !remove_library_item(mut app, gone, lib_path)
+        assert app.removed_during_scan.len() == 1u64
+        assert same_path(app.removed_during_scan[0], gone)
+        let res_ch = std.sync.Channel.new<LibraryBgResult>(0)
+        let entries: Vec<BgEntry> = []
+        entries.push(BgEntry { path: native_path(gone), is_scene: true, title: "Gone", preview: "", partial: "" })
+        entries.push(BgEntry { path: native_path(kept), is_scene: true, title: "Kept", preview: "", partial: "" })
+        match res_ch.try_send(.WorkshopScanned { entries, web: 0u64, other: 0u64, rejected: 0u64, error: "" }) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        assert poll_bg_results(mut app, res_ch, lib_path)
+        std.sync.Channel.release(move res_ch)
+        assert app.state.items.len() == 1u64
+        assert same_path(app.state.items[0].path, native_path(kept))
+        assert app.state.notice.contains("Added 1 (1 scenes, 0 videos).")
+        let saved = load_library_at(lib_path).library
+        assert saved.items.len() == 1u64
+        assert same_path(saved.items[0], native_path(gone)) == false
+    }
+}
+
+test "add folder and workshop actions are offered and disabled while busy" {
+    let s = LibraryState {}
+    assert library_update(mut s, .AddFolder) is .Some(.AddFolder)
+    assert library_update(mut s, .AddWorkshop) is .Some(.AddWorkshop)
+    s.scanning = true
+    assert !add_files_enabled(s)
+    assert library_update(mut s, .AddWorkshop) is .None
+    assert library_update(mut s, .AddFolder) is .None
+    assert library_update(mut s, .AddFiles) is .None
+    s.scanning = false
+    s.picking = true
+    assert library_update(mut s, .AddWorkshop) is .None
+}
+
+test "workshop scan results stop at the 500 item cap with a clear notice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("fb-scan-cap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let lib_path = td.join("library.json")?
+        let s = LibraryState {}
+        for i in 0..499u64 {
+            s.items.push(LibraryItem { path: "C:\\pics\\p${i}.png", name: "p${i}", kind: .Picture })
+        }
+        let app = library_app(move s)
+        let ch = std.sync.Channel.new<LibraryBgResult>(0)
+        let entries: Vec<BgEntry> = []
+        entries.push(BgEntry { path: "C:\\scenes\\a", is_scene: true, title: "A", preview: "C:\\scenes\\a\\preview.jpg", partial: "particles" })
+        entries.push(BgEntry { path: "C:\\scenes\\b", is_scene: true, title: "B", preview: "", partial: "" })
+        entries.push(BgEntry { path: "C:\\pics\\p1.png", is_scene: false, title: "Dup", preview: "", partial: "" })
+        match ch.try_send(.WorkshopScanned { entries, web: 9u64, other: 0u64, rejected: 0u64, error: "" }) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        assert poll_bg_results(mut app, ch, lib_path)
+        std.sync.Channel.release(move ch)
+        assert app.state.items.len() == 500u64
+        assert app.state.notice.contains("Added 1 (1 scenes, 0 videos).")
+        assert app.state.notice.contains("1 already added.")
+        assert app.state.notice.contains("Library full (500 items); 1 not added.")
+        assert app.state.notice.contains("9 web projects left out")
+        let saved = load_library_at(lib_path).library
+        assert saved.items.len() == 500u64
+        assert same_path(saved.items[499], "C:\\scenes\\a")
+    }
+}
+
+test "scene filter and partial badge draw headlessly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = LibraryState {}
+        let folder = "C:\\scenes\\100"
+        s.items.push(project_library_item(folder, true, "Particle Night", "", "particles"))
+        s.items.push(LibraryItem { path: "C:\\vids\\clip.mp4", name: "clip", kind: .Video })
+        s.selected = 0u64
+        s.filter = .Scenes
+        let msg = library_update(mut s, .SetFilter(.Scenes))
+        assert msg is .None
+        let app = library_app(move s)
+        let w = ui.Scene.open<LibraryMsg>(1024, 1120.0, 760.0)
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, library_draw)
+        assert w.node_count() > 100u64
+    }
+}

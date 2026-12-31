@@ -1,0 +1,715 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/scene/src/flex.rs and scene.rs dynamic values, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+pub const JSON_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const JSON_MAX_DEPTH: u64 = 128u64
+pub const JSON_MAX_COLLECTION: u64 = 4096u64
+pub const JSON_MAX_UNKNOWN_FIELDS: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum ScalarKind {
+    Null
+    Bool
+    Number
+    Text
+    Other
+}
+
+/// Owned scalar extracted from untrusted JSON, keeping number text for comparisons.
+pub struct Scalar {
+    pub kind: ScalarKind = .Null
+    pub bool_value: bool = false
+    pub number_value: f64 = 0.0
+    pub text: str = ""
+    pub number_text: str = ""
+}
+
+/// Bound `user` property name (`"prop"`) or conditional (`{"name": "prop", "condition": "2"}`).
+pub struct UserPropertyBinding {
+    pub name: str = ""
+    pub has_condition: bool = false
+    pub condition_comparable: str = ""
+}
+
+/// A scene property value: a literal scalar or a bound object (`value`/`user`/`script`/...).
+pub struct DynamicValue {
+    pub is_bound: bool = false
+    pub value: Scalar = Scalar {}
+    pub user: Option<UserPropertyBinding> = .None
+    pub has_script: bool = false
+    pub has_scriptproperties: bool = false
+    pub has_animation: bool = false
+    pub unknown_fields: Vec<str> = []
+}
+
+/// A user property resolved value, used to compare conditional bindings.
+pub struct UserProp {
+    pub name: str = ""
+    pub comparable: str = ""
+}
+
+priv fn ascii_byte_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn text_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_byte_lower(a.byte(i)) != ascii_byte_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if ascii_byte_lower(s.byte(i)) != ascii_byte_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let base = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if ascii_byte_lower(s.byte(base + i)) != ascii_byte_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+priv enum JsonRootError {
+    BadJson
+    TooLarge
+}
+
+/// Shared root check: size cap, JSONC sanitize, depth-limited parse, object root.
+priv fn parse_json_object(text: str) -> std.json.Doc fails { JsonRootError } {
+    if text.len() > JSON_MAX_BYTES {
+        fail .TooLarge
+    }
+    let clean = sanitize_jsonc(text)
+    let doc = std.json.Doc.new()
+    doc.parse_into_with(clean, std.json.ParseOptions { max_depth: JSON_MAX_DEPTH }) catch {
+        std.json.Bad { .. } => fail .BadJson,
+    }
+    if !doc.root().is_object() {
+        fail .BadJson
+    }
+    doc
+}
+
+priv fn parse_vec3_str(s: str) -> Option<[f32; 3]> {
+    let parts = s.split_whitespace()
+    if parts.len() < 3u64 {
+        return .None
+    }
+    let x = parse_f32_text(parts[0])?
+    let y = parse_f32_text(parts[1])?
+    let z = parse_f32_text(parts[2])?
+    .Some([x, y, z])
+}
+
+pub fn parse_vec2_str(s: str) -> Option<[f32; 2]> {
+    let parts = s.split_whitespace()
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let x = parse_f32_text(parts[0])?
+    let y = parse_f32_text(parts[1])?
+    .Some([x, y])
+}
+
+priv fn parse_f32_text(s: str) -> Option<f32> {
+    let v = std.num.parse_f32(s.trim()) catch { std.Malformed { .. } => return .None }
+    if !std.f32.is_finite(v) {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn parse_f64_text(s: str) -> Option<f64> {
+    let v = std.num.parse_f64(s.trim()) catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(v) {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn first_token_f64(s: str) -> Option<f64> {
+    let parts = s.split_whitespace()
+    if parts.len() == 0u64 {
+        return .None
+    }
+    parse_f64_text(parts[0])
+}
+
+// Upstream flex.rs casts the rounded f64 (`as u32`/`as i32`/`as u64`), which clamps at
+// the type bounds; keep the explicit clamp for finite out-of-range values.
+priv fn round_to_u64(f: f64) -> Option<u64> {
+    if !std.f64.is_finite(f) || f < 0.0 {
+        return .None
+    }
+    let r = std.f64.round(f)
+    if r >= 18446744073709551616.0 {
+        return .Some(std.u64.MAX)
+    }
+    .Some(r.to_u64())
+}
+
+priv fn round_to_u32(f: f64) -> Option<u32> {
+    if !std.f64.is_finite(f) || f < 0.0 {
+        return .None
+    }
+    let r = std.f64.round(f)
+    if r >= 4294967296.0 {
+        return .Some(4294967295u32)
+    }
+    .Some(r.to_u32())
+}
+
+priv fn round_to_i32(f: f64) -> Option<i32> {
+    if !std.f64.is_finite(f) {
+        return .None
+    }
+    let r = std.f64.round(f)
+    if r <= -2147483648.0 {
+        return .Some(-2147483648i32)
+    }
+    if r >= 2147483647.0 {
+        return .Some(2147483647i32)
+    }
+    .Some(r.to_i32())
+}
+
+/// The scalar a bound object wraps, or the node itself.
+pub fn json_scalar(node: std.json.DocNode) -> Scalar {
+    if node.is_null() {
+        return Scalar {}
+    }
+    if node.is_bool() {
+        let b = node.as_bool()
+        return Scalar {
+            kind: .Bool
+            bool_value: match b { .Some(v) => v, .None => false }
+        }
+    }
+    if node.is_number() {
+        let n = node.as_f64()
+        return Scalar {
+            kind: .Number
+            number_value: match n { .Some(v) => v, .None => 0.0 }
+            number_text: doc_number_text(node)
+        }
+    }
+    if node.is_str() {
+        let s = node.as_str()
+        return Scalar {
+            kind: .Text
+            text: match s { .Some(v) => v.clone(), .None => "" }
+        }
+    }
+    Scalar { kind: .Other }
+}
+
+pub fn json_scalar_text(s: Scalar) -> str {
+    match s.kind {
+        .Bool => if s.bool_value { "true" } else { "false" },
+        .Number => if s.number_text.is_empty() { std.text.show(s.number_value) } else { s.number_text.clone() },
+        .Text => s.text.clone(),
+        .Null => "",
+        .Other => "",
+    }
+}
+
+pub fn json_scalar_comparable(s: Scalar) -> str {
+    match s.kind {
+        .Text => s.text.trim(),
+        .Bool => if s.bool_value { "true" } else { "false" },
+        .Number => if s.number_text.is_empty() { std.text.show(s.number_value) } else { s.number_text.clone() },
+        .Null => "null",
+        .Other => "",
+    }
+}
+
+fn scalar_as_bool(s: Scalar) -> Option<bool> {
+    match s.kind {
+        .Bool => .Some(s.bool_value),
+        .Number => .Some(s.number_value != 0.0),
+        .Text => {
+            let t = s.text.trim()
+            if text_eq_ascii_ci(t, "true") || t == "1" || text_eq_ascii_ci(t, "yes")
+                || text_eq_ascii_ci(t, "on")
+            {
+                return .Some(true)
+            }
+            if text_eq_ascii_ci(t, "false") || t == "0" || text_eq_ascii_ci(t, "no")
+                || text_eq_ascii_ci(t, "off") || t.is_empty()
+            {
+                return .Some(false)
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn finite_f32(v: f32) -> Option<f32> {
+    if !std.f32.is_finite(v) {
+        return .None
+    }
+    .Some(v)
+}
+
+fn scalar_as_f32(s: Scalar) -> Option<f32> {
+    match s.kind {
+        .Number => finite_f32(s.number_value.to_f32()),
+        .Text => match first_token_f64(s.text) {
+            .Some(f) => finite_f32(f.to_f32()),
+            .None => .None,
+        },
+        .Bool => .Some(if s.bool_value { 1.0f32 } else { 0.0f32 }),
+        _ => .None,
+    }
+}
+
+fn scalar_as_u32(s: Scalar) -> Option<u32> {
+    match s.kind {
+        .Number => round_to_u32(s.number_value),
+        .Text => match first_token_f64(s.text) {
+            .Some(f) => round_to_u32(f),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn scalar_as_u64(s: Scalar) -> Option<u64> {
+    match s.kind {
+        .Number => round_to_u64(s.number_value),
+        .Text => match first_token_f64(s.text) {
+            .Some(f) => round_to_u64(f),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn scalar_as_i32(s: Scalar) -> Option<i32> {
+    match s.kind {
+        .Number => round_to_i32(s.number_value),
+        .Text => match first_token_f64(s.text) {
+            .Some(f) => round_to_i32(f),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Applies upstream `unwrap_bound_value`: an object's `value` member, else the node itself.
+priv fn bound_inner(node: std.json.DocNode) -> std.json.DocNode {
+    if node.is_object() {
+        match node.get("value") {
+            .Some(v) => return v,
+            .None => {},
+        }
+    }
+    node
+}
+
+pub fn json_string_or_default_field(node: std.json.DocNode, key: str) -> str {
+    let .Some(field) = node.get(key) else { return "" }
+    if field.is_null() {
+        return ""
+    }
+    if field.is_str() {
+        return field.as_str() ?? ""
+    }
+    if field.is_number() {
+        return doc_number_text(field)
+    }
+    if field.is_bool() {
+        let b = field.as_bool() ?? false
+        return if b { "true" } else { "false" }
+    }
+    ""
+}
+
+pub fn json_opt_string_field(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() {
+        return .None
+    }
+    if field.is_str() {
+        return .Some(field.as_str() ?? "")
+    }
+    if field.is_number() {
+        return .Some(doc_number_text(field))
+    }
+    if field.is_bool() {
+        let b = field.as_bool() ?? false
+        return .Some(if b { "true" } else { "false" })
+    }
+    .None
+}
+
+pub fn json_opt_bool_field(node: std.json.DocNode, key: str) -> Option<bool> {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() {
+        return .None
+    }
+    scalar_as_bool(json_scalar(bound_inner(field)))
+}
+
+pub fn json_opt_f32_field(node: std.json.DocNode, key: str) -> Option<f32> {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() {
+        return .None
+    }
+    scalar_as_f32(json_scalar(bound_inner(field)))
+}
+
+pub fn json_opt_f64_field(node: std.json.DocNode, key: str) -> Option<f64> {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() {
+        return .None
+    }
+    let inner = bound_inner(field)
+    let scalar = json_scalar(inner)
+    match scalar.kind {
+        .Number => {
+            if !std.f64.is_finite(scalar.number_value) {
+                return .None
+            }
+            .Some(scalar.number_value)
+        },
+        .Text => first_token_f64(scalar.text),
+        .Bool => .Some(if scalar.bool_value { 1.0f64 } else { 0.0f64 }),
+        _ => .None,
+    }
+}
+
+pub fn json_opt_u32_field(node: std.json.DocNode, key: str) -> Option<u32> {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() {
+        return .None
+    }
+    scalar_as_u32(json_scalar(bound_inner(field)))
+}
+
+pub fn json_opt_u64_field(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() {
+        return .None
+    }
+    scalar_as_u64(json_scalar(bound_inner(field)))
+}
+
+pub fn json_opt_i32_field(node: std.json.DocNode, key: str) -> Option<i32> {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() {
+        return .None
+    }
+    scalar_as_i32(json_scalar(bound_inner(field)))
+}
+
+pub fn json_u32_or_default_field(node: std.json.DocNode, key: str) -> u32 {
+    match json_opt_u32_field(node, key) {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+}
+
+pub fn json_i32_or_default_field(node: std.json.DocNode, key: str) -> i32 {
+    match json_opt_i32_field(node, key) {
+        .Some(v) => v,
+        .None => 0i32,
+    }
+}
+
+/// Strings from an array of strings or a single string; capped at `max`.
+pub fn json_vec_string_or_single_field(
+    node: std.json.DocNode, key: str, max: u64,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(field) = node.get(key) else { return out }
+    if field.is_null() {
+        return out
+    }
+    if field.is_str() {
+        let s = field.as_str() ?? ""
+        if !s.is_empty() {
+            out.push(s)
+        }
+        return out
+    }
+    if field.is_array() {
+        let it = field.elems()
+        while it.next(field) is .Some(item) {
+            if out.len() >= max {
+                break
+            }
+            if item.is_str() {
+                out.push(item.as_str() ?? "")
+            }
+        }
+    }
+    out
+}
+
+/// Vec<Option<String>> like upstream `vec_opt_string`: empty strings become None.
+pub fn json_vec_opt_string_field(
+    node: std.json.DocNode, key: str, max: u64,
+) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let .Some(field) = node.get(key) else { return out }
+    if !field.is_array() {
+        return out
+    }
+    let it = field.elems()
+    while it.next(field) is .Some(item) {
+        if out.len() >= max {
+            break
+        }
+        if item.is_str() {
+            let s = item.as_str() ?? ""
+            if s.is_empty() {
+                out.push(.None)
+            } else {
+                out.push(.Some(s))
+            }
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}
+
+/// Scene effect pass `textures`: strings stay Some (even empty), null/other None.
+pub fn json_vec_opt_string_loose_field(
+    node: std.json.DocNode, key: str, max: u64,
+) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let .Some(field) = node.get(key) else { return out }
+    if !field.is_array() {
+        return out
+    }
+    let it = field.elems()
+    while it.next(field) is .Some(item) {
+        if out.len() >= max {
+            break
+        }
+        if item.is_str() {
+            out.push(.Some(item.as_str() ?? ""))
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}
+
+pub fn json_non_null_present(node: std.json.DocNode, key: str) -> bool {
+    let .Some(field) = node.get(key) else { return false }
+    !field.is_null()
+}
+
+fn collect_bound_unknowns(node: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    let it = node.fields()
+    while it.next(node) is .Some(field) {
+        if out.len() >= JSON_MAX_UNKNOWN_FIELDS {
+            break
+        }
+        let key = field.key_str()
+        let known = key == "value" || key == "user" || key == "script"
+            || key == "scriptproperties" || key == "animation"
+        if !known {
+            out.push(key)
+        }
+    }
+    out
+}
+
+fn parse_user_binding(node: std.json.DocNode) -> Option<UserPropertyBinding> {
+    if node.is_str() {
+        return .Some(UserPropertyBinding {
+            name: node.as_str() ?? ""
+        })
+    }
+    if node.is_object() {
+        let binding = UserPropertyBinding {
+            name: json_string_or_default_field(node, "name")
+        }
+        let .Some(cond) = node.get("condition") else { return .Some(binding) }
+        if cond.is_null() {
+            return .Some(binding)
+        }
+        binding.has_condition = true
+        binding.condition_comparable = json_scalar_comparable(json_scalar(cond))
+        return .Some(binding)
+    }
+    .None
+}
+
+/// Parses a `DynamicValue` from a JSON node (literal scalar or bound object).
+pub fn parse_dynamic(node: std.json.DocNode) -> DynamicValue {
+    if !node.is_object() {
+        return DynamicValue {
+            is_bound: false
+            value: json_scalar(node)
+        }
+    }
+    let value = match node.get("value") {
+        .Some(v) => if v.is_null() { Scalar {} } else { json_scalar(v) },
+        .None => Scalar {},
+    }
+    let user: Option<UserPropertyBinding> = match node.get("user") {
+        .Some(u) => if u.is_null() { Option.None } else { parse_user_binding(u) },
+        .None => Option.None,
+    }
+    let script = match node.get("script") {
+        .Some(s) => !s.is_null() && s.is_str(),
+        .None => false,
+    }
+    DynamicValue {
+        is_bound: true
+        value
+        user
+        has_script: script
+        has_scriptproperties: json_non_null_present(node, "scriptproperties")
+        has_animation: json_non_null_present(node, "animation")
+        unknown_fields: collect_bound_unknowns(node)
+    }
+}
+
+pub fn json_opt_dynamic_field(node: std.json.DocNode, key: str) -> Option<DynamicValue> {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() {
+        return .None
+    }
+    .Some(parse_dynamic(field))
+}
+
+priv fn dynamic_user_binding(d: DynamicValue) -> Option<str> {
+    match d.user {
+        .Some(binding) => .Some(binding.name.clone()),
+        .None => .None,
+    }
+}
+
+priv fn dynamic_vec3_value(d: DynamicValue) -> Option<[f32; 3]> {
+    match d.value.kind {
+        .Text => parse_vec3_str(d.value.text),
+        _ => .None,
+    }
+}
+
+/// Pads numbers/strings/`"x y"` and bound values like upstream `SceneObject::padding_px`.
+pub fn json_padding_px_field(node: std.json.DocNode, key: str) -> f32 {
+    let .Some(field) = node.get(key) else { return 0.0f32 }
+    if field.is_null() {
+        return 0.0f32
+    }
+    let inner = bound_inner(field)
+    if inner.is_number() {
+        let n = inner.as_f64() ?? 0.0
+        let v = n.to_f32()
+        if !std.f32.is_finite(v) {
+            return 0.0f32
+        }
+        return v
+    }
+    if inner.is_str() {
+        let s = inner.as_str() ?? ""
+        match parse_vec2_str(s) {
+            .Some(v) => return std.f32.max(v[0], v[1]),
+            .None => {
+                match parse_f32_text(s) {
+                    .Some(v) => return v,
+                    .None => return 0.0f32,
+                }
+            },
+        }
+    }
+    0.0f32
+}
+
+priv fn find_user_prop(props: [UserProp], name: str) -> Option<str> {
+    for p in props {
+        if p.name == name {
+            return .Some(p.comparable.clone())
+        }
+    }
+    .None
+}
+
+priv fn comparable_to_bool(s: str) -> Option<bool> {
+    let t = s.trim()
+    if text_eq_ascii_ci(t, "true") || t == "1" || text_eq_ascii_ci(t, "yes")
+        || text_eq_ascii_ci(t, "on")
+    {
+        return .Some(true)
+    }
+    if text_eq_ascii_ci(t, "false") || t == "0" || text_eq_ascii_ci(t, "no")
+        || text_eq_ascii_ci(t, "off") || t.is_empty()
+    {
+        return .Some(false)
+    }
+    let n = parse_f64_text(t)
+    match n {
+        .Some(v) => .Some(v != 0.0),
+        .None => .None,
+    }
+}
+
+priv fn dynamic_resolve_bool(d: DynamicValue, props: [UserProp]) -> Option<bool> {
+    match d.user {
+        .Some(binding) => {
+            match find_user_prop(props, binding.name) {
+                .Some(prop_val) => {
+                    if binding.has_condition {
+                        return .Some(text_eq_ascii_ci(prop_val.trim(), binding.condition_comparable.trim()))
+                    }
+                    return comparable_to_bool(prop_val)
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    scalar_as_bool(d.value)
+}
+
+priv fn dynamic_resolve_f32(d: DynamicValue, props: [UserProp]) -> Option<f32> {
+    match d.user {
+        .Some(binding) => {
+            match find_user_prop(props, binding.name) {
+                .Some(prop_val) => {
+                    if binding.has_condition {
+                        let on = text_eq_ascii_ci(prop_val.trim(), binding.condition_comparable.trim())
+                        return .Some(if on { 1.0f32 } else { 0.0f32 })
+                    }
+                    return parse_f32_text(prop_val)
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    scalar_as_f32(d.value)
+}

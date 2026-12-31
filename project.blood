@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from frame-rust crates/scene/src/project.rs, v3.5.0 commit 01f5067.
+// Copyright (C) frame-rust contributors; modified for frame-blood.
+
+namespace frame_blood
+
+/// Errors returned by the `project.json` parser.
+@derive(Copy, Eq, Show)
+pub enum ProjectError {
+    BadJson
+    TooMany
+    TooLarge
+    InvalidEntryPath
+}
+
+/// Wallpaper Engine content type (`project.json` `type`, parsed case-insensitively).
+@derive(Eq, Show)
+pub enum WallpaperType {
+    Scene
+    Video
+    Web
+    Application
+    Preset
+    Live2D
+    Music
+    Other(str)
+}
+
+pub struct ProjectProperty {
+    pub order: i32 = 0i32
+    pub text: str = ""
+    pub property_type: str = ""
+    pub value: Scalar = Scalar {}
+    pub condition: Option<str> = .None
+    pub min: Option<f64> = .None
+    pub max: Option<f64> = .None
+}
+
+pub struct NamedProjectProperty {
+    pub name: str = ""
+    pub property: ProjectProperty = ProjectProperty {}
+}
+
+pub struct ProjectGeneral {
+    pub supportsaudioprocessing: bool = false
+    pub supportsmultimedia: bool = false
+    pub properties: Vec<NamedProjectProperty> = []
+}
+
+pub struct ProjectPresetOverride {
+    pub name: str = ""
+    pub value: Scalar = Scalar {}
+}
+
+/// Parsed `project.json`.
+pub struct WallpaperProject {
+    pub title: str = ""
+    pub description: Option<str> = .None
+    /// Raw unvalidated `file` value from project.json; resolve with `project_resolve_entry_path`.
+    pub file: str = ""
+    pub raw_type: str = ""
+    pub preview: Option<str> = .None
+    pub dependency: Option<str> = .None
+    pub preset_is_object: bool = false
+    pub preset_string: Option<str> = .None
+    pub preset_overrides: Vec<ProjectPresetOverride> = []
+    pub general: ProjectGeneral = ProjectGeneral {}
+}
+
+pub fn parse_wallpaper_type(raw: str) -> WallpaperType {
+    let t = raw.trim()
+    if text_eq_ascii_ci(t, "scene") {
+        return .Scene
+    }
+    if text_eq_ascii_ci(t, "video") {
+        return .Video
+    }
+    if text_eq_ascii_ci(t, "web") {
+        return .Web
+    }
+    if text_eq_ascii_ci(t, "application") {
+        return .Application
+    }
+    if text_eq_ascii_ci(t, "preset") {
+        return .Preset
+    }
+    if text_eq_ascii_ci(t, "live2d") {
+        return .Live2D
+    }
+    if text_eq_ascii_ci(t, "music") {
+        return .Music
+    }
+    .Other(raw.clone())
+}
+
+priv fn file_extension_lower(path: str) -> str {
+    let t = path.trim()
+    let n = t.len()
+    let dot: Option<u64> = .None
+    let i = 0u64
+    while i < n {
+        let b = t.byte(i)
+        if b == '/' || b == '\\' {
+            dot = .None
+        } else if b == '.' {
+            dot = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(at) = dot else { return "" }
+    // A leading dot with no other dot is a hidden name, not an extension.
+    if at == 0u64 || at + 1u64 >= n {
+        return ""
+    }
+    t[at + 1u64..n].clone()
+}
+
+priv fn parse_project_property(node: std.json.DocNode) -> ProjectProperty {
+    let value = match node.get("value") {
+        .Some(v) => if v.is_null() { Scalar {} } else { json_scalar(v) },
+        .None => Scalar {},
+    }
+    ProjectProperty {
+        order: json_i32_or_default_field(node, "order")
+        text: json_string_or_default_field(node, "text")
+        property_type: json_string_or_default_field(node, "type")
+        value
+        condition: json_opt_string_field(node, "condition")
+        min: json_opt_f64_field(node, "min")
+        max: json_opt_f64_field(node, "max")
+    }
+}
+
+priv fn parse_project_general(
+    root: std.json.DocNode,
+) -> Result<ProjectGeneral, ProjectError> {
+    let general = ProjectGeneral {
+        supportsaudioprocessing: json_opt_bool_field(root, "supportsaudioprocessing") ?? false
+        supportsmultimedia: json_opt_bool_field(root, "supportsmultimedia") ?? false
+    }
+    let .Some(gnode) = root.get("general") else { return .Ok(general) }
+    if gnode.is_null() || !gnode.is_object() {
+        return .Ok(general)
+    }
+    general.supportsaudioprocessing = json_opt_bool_field(gnode, "supportsaudioprocessing") ?? false
+    general.supportsmultimedia = json_opt_bool_field(gnode, "supportsmultimedia") ?? false
+    let .Some(props) = gnode.get("properties") else { return .Ok(general) }
+    if props.is_null() || !props.is_object() {
+        return .Ok(general)
+    }
+    if props.len() > JSON_MAX_COLLECTION {
+        return .Err(.TooMany)
+    }
+    let it = props.fields()
+    while it.next(props) is .Some(field) {
+        let name = field.key_str()
+        let .Some(pnode) = props.get(name) else { continue }
+        if !pnode.is_object() {
+            continue
+        }
+        general.properties.push(NamedProjectProperty {
+            name
+            property: parse_project_property(pnode)
+        })
+    }
+    .Ok(general)
+}
+
+pub fn parse_project(text: str) -> Result<WallpaperProject, ProjectError> {
+    let doc = parse_json_object(text) catch {
+        JsonRootError.TooLarge => return .Err(.TooLarge),
+        JsonRootError.BadJson => return .Err(.BadJson),
+    }
+    let root = doc.root()
+    let preset = parse_preset(root)?
+    let general = parse_project_general(root)?
+    .Ok(WallpaperProject {
+        title: json_string_or_default_field(root, "title")
+        description: json_opt_string_field(root, "description")
+        file: json_string_or_default_field(root, "file")
+        raw_type: json_string_or_default_field(root, "type")
+        preview: json_opt_string_field(root, "preview")
+        dependency: json_opt_string_field(root, "dependency")
+        preset_is_object: preset.0
+        preset_string: preset.1
+        preset_overrides: preset.2
+        general
+    })
+}
+
+priv fn parse_preset(
+    root: std.json.DocNode,
+) -> Result<(bool, Option<str>, Vec<ProjectPresetOverride>), ProjectError> {
+    let overrides: Vec<ProjectPresetOverride> = []
+    let .Some(node) = root.get("preset") else { return .Ok((false, .None, overrides)) }
+    if node.is_null() {
+        return .Ok((false, .None, overrides))
+    }
+    if node.is_str() {
+        return .Ok((false, .Some(node.as_str() ?? ""), overrides))
+    }
+    if node.is_object() {
+        if node.len() > JSON_MAX_COLLECTION {
+            return .Err(.TooMany)
+        }
+        let it = node.fields()
+        while it.next(node) is .Some(field) {
+            let name = field.key_str()
+            let .Some(v) = node.get(name) else { continue }
+            if v.is_null() {
+                continue
+            }
+            overrides.push(ProjectPresetOverride { name, value: json_scalar(v) })
+        }
+        return .Ok((true, .None, overrides))
+    }
+    .Ok((false, .None, overrides))
+}
+
+pub fn preset_target(proj: WallpaperProject) -> Option<str> {
+    if proj.dependency is .Some(_) {
+        let dep = proj.dependency ?? ""
+        let t = dep.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if proj.preset_string is .Some(_) {
+        let s = proj.preset_string ?? ""
+        let t = s.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn preset_override_text(proj: WallpaperProject, name: str) -> Option<str> {
+    for item in proj.preset_overrides {
+        if item.name == name {
+            return .Some(json_scalar_comparable(item.value))
+        }
+    }
+    .None
+}
+
+pub fn wallpaper_type(proj: WallpaperProject) -> WallpaperType {
+    let parsed = parse_wallpaper_type(proj.raw_type)
+    if proj.raw_type.trim().is_empty() {
+        if preset_target(proj) is .Some(_) || proj.preset_overrides.len() > 0u64 {
+            return .Preset
+        }
+        let file = proj.file.trim()
+        if ends_with_ascii_ci(file, ".model3.json") {
+            return .Live2D
+        }
+        let ext = file_extension_lower(file)
+        if text_eq_ascii_ci(ext, "json") || text_eq_ascii_ci(ext, "pkg") {
+            return .Scene
+        }
+        if text_eq_ascii_ci(ext, "html") || text_eq_ascii_ci(ext, "htm") {
+            return .Web
+        }
+        if text_eq_ascii_ci(ext, "gif") || text_eq_ascii_ci(ext, "mp4")
+            || text_eq_ascii_ci(ext, "mkv") || text_eq_ascii_ci(ext, "webm")
+            || text_eq_ascii_ci(ext, "mov") || text_eq_ascii_ci(ext, "avi")
+            || text_eq_ascii_ci(ext, "m4v") || text_eq_ascii_ci(ext, "wmv")
+        {
+            return .Video
+        }
+        if text_eq_ascii_ci(ext, "exe") {
+            return .Application
+        }
+    }
+    parsed
+}
+
+/// Validates one untrusted relative path from a project file and returns it with forward
+/// slashes, no `.` segments and no `..`; the only public way to turn a file-provided relative
+/// path into a clean relative path.
+pub fn project_clean_relative(raw: str) -> Result<str, ProjectError> {
+    let trimmed = raw
+    if trimmed.is_empty() {
+        return .Err(.InvalidEntryPath)
+    }
+    if trimmed.byte(0u64) == '/' || trimmed.byte(0u64) == '\\' {
+        return .Err(.InvalidEntryPath)
+    }
+    let norm = trimmed.replace("\\", "/")
+    let clean: str = ""
+    for seg in norm.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if !safe_path_segment(seg) {
+            return .Err(.InvalidEntryPath)
+        }
+        if !clean.is_empty() {
+            clean.push("/")
+        }
+        clean.push(seg)
+    }
+    if clean.is_empty() {
+        return .Err(.InvalidEntryPath)
+    }
+    .Ok(clean)
+}
+
+/// Resolves a validated relative project path under `project_dir`.
+pub fn project_resolve_relative(raw: str, project_dir: str) -> Result<str, ProjectError> {
+    let clean = match project_clean_relative(raw) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    if project_dir.ends_with("/") || project_dir.ends_with("\\") {
+        return .Ok("${project_dir}${clean}")
+    }
+    .Ok("${project_dir}/${clean}")
+}
+
+/// Validates the untrusted `file` entry and resolves it under `project_dir`; the only public
+/// way to turn a file-provided relative path into a real path.
+pub fn project_resolve_entry_path(
+    proj: WallpaperProject, project_dir: str,
+) -> Result<str, ProjectError> {
+    project_resolve_relative(proj.file, project_dir)
+}

@@ -1,0 +1,2985 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Builds the draw list of a Wallpaper Engine scene for the D3D11 host.
+// Pure Blood: no Win32 or D3D types. The plan is encoded into a bounded binary
+// buffer that scene_render.c parses and validates again.
+
+namespace frame_blood
+
+
+
+/// Captures the scene region behind a local (non-fullscreen) composition layer.
+priv const LOCAL_COMPOSE_CAPTURE_VERT: str = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    v_ScreenCoord = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix).xyw;
+    vec2 ndc = vec2(a_TexCoord.x * 2.0 - 1.0, (1.0 - a_TexCoord.y) * 2.0 - 1.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+"#
+
+priv const LOCAL_COMPOSE_CAPTURE_FRAG: str = r#"
+uniform sampler2D g_Texture0;
+varying vec3 v_ScreenCoord;
+
+void main() {
+    vec2 ndc = v_ScreenCoord.xy / v_ScreenCoord.z;
+    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    gl_FragColor = vec4(texSample2D(g_Texture0, uv).rgb, 1.0);
+}
+"#
+
+pub fn mat4_identity() -> [f32; 16] {
+    let m = [0.0f32; 16]
+    m[0] = 1.0f32
+    m[5] = 1.0f32
+    m[10] = 1.0f32
+    m[15] = 1.0f32
+    m
+}
+
+priv fn stage_uniforms(mut out: Vec<UniformAssign>, stage: TranslatedStage) {
+    for u in stage.uniforms {
+        let exists = false
+        for i in 0..out.len() {
+            if out[i].name == u.name {
+                exists = true
+            }
+        }
+        if exists {
+            continue
+        }
+        let kind = kind_of_type(u.hlsl_type)
+        let vals = [0.0f32; 16]
+        if u.has_default {
+            if u.default_is_text {
+                let parsed = parse_floats(u.default_text)
+                let count = kind_float_count(kind)
+                for i in 0..parsed.len() {
+                    if i < 16u64 && i < count {
+                        vals[i] = parsed[i]
+                    }
+                }
+            } else {
+                let f = u.default_number.to_f32()
+                vals[0] = if std.f32.is_finite(f) { f } else { 0.0f32 }
+            }
+        }
+        out.push(UniformAssign {
+            name: u.name.clone()
+            material: u.material.clone()
+            kind
+            vals
+        })
+    }
+}
+
+pub fn uniforms_from_stages(vert: TranslatedStage, frag: TranslatedStage) -> Vec<UniformAssign> {
+    let out: Vec<UniformAssign> = []
+    stage_uniforms(mut out, vert)
+    stage_uniforms(mut out, frag)
+    out
+}
+
+pub fn set_uniform(mut list: Vec<UniformAssign>, name: str, kind: u32, vals: [f32; 16]) {
+    for i in 0..list.len() {
+        if list[i].name == name {
+            list[i].kind = kind
+            for k in 0..16u64 {
+                list[i].vals[k] = vals[k]
+            }
+            return
+        }
+    }
+    list.push(UniformAssign { name: name.clone(), kind, vals })
+}
+
+pub fn set_scalar(mut list: Vec<UniformAssign>, name: str, v: f32) {
+    let vals = [0.0f32; 16]
+    vals[0] = v
+    set_uniform(mut list, name, 0u32, vals)
+}
+
+pub fn set_vec4(mut list: Vec<UniformAssign>, name: str, x: f32, y: f32, z: f32, w: f32) {
+    let vals = [0.0f32; 16]
+    vals[0] = x
+    vals[1] = y
+    vals[2] = z
+    vals[3] = w
+    set_uniform(mut list, name, 3u32, vals)
+}
+
+pub fn set_mat4(mut list: Vec<UniformAssign>, name: str, m: [f32; 16]) {
+    set_uniform(mut list, name, 4u32, m)
+}
+
+priv fn find_uniform_index(list: [UniformAssign], material_or_name: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].material == material_or_name || list[i].name == material_or_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+
+/// Applies scene `constantshadervalues` or material constants to matching uniforms.
+pub fn apply_shader_values(mut list: Vec<UniformAssign>, values: [NamedDynamic]) {
+    for v in values {
+        let d = v.value
+        if d.is_bound {
+            continue
+        }
+        let .Some(idx) = find_uniform_index(list, v.name) else { continue }
+        let count = kind_float_count(list[idx].kind)
+        match d.value.kind {
+            .Bool => {
+                for k in 0..count {
+                    list[idx].vals[k] = if d.value.bool_value && k == 0u64 { 1.0f32 } else { 0.0f32 }
+                }
+            },
+            .Number => {
+                let f = d.value.number_value.to_f32()
+                list[idx].vals[0] = if std.f32.is_finite(f) { f } else { 0.0f32 }
+                for k in 1..count {
+                    list[idx].vals[k] = 0.0f32
+                }
+            },
+            .Text => {
+                let parsed = parse_floats(d.value.text)
+                for k in 0..count {
+                    if k < parsed.len() {
+                        list[idx].vals[k] = parsed[k]
+                    } else {
+                        list[idx].vals[k] = 0.0f32
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+
+/// Engine-supplied uniforms: identity scene matrix, the resolution of every bound
+/// texture, g_Time, g_Screen and g_TexelSize.
+pub fn with_pass_uniforms(
+    mut list: Vec<UniformAssign>, bindings: [TexBinding],
+    target_w: u32, target_h: u32, texel_w: u32, texel_h: u32,
+) {
+    let ident = mat4_identity()
+    set_mat4(mut list, "g_ModelViewProjectionMatrix", ident)
+    set_mat4(mut list, "g_ModelViewProjectionMatrixInverse", ident)
+    set_mat4(mut list, "g_EffectModelViewProjectionMatrix", ident)
+    set_mat4(mut list, "g_EffectModelViewProjectionMatrixInverse", ident)
+    set_mat4(mut list, "g_EffectTextureProjectionMatrix", ident)
+    set_mat4(mut list, "g_EffectTextureProjectionMatrixInverse", ident)
+    let pq = [0.0f32; 16]
+    pq[0] = 0.5f32
+    pq[1] = 0.5f32
+    set_uniform(mut list, "g_ParallaxPosition", 1u32, pq)
+    for b in bindings {
+        if b.name.is_empty() {
+            continue
+        }
+        let wf = b.w.to_f32()
+        let hf = b.h.to_f32()
+        set_vec4(mut list, "${b.name}Resolution", wf, hf, wf, hf)
+    }
+    let tw = if target_w == 0u32 { 1u32 } else { target_w }
+    let th = if target_h == 0u32 { 1u32 } else { target_h }
+    let xw = if texel_w == 0u32 { 1u32 } else { texel_w }
+    let xh = if texel_h == 0u32 { 1u32 } else { texel_h }
+    for i in 0..list.len() {
+        let n = list[i].name
+        if n == "g_Time" {
+            list[i].kind = 0u32
+            list[i].vals[0] = 0.0f32
+        } else if n == "g_Screen" {
+            list[i].kind = 2u32
+            list[i].vals[0] = tw.to_f32()
+            list[i].vals[1] = th.to_f32()
+            list[i].vals[2] = tw.to_f32() / th.to_f32()
+        } else if n == "g_TexelSize" {
+            list[i].kind = 1u32
+            list[i].vals[0] = 1.0f32 / xw.to_f32()
+            list[i].vals[1] = 1.0f32 / xh.to_f32()
+        } else if n == "g_TexelSizeHalf" {
+            list[i].kind = 1u32
+            list[i].vals[0] = 2.0f32 / xw.to_f32()
+            list[i].vals[1] = 2.0f32 / xh.to_f32()
+        }
+    }
+}
+
+
+
+
+// ---------------------------------------------------------------------------
+// Texture slot and combo merging (pure)
+// ---------------------------------------------------------------------------
+pub fn merge_texture_overrides(material: [Option<str>], over: [Option<str>]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let n = if material.len() > over.len() { material.len() } else { over.len() }
+    for i in 0..n {
+        let mut_pick: Option<str> = .None
+        if i < material.len() {
+            match material[i] {
+                .Some(m) => mut_pick = .Some(m.clone()),
+                .None => {},
+            }
+        }
+        if i < over.len() {
+            match over[i] {
+                .Some(o) => mut_pick = .Some(o.clone()),
+                .None => {},
+            }
+        }
+        out.push(mut_pick)
+    }
+    out
+}
+
+priv fn dynamic_to_i64(v: DynamicValue) -> i64 {
+    if v.is_bound {
+        return 0i64
+    }
+    match v.value.kind {
+        .Number => v.value.number_value.to_i64(),
+        .Bool => if v.value.bool_value { 1i64 } else { 0i64 },
+        .Text => std.num.parse_i64(v.value.text.trim().clone()) catch {
+            std.Malformed { .. } => 0i64,
+            std.Overflow { .. } => 0i64,
+        },
+        _ => 0i64,
+    }
+}
+
+priv fn apply_combo(mut out: Vec<ComboValue>, name: str, value: i64) {
+    for i in 0..out.len() {
+        if out[i].name == name {
+            out[i].value = value
+            return
+        }
+    }
+    out.push(ComboValue { name: name.clone(), value })
+}
+
+
+/// Material combos first, then the scene effect's overrides win.
+pub fn merge_combo_overrides(material: [NamedDynamic], over: [NamedDynamic]) -> Vec<ComboValue> {
+    let out: Vec<ComboValue> = []
+    for m in material {
+        apply_combo(mut out, m.name, dynamic_to_i64(m.value))
+    }
+    for o in over {
+        apply_combo(mut out, o.name, dynamic_to_i64(o.value))
+    }
+    out
+}
+
+priv fn parse_clear_color(opt: Option<DynamicValue>, props: [PropDefault]) -> [f32; 4] {
+    let out = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let .Some(d) = opt else { return out }
+    let scalar = resolve_scalar(d, props)
+    if scalar.kind != .Text {
+        return out
+    }
+    let f = parse_floats(scalar.text)
+    if f.len() >= 3u64 {
+        out[0] = if std.f32.is_finite(f[0]) { f[0] } else { 0.0f32 }
+        out[1] = if std.f32.is_finite(f[1]) { f[1] } else { 0.0f32 }
+        out[2] = if std.f32.is_finite(f[2]) { f[2] } else { 0.0f32 }
+    }
+    out
+}
+
+priv fn clone_sampler(s: SamplerInfo) -> SamplerInfo {
+    SamplerInfo {
+        name: s.name.clone()
+        hlsl_type: s.hlsl_type.clone()
+        is_cube: s.is_cube
+        is_3d: s.is_3d
+        is_comparison: s.is_comparison
+        texture_slot: s.texture_slot
+        sampler_slot: s.sampler_slot
+        default_texture: s.default_texture.clone()
+        combo: s.combo.clone()
+    }
+}
+
+priv fn pass_samplers(pair: TranslatedPair) -> Vec<SamplerInfo> {
+    let out: Vec<SamplerInfo> = []
+    for s in pair.frag.samplers {
+        let known = false
+        for i in 0..out.len() {
+            if out[i].name == s.name {
+                known = true
+            }
+        }
+        if !known {
+            out.push(clone_sampler(s))
+        }
+    }
+    for s in pair.vert.samplers {
+        let known = false
+        for i in 0..out.len() {
+            if out[i].name == s.name {
+                known = true
+            }
+        }
+        if !known {
+            out.push(clone_sampler(s))
+        }
+    }
+    out.sort_by(|a: SamplerInfo, b: SamplerInfo| {
+        if a.texture_slot < b.texture_slot {
+            return .Less
+        }
+        if a.texture_slot > b.texture_slot {
+            return .Greater
+        }
+        .Equal
+    })
+    out
+}
+
+
+// ---------------------------------------------------------------------------
+// User property defaults and bound values
+// ---------------------------------------------------------------------------
+pub fn clone_dynamic(d: DynamicValue) -> DynamicValue {
+    let u: Option<UserPropertyBinding> = .None
+    match d.user {
+        .Some(b) => {
+            u = .Some(UserPropertyBinding {
+                name: b.name.clone()
+                has_condition: b.has_condition
+                condition_comparable: b.condition_comparable.clone()
+            })
+        },
+        .None => {},
+    }
+    let unknown: Vec<str> = []
+    for k in d.unknown_fields {
+        unknown.push(k.clone())
+    }
+    DynamicValue {
+        is_bound: d.is_bound
+        value: scalar_clone(d.value)
+        user: u
+        has_script: d.has_script
+        has_scriptproperties: d.has_scriptproperties
+        has_animation: d.has_animation
+        unknown_fields: unknown
+    }
+}
+
+pub fn clone_dyn_opt(d: Option<DynamicValue>) -> Option<DynamicValue> {
+    match d {
+        .Some(v) => .Some(clone_dynamic(v)),
+        .None => .None,
+    }
+}
+
+pub struct PropDefault {
+    pub name: str = ""
+    pub value: Scalar = Scalar {}
+}
+
+pub fn scalar_clone(s: Scalar) -> Scalar {
+    Scalar {
+        kind: s.kind
+        bool_value: s.bool_value
+        number_value: s.number_value
+        text: s.text.clone()
+        number_text: s.number_text.clone()
+    }
+}
+
+pub fn project_prop_defaults(props: [NamedProjectProperty]) -> Vec<PropDefault> {
+    let out: Vec<PropDefault> = []
+    for p in props {
+        out.push(PropDefault { name: p.name.clone(), value: scalar_clone(p.property.value) })
+    }
+    out
+}
+
+
+/// Resolves a scene dynamic value: user-property bindings use the default from
+/// project.json, scripted or animated values keep their static value.
+pub fn resolve_scalar(d: DynamicValue, props: [PropDefault]) -> Scalar {
+    if !d.is_bound {
+        return scalar_clone(d.value)
+    }
+    if d.has_script || d.has_animation {
+        return scalar_clone(d.value)
+    }
+    match d.user {
+        .Some(binding) => {
+            if binding.name.is_empty() {
+                return scalar_clone(d.value)
+            }
+            for p in props {
+                if p.name == binding.name {
+                    if binding.has_condition {
+                        let on = text_eq_ascii_ci(
+                            json_scalar_comparable(p.value).trim(),
+                            binding.condition_comparable.trim(),
+                        )
+                        return Scalar { kind: .Bool, bool_value: on }
+                    }
+                    return scalar_clone(p.value)
+                }
+            }
+        },
+        .None => {},
+    }
+    scalar_clone(d.value)
+}
+
+priv fn scalar_to_bool(s: Scalar) -> Option<bool> {
+    match s.kind {
+        .Bool => .Some(s.bool_value),
+        .Number => .Some(s.number_value != 0.0f64),
+        .Text => {
+            let t = s.text.trim()
+            if text_eq_ascii_ci(t, "true") || t == "1" || text_eq_ascii_ci(t, "yes") || text_eq_ascii_ci(t, "on") {
+                return .Some(true)
+            }
+            if text_eq_ascii_ci(t, "false") || t == "0" || text_eq_ascii_ci(t, "no")
+                || text_eq_ascii_ci(t, "off") || t.is_empty()
+            {
+                return .Some(false)
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn scalar_to_f32(s: Scalar) -> Option<f32> {
+    match s.kind {
+        .Number => {
+            let v = s.number_value.to_f32()
+            if std.f32.is_finite(v) { .Some(v) } else { .None }
+        },
+        .Text => {
+            let f = parse_floats(s.text)
+            if f.len() > 0u64 && std.f32.is_finite(f[0]) { .Some(f[0]) } else { .None }
+        },
+        .Bool => .Some(if s.bool_value { 1.0f32 } else { 0.0f32 }),
+        _ => .None,
+    }
+}
+
+priv fn scalar_to_vec3(s: Scalar) -> Option<[f32; 3]> {
+    if s.kind == .Text {
+        return parse_vec3_str(s.text)
+    }
+    .None
+}
+
+priv fn scalar_to_scale(s: Scalar) -> Option<[f32; 3]> {
+    if s.kind == .Text {
+        return parse_vec3_str(s.text)
+    }
+    if s.kind == .Number {
+        let v = s.number_value.to_f32()
+        if std.f32.is_finite(v) {
+            return .Some([v, v, v])
+        }
+    }
+    .None
+}
+
+priv fn dyn_bool_opt(d: Option<DynamicValue>, props: [PropDefault]) -> Option<bool> {
+    match d {
+        .Some(v) => scalar_to_bool(resolve_scalar(v, props)),
+        .None => .None,
+    }
+}
+
+priv fn dyn_f32_opt(d: Option<DynamicValue>, props: [PropDefault]) -> Option<f32> {
+    match d {
+        .Some(v) => scalar_to_f32(resolve_scalar(v, props)),
+        .None => .None,
+    }
+}
+
+priv fn dyn_vec3_opt(d: Option<DynamicValue>, props: [PropDefault]) -> Option<[f32; 3]> {
+    match d {
+        .Some(v) => scalar_to_vec3(resolve_scalar(v, props)),
+        .None => .None,
+    }
+}
+
+priv fn dyn_scale_opt(d: Option<DynamicValue>, props: [PropDefault]) -> Option<[f32; 3]> {
+    match d {
+        .Some(v) => scalar_to_scale(resolve_scalar(v, props)),
+        .None => .None,
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Layer transforms and blend choices (pure)
+// ---------------------------------------------------------------------------
+pub fn mat4_translate(x: f32, y: f32, z: f32) -> [f32; 16] {
+    let m = [0.0f32; 16]
+    m[0] = 1.0f32
+    m[5] = 1.0f32
+    m[10] = 1.0f32
+    m[12] = x
+    m[13] = y
+    m[14] = z
+    m[15] = 1.0f32
+    m
+}
+
+pub fn mat4_scale(x: f32, y: f32, z: f32) -> [f32; 16] {
+    let m = [0.0f32; 16]
+    m[0] = x
+    m[5] = y
+    m[10] = z
+    m[15] = 1.0f32
+    m
+}
+
+pub fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out = [0.0f32; 16]
+    for col in 0..4u64 {
+        for row in 0..4u64 {
+            let sum = 0.0f32
+            for k in 0..4u64 {
+                sum += a[k * 4u64 + row] * b[col * 4u64 + k]
+            }
+            out[col * 4u64 + row] = sum
+        }
+    }
+    out
+}
+
+pub fn mat4_rotate_euler_xyz(rx: f32, ry: f32, rz: f32) -> [f32; 16] {
+    let (sx, cx) = std.f32.sin_cos(rx)
+    let (sy, cy) = std.f32.sin_cos(ry)
+    let (sz, cz) = std.f32.sin_cos(rz)
+    let rot_x = [0.0f32; 16]
+    rot_x[0] = 1.0f32
+    rot_x[5] = cx
+    rot_x[6] = sx
+    rot_x[9] = -sx
+    rot_x[10] = cx
+    rot_x[15] = 1.0f32
+    let rot_y = [0.0f32; 16]
+    rot_y[0] = cy
+    rot_y[2] = -sy
+    rot_y[5] = 1.0f32
+    rot_y[8] = sy
+    rot_y[10] = cy
+    rot_y[15] = 1.0f32
+    let rot_z = [0.0f32; 16]
+    rot_z[0] = cz
+    rot_z[1] = sz
+    rot_z[4] = -sz
+    rot_z[5] = cz
+    rot_z[10] = 1.0f32
+    rot_z[15] = 1.0f32
+    mat4_mul(mat4_mul(rot_z, rot_y), rot_x)
+}
+
+
+/// Maps world coordinates [0..w] x [0..h] (origin bottom-left, y up) to NDC [-1..1].
+pub fn mat4_scene_ortho(w: u32, h: u32) -> [f32; 16] {
+    let m = [0.0f32; 16]
+    let wf = if w == 0u32 { 1.0f32 } else { w.to_f32() }
+    let hf = if h == 0u32 { 1.0f32 } else { h.to_f32() }
+    m[0] = 2.0f32 / wf
+    m[5] = 2.0f32 / hf
+    m[10] = 1.0f32
+    m[12] = -1.0f32
+    m[13] = -1.0f32
+    m[15] = 1.0f32
+    m
+}
+
+pub fn contains_ascii_ci(s: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if s.len() < needle.len() {
+        return false
+    }
+    let found = for i in 0..(s.len() - needle.len() + 1u64) {
+        let bad = false
+        for j in 0..needle.len() {
+            let a = s.byte(i + j)
+            let b = needle.byte(j)
+            let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if al != bl {
+                bad = true
+            }
+        }
+        if !bad {
+            break true
+        }
+    } else {
+        false
+    }
+    found
+}
+
+
+/// Left, right, bottom and top of a layer in its own units for an alignment name.
+pub fn aligned_bounds(w: f32, h: f32, alignment: str) -> (f32, f32, f32, f32) {
+        let x0: f32 = 0.0f32
+    let x1: f32 = 0.0f32
+    if contains_ascii_ci(alignment, "left") {
+        x0 = 0.0f32
+        x1 = w
+    } else if contains_ascii_ci(alignment, "right") {
+        x0 = -w
+        x1 = 0.0f32
+    } else {
+        x0 = -w * 0.5f32
+        x1 = w * 0.5f32
+    }
+    let y0: f32 = 0.0f32
+    let y1: f32 = 0.0f32
+    if contains_ascii_ci(alignment, "bottom") {
+        y0 = 0.0f32
+        y1 = h
+    } else if contains_ascii_ci(alignment, "top") {
+        y0 = -h
+        y1 = 0.0f32
+    } else {
+        y0 = -h * 0.5f32
+        y1 = h * 0.5f32
+    }
+    (x0, x1, y0, y1)
+}
+
+
+/// Composite matrix of a layer: canonical [-1..1] quad -> scene NDC.
+pub fn layer_matrix(
+    ortho_w: u32, ortho_h: u32, origin: [f32; 3], scale: [f32; 3], angles: [f32; 3],
+    size: [f32; 2], alignment: str, parent: [f32; 16],
+) -> [f32; 16] {
+    let (x0, x1, y0, y1) = aligned_bounds(size[0], size[1], alignment)
+    let cx = (x0 + x1) * 0.5f32
+    let cy = (y0 + y1) * 0.5f32
+    let hx = (x1 - x0) * 0.5f32
+    let hy = (y1 - y0) * 0.5f32
+    let bounds = mat4_mul(mat4_translate(cx, cy, 0.0f32), mat4_scale(hx, hy, 1.0f32))
+    let local = mat4_mul(
+        mat4_translate(origin[0], origin[1], origin[2]),
+        mat4_mul(mat4_rotate_euler_xyz(angles[0], angles[1], angles[2]), mat4_scale(scale[0], scale[1], scale[2])),
+    )
+    let model = mat4_mul(parent, mat4_mul(local, bounds))
+    mat4_mul(mat4_scene_ortho(ortho_w, ortho_h), model)
+}
+
+
+@derive(Copy)
+pub struct ParentNode {
+    pub id: u64 = 0u64
+    pub has_parent: bool = false
+    pub parent: u64 = 0u64
+    pub origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub angles: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub visible: bool = true
+}
+
+
+/// World transform of the ancestor chain starting at `parent`, root first.
+pub fn parent_world_matrix(nodes: [ParentNode], parent: u64, has_parent: bool) -> [f32; 16] {
+    if !has_parent {
+        return mat4_identity()
+    }
+    let chain: Vec<[f32; 16]> = []
+    let cur = parent
+    let depth = 0u64
+    let walk = true
+    while walk && depth < 16u64 {
+        let found = false
+        for n in nodes {
+            if n.id == cur {
+                let local = mat4_mul(
+                    mat4_translate(n.origin[0], n.origin[1], n.origin[2]),
+                    mat4_mul(mat4_rotate_euler_xyz(n.angles[0], n.angles[1], n.angles[2]),
+                             mat4_scale(n.scale[0], n.scale[1], n.scale[2])),
+                )
+                chain.push(local)
+                if n.has_parent && n.parent != n.id {
+                    cur = n.parent
+                    found = true
+                }
+                break
+            }
+        }
+        if !found {
+            walk = false
+        }
+        depth += 1u64
+    }
+    let acc = mat4_identity()
+    let i = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        acc = mat4_mul(acc, chain[i])
+    }
+    acc
+}
+
+
+/// 0 when the ancestor walk ends normally, 1 when it hits the 16-level cap and 2 on a cycle.
+pub fn parent_chain_problem(nodes: [ParentNode], parent: u64, has_parent: bool) -> u32 {
+    if !has_parent {
+        return 0u32
+    }
+    let seen: Vec<u64> = []
+    let cur = parent
+    let depth = 0u64
+    let walk = true
+    while walk && depth < 16u64 {
+        let found = false
+        for n in nodes {
+            if n.id == cur {
+                if n.has_parent && n.parent == n.id {
+                    return 2u32
+                }
+                seen.push(cur)
+                if n.has_parent && n.parent != n.id {
+                    for s in seen {
+                        if s == n.parent {
+                            return 2u32
+                        }
+                    }
+                    cur = n.parent
+                    found = true
+                }
+                break
+            }
+        }
+        if !found {
+            walk = false
+        }
+        depth += 1u64
+    }
+    if walk {
+        return 1u32
+    }
+    0u32
+}
+
+pub fn parents_visible(nodes: [ParentNode], parent: u64, has_parent: bool) -> bool {
+    if !has_parent {
+        return true
+    }
+    let cur = parent
+    let depth = 0u64
+    let walk = true
+    while walk && depth < 16u64 {
+        let found = false
+        for n in nodes {
+            if n.id == cur {
+                if !n.visible {
+                    return false
+                }
+                if n.has_parent && n.parent != n.id {
+                    cur = n.parent
+                    found = true
+                }
+                break
+            }
+        }
+        if !found {
+            walk = false
+        }
+        depth += 1u64
+    }
+    true
+}
+
+
+/// Composite blend state: 0 normal, 1 additive, 2 multiply, 3 screen, 4 lighten,
+/// 5 darken, 6 opaque. Premultiply tweak: 0 none, 1 rgb *= a, 2 rgb = mix(1, rgb, a).
+pub fn blend_from_name(name: str) -> (u32, u32, bool) {
+    let t = name.trim()
+    if t.is_empty() || text_eq_ascii_ci(t, "normal") || text_eq_ascii_ci(t, "translucent") {
+        return (0u32, 0u32, true)
+    }
+    if text_eq_ascii_ci(t, "additive") {
+        return (1u32, 0u32, true)
+    }
+    if text_eq_ascii_ci(t, "multiply") {
+        return (2u32, 1u32, true)
+    }
+    if text_eq_ascii_ci(t, "screen") {
+        return (3u32, 1u32, true)
+    }
+    if text_eq_ascii_ci(t, "lighten") {
+        return (4u32, 1u32, true)
+    }
+    if text_eq_ascii_ci(t, "darken") {
+        return (5u32, 2u32, true)
+    }
+    if text_eq_ascii_ci(t, "opaque") || text_eq_ascii_ci(t, "none") {
+        return (6u32, 0u32, true)
+    }
+    (0u32, 0u32, false)
+}
+
+
+/// Returns (blend, premul, status) where status 0 is supported, 1 is an
+/// unsupported colorBlendMode (material blending is used instead) and 2 is an
+/// unsupported material blending name (normal is used).
+pub fn choose_blend(color_blend_mode: Option<i32>, blending: Option<str>) -> (u32, u32, u32) {
+    let material_name = match blending { .Some(b) => b, .None => "" }
+    let (mb, mp, mok) = blend_from_name(material_name)
+    let mode = match color_blend_mode { .Some(m) => m, .None => 0i32 }
+    if mode != 0i32 {
+        if mode == 1i32 || mode == 5i32 {
+            return (5u32, 2u32, 0u32)
+        }
+        if mode == 2i32 {
+            return (2u32, 1u32, 0u32)
+        }
+        if mode == 6i32 || mode == 10i32 {
+            return (4u32, 1u32, 0u32)
+        }
+        if mode == 7i32 {
+            return (3u32, 1u32, 0u32)
+        }
+        if mode == 8i32 || mode == 9i32 || mode == 31i32 {
+            return (1u32, 0u32, 0u32)
+        }
+        if mok {
+            return (mb, mp, 1u32)
+        }
+        return (0u32, 0u32, 1u32)
+    }
+    if !mok {
+        return (0u32, 0u32, 2u32)
+    }
+    (mb, mp, 0u32)
+}
+
+
+/// Render size of the scene canvas: the orthographic size capped to MAX_RT_SIDE.
+pub fn canvas_render_size(ortho_w: u32, ortho_h: u32) -> (u32, u32) {
+    let w = if ortho_w == 0u32 { 1920u32 } else { ortho_w }
+    let h = if ortho_h == 0u32 { 1080u32 } else { ortho_h }
+    let max_side = std.num.max(w, h)
+    if max_side <= MAX_RT_SIDE {
+        return (w, h)
+    }
+    let scale = MAX_RT_SIDE.to_f64() / max_side.to_f64()
+    let rw = std.f64.round(w.to_f64() * scale)
+    let rh = std.f64.round(h.to_f64() * scale)
+    let cw_max = MAX_RT_SIDE.to_f64()
+    let cw = if rw < 1.0f64 { 1u32 } else if rw > cw_max { MAX_RT_SIDE } else { rw.to_u32() }
+    let ch = if rh < 1.0f64 { 1u32 } else if rh > cw_max { MAX_RT_SIDE } else { rh.to_u32() }
+    (cw, ch)
+}
+
+pub fn fbo_size(canvas_w: u32, canvas_h: u32, scale: f64) -> (u32, u32) {
+    let s = if std.f64.is_finite(scale) && scale > 0.0f64 { scale } else { 1.0f64 }
+    let rw = std.f64.round(canvas_w.to_f64() / s)
+    let rh = std.f64.round(canvas_h.to_f64() / s)
+    let cw_max = canvas_w.to_f64()
+    let ch_max = canvas_h.to_f64()
+    let cw = if rw < 1.0f64 { 1u32 } else if rw > cw_max { canvas_w } else { rw.to_u32() }
+    let ch = if rh < 1.0f64 { 1u32 } else if rh > ch_max { canvas_h } else { rh.to_u32() }
+    (cw, ch)
+}
+
+pub fn target_fits(used_targets: u64, used_bytes: u64, w: u32, h: u32, format: u32) -> bool {
+    if used_targets >= MAX_PLAN_TARGETS || format > 1u32 {
+        return false
+    }
+    if w == 0u32 || h == 0u32 || w > MAX_RT_SIDE || h > MAX_RT_SIDE || !dimensions_ok(w, h) {
+        return false
+    }
+    let add = target_bytes(w, h, format)
+    if used_bytes > MAX_PLAN_TARGET_BYTES || add > MAX_PLAN_TARGET_BYTES - used_bytes {
+        return false
+    }
+    true
+}
+
+
+// ---------------------------------------------------------------------------
+// Plan builder state and helpers
+// ---------------------------------------------------------------------------
+priv struct BindEnv {
+    pub is_effect: bool = false
+    pub has_previous: bool = false
+    pub previous: u32 = 0u32
+    pub own_id: Option<u64> = .None
+    pub effect_id: u64 = 0u64
+    pub base: str = ""
+    pub slot0_required: bool = false
+    pub fbo_names: Vec<str> = []
+    pub fbo_targets: Vec<u32> = []
+    pub fbo_unique: Vec<bool> = []
+}
+
+priv struct PlanCtx {
+    pub plan: ScenePlan = ScenePlan {}
+    pub tex_keys: Vec<str> = []
+    pub tex_bytes: u64 = 0u64
+    pub target_bytes_used: u64 = 0u64
+    pub pool_keys: Vec<str> = []
+    pub pool_targets: Vec<u32> = []
+    pub ortho_w: u32 = 0u32
+    pub ortho_h: u32 = 0u32
+    pub props: Vec<PropDefault> = []
+    pub layer_count: u64 = 0u64
+    pub pnodes: Vec<ParentNode> = []
+    /// 0 unknown, 1 not an atlas, 2 parts atlas; indexed like plan.textures.
+    pub puppet_atlas: Vec<u8> = []
+    /// Parsed effect files, cached once per scene (0 missing, 1 bad, 2 ok).
+    pub effect_paths: Vec<str> = []
+    pub effect_states: Vec<u8> = []
+    pub effect_defs: Vec<EffectDefinition> = []
+}
+
+priv fn ctx_puppet_is_atlas(mut ctx: PlanCtx, index: u32) -> bool {
+    let i = index.to_u64()
+    if i >= ctx.plan.textures.len() {
+        return true
+    }
+    if ctx.puppet_atlas.len() <= i {
+        let need = i + 1u64
+        ctx.puppet_atlas.reserve(need - ctx.puppet_atlas.len())
+        while ctx.puppet_atlas.len() < need {
+            ctx.puppet_atlas.push(0u8)
+        }
+    }
+    if ctx.puppet_atlas[i] == 0u8 {
+        let w = ctx.plan.textures[i].w
+        let h = ctx.plan.textures[i].h
+        let atlas = puppet_texture_is_atlas(w, h, ctx.plan.textures[i].rgba.view_of())
+        ctx.puppet_atlas[i] = if atlas { 2u8 } else { 1u8 }
+    }
+    ctx.puppet_atlas[i] == 2u8
+}
+
+priv fn ctx_partial(mut ctx: PlanCtx, text: str) {
+    ctx.plan.notes.push(SceneNote { text: text.clone(), partial: true })
+}
+
+priv fn ctx_info(mut ctx: PlanCtx, text: str) {
+    ctx.plan.notes.push(SceneNote { text: text.clone(), partial: false })
+}
+
+priv fn ctx_add_target(mut ctx: PlanCtx, w: u32, h: u32, format: u32) -> Option<u32> {
+    if !target_fits(ctx.plan.targets.len(), ctx.target_bytes_used, w, h, format) {
+        return .None
+    }
+    let idx = ctx.plan.targets.len()
+    ctx.target_bytes_used += target_bytes(w, h, format)
+    ctx.plan.targets.push(PlanTarget { w, h, format })
+    .Some(idx.to_u32())
+}
+
+priv fn ctx_alloc_pool(mut ctx: PlanCtx, key: str, w: u32, h: u32, format: u32) -> Option<u32> {
+    for i in 0..ctx.pool_keys.len() {
+        if ctx.pool_keys[i] == key {
+            return .Some(ctx.pool_targets[i])
+        }
+    }
+    match ctx_add_target(mut ctx, w, h, format) {
+        .Some(t) => {
+            ctx.pool_keys.push(key.clone())
+            ctx.pool_targets.push(t)
+            .Some(t)
+        },
+        .None => .None,
+    }
+}
+
+priv fn ctx_rollback_targets(mut ctx: PlanCtx, target_len: u64, pool_len: u64, bytes_old: u64) {
+    while ctx.plan.targets.len() > target_len {
+        let _ = ctx.plan.targets.pop() catch {
+            std.NotFound { .. } => break,
+        }
+    }
+    while ctx.pool_keys.len() > pool_len {
+        let _ = ctx.pool_keys.pop() catch {
+            std.NotFound { .. } => break,
+        }
+        let _ = ctx.pool_targets.pop() catch {
+            std.NotFound { .. } => break,
+        }
+    }
+    ctx.target_bytes_used = bytes_old
+}
+
+priv fn ctx_rollback_passes(mut ctx: PlanCtx, pass_len: u64) {
+    while ctx.plan.passes.len() > pass_len {
+        let _ = ctx.plan.passes.pop() catch {
+            std.NotFound { .. } => break,
+        }
+    }
+}
+
+priv fn ctx_add_texture(mut ctx: PlanCtx, key: str, move t: DecodedTex) -> Option<u32> {
+    for i in 0..ctx.tex_keys.len() {
+        if ctx.tex_keys[i] == key {
+            return .Some(i.to_u32())
+        }
+    }
+    if ctx.plan.textures.len() >= MAX_PLAN_TEXTURES {
+        return .None
+    }
+    let bytes = t.pixels.len()
+    if ctx.tex_bytes > MAX_PLAN_TEX_BYTES || bytes > MAX_PLAN_TEX_BYTES - ctx.tex_bytes {
+        return .None
+    }
+    ctx.tex_bytes += bytes
+    ctx.tex_keys.push(key.clone())
+    ctx.plan.textures.push(PlanTexture { w: t.w, h: t.h, rgba: t.pixels, flags: t.flags, frames: t.frames })
+    .Some((ctx.plan.textures.len() - 1u64).to_u32())
+}
+
+priv fn tex_dims(ctx: PlanCtx, kind: u32, index: u32) -> (u32, u32) {
+    if kind == 1u32 && index.to_u64() < ctx.plan.targets.len() {
+        let t = ctx.plan.targets[index.to_u64()]
+        return (t.w, t.h)
+    }
+    if kind == 0u32 && index.to_u64() < ctx.plan.textures.len() {
+        let t = ctx.plan.textures[index.to_u64()]
+        return (t.w, t.h)
+    }
+    (1u32, 1u32)
+}
+
+priv fn target_binding(ctx: PlanCtx, index: u32) -> TexBinding {
+    let (w, h) = tex_dims(ctx, 1u32, index)
+    TexBinding { kind: 1u32, index, w, h, slot: 0u32, sampler: 1u32 }
+}
+
+pub fn sampler_mode_from_flags(flags: u32) -> u32 {
+    let clamp = if (flags & 2u32) != 0u32 { 1u32 } else { 0u32 }
+    let nearest = if (flags & 1u32) != 0u32 { 2u32 } else { 0u32 }
+    clamp + nearest
+}
+
+priv fn scan_texture_slot(name: str) -> Option<u32> {
+    if !name.starts_with("g_Texture") || name.len() <= 9u64 {
+        return .None
+    }
+    let rest = name[9u64..name.len()].clone()
+    let value = 0u64
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        value = value * 10u64 + (c - '0').to_u64()
+        if value > 15u64 {
+            return .None
+        }
+    }
+    .Some(value.to_u32())
+}
+
+pub struct SamplerAnnot {
+    pub slot: u32 = 0u32
+    pub combo: str = ""
+    pub default_texture: str = ""
+}
+
+priv fn find_sub(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 || s.len() < needle.len() || from > s.len() - needle.len() {
+        return .None
+    }
+    let i = from
+    while i + needle.len() <= s.len() {
+        let ok = true
+        for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                ok = false
+            }
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn annotation_string(ann: str, key: str) -> str {
+    let pat = "\"${key}\""
+    let .Some(k) = find_sub(ann, pat, 0u64) else { return "" }
+    let i = k + pat.len()
+    while i < ann.len() && ann.byte(i) != ':' {
+        i += 1u64
+    }
+    if i >= ann.len() {
+        return ""
+    }
+    i += 1u64
+    while i < ann.len() && (ann.byte(i) == ' ' || ann.byte(i) == '\t') {
+        i += 1u64
+    }
+    if i >= ann.len() || ann.byte(i) != '"' {
+        return ""
+    }
+    let start = i + 1u64
+    let j = start
+    while j < ann.len() && ann.byte(j) != '"' {
+        j += 1u64
+    }
+    if j <= start || j > ann.len() {
+        return ""
+    }
+    ann[start..j].clone()
+}
+
+priv fn scan_sampler_source(src: str, mut out: Vec<SamplerAnnot>) {
+    let seq = 0u32
+    for line in src.lines() {
+        let t = line.trim()
+        if !t.starts_with("uniform ") {
+            continue
+        }
+        let .Some(semi) = find_sub(t, ";", 0u64) else { continue }
+        let decl = t[8u64..semi].clone()
+        let .Some(sp) = find_sub(decl, " ", 0u64) else { continue }
+        let ty = decl[0..sp].clone()
+        if !ty.contains("sampler") {
+            continue
+        }
+        let rest = decl[sp..decl.len()].trim().clone()
+        let name_end = rest.len()
+        for i in 0..rest.len() {
+            let c = rest.byte(i)
+            if c == ' ' || c == '\t' {
+                name_end = i
+                break
+            }
+        }
+        let name = if name_end < rest.len() { rest[0..name_end].clone() } else { rest.clone() }
+        let slot = match scan_texture_slot(name) { .Some(v) => v, .None => seq }
+        seq += 1u32
+        let ann = match find_sub(line, "//", 0u64) {
+            .Some(pos) => line[pos + 2u64..line.len()].clone(),
+            .None => "",
+        }
+        let combo = if ann.is_empty() { "" } else { annotation_string(ann, "combo") }
+        let def = if ann.is_empty() { "" } else { annotation_string(ann, "default") }
+        let found = false
+        for i in 0..out.len() {
+            if out[i].slot == slot {
+                found = true
+                if out[i].combo.is_empty() && !combo.is_empty() {
+                    out[i].combo = combo.clone()
+                }
+                if out[i].default_texture.is_empty() && !def.is_empty() {
+                    out[i].default_texture = def.clone()
+                }
+            }
+        }
+        if !found {
+            out.push(SamplerAnnot { slot, combo, default_texture: def })
+        }
+    }
+}
+
+
+/// Reads sampler annotations (`combo`, `default`) from raw vertex and fragment shader text.
+pub fn scan_sampler_annotations(vert: str, frag: str) -> Vec<SamplerAnnot> {
+    let out: Vec<SamplerAnnot> = []
+    scan_sampler_source(vert, mut out)
+    scan_sampler_source(frag, mut out)
+    out
+}
+
+priv fn slot_has_texture(
+    slot: u64, merged: [Option<str>], binds: [EffectBind], annots: [SamplerAnnot],
+    is_effect: bool, has_previous: bool,
+) -> bool {
+    for b in binds {
+        if b.index.to_u64() == slot && !b.name.trim().is_empty() {
+            return true
+        }
+    }
+    if slot < merged.len() {
+        match merged[slot] {
+            .Some(n) => if !n.trim().is_empty() {
+                return true
+            },
+            .None => {},
+        }
+    }
+    if slot == 0u64 && is_effect && has_previous {
+        return true
+    }
+    for a in annots {
+        if a.slot.to_u64() == slot && !a.default_texture.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+
+/// Adds the sampler-driven combos (`MASK`, `OPACITYMASK`, ...) declared in shader texture
+/// annotations: a sampler combo is 1 when its slot has a texture, 0 otherwise. Explicit
+/// material/effect combos always win.
+priv fn effective_combos(
+    base: [ComboValue], material_textures: [Option<str>], override_textures: [Option<str>],
+    binds: [EffectBind], annots: [SamplerAnnot], is_effect: bool, has_previous: bool,
+) -> Vec<ComboValue> {
+    let out: Vec<ComboValue> = []
+    for c in base {
+        out.push(ComboValue { name: c.name.clone(), value: c.value })
+    }
+    let merged = merge_texture_overrides(material_textures, override_textures)
+    for a in annots {
+        let combo = a.combo.trim()
+        if combo.is_empty() {
+            continue
+        }
+        let exists = false
+        for i in 0..out.len() {
+            if out[i].name == combo {
+                exists = true
+            }
+        }
+        if exists {
+            continue
+        }
+        let bound = slot_has_texture(a.slot.to_u64(), merged, binds, annots, is_effect, has_previous)
+        out.push(ComboValue { name: combo.clone(), value: if bound { 1i64 } else { 0i64 } })
+    }
+    out
+}
+
+
+/// Layer render target size: the layer quad size capped to MAX_RT_SIDE (preserving aspect).
+pub fn layer_rt_size(w: f32, h: f32) -> (u32, u32) {
+    let wf = if std.f32.is_finite(w) && w > 0.0f32 { w } else { 1.0f32 }
+    let hf = if std.f32.is_finite(h) && h > 0.0f32 { h } else { 1.0f32 }
+    let rw = std.f32.round(wf)
+    let rh = std.f32.round(hf)
+    let cw = if rw < 1.0f32 { 1u32 } else if rw > 16384.0f32 { 16384u32 } else { rw.to_u32() }
+    let ch = if rh < 1.0f32 { 1u32 } else if rh > 16384.0f32 { 16384u32 } else { rh.to_u32() }
+    let max_side = std.num.max(cw, ch)
+    if max_side <= MAX_RT_SIDE {
+        return (cw, ch)
+    }
+    let s = MAX_RT_SIDE.to_f32() / max_side.to_f32()
+    let nw = std.f32.round(cw.to_f32() * s)
+    let nh = std.f32.round(ch.to_f32() * s)
+    let ow = if nw < 1.0f32 { 1u32 } else if nw > MAX_RT_SIDE.to_f32() { MAX_RT_SIDE } else { nw.to_u32() }
+    let oh = if nh < 1.0f32 { 1u32 } else if nh > MAX_RT_SIDE.to_f32() { MAX_RT_SIDE } else { nh.to_u32() }
+    (ow, oh)
+}
+
+
+/// True when a puppet texture looks like a sheet of detached parts rather than one
+/// assembled picture: either several significant opaque islands or almost no opaque coverage.
+///
+/// Limits: this is an alpha-occupancy heuristic, not object recognition. It can miss a
+/// single detached part large enough to pass the coverage test (then the layer is drawn flat),
+/// can reject sparse single-subject line art as an atlas (then the layer is skipped), treats
+/// opaque rectangular pictures as coherent, and inspects only the page pixels, not the
+/// puppet mesh or its rest-pose bones.
+pub fn puppet_texture_is_atlas(w: u32, h: u32, pixels: [u8]) -> bool {
+    if w == 0u32 || h == 0u32 {
+        return true
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu
+    if total == 0u64 || pixels.len() < total * 4u64 {
+        return true
+    }
+    let max_side = std.num.max(w, h)
+    // About 64 cells along the longest side keeps the flood fill cheap on 4K atlases.
+    let step_u = max_side / 64u32
+    let step = if step_u < 1u32 { 1u32 } else { step_u }
+    let step64 = step.to_u64()
+    let gw = (wu + step64 - 1u64) / step64
+    let gh = (hu + step64 - 1u64) / step64
+    let cells = gw * gh
+    let mask: Vec<u8> = std.Vec.filled(cells, 0u8)
+    let opaque_total = 0u64
+    for y in 0..hu {
+        let gy = y / step64
+        for x in 0..wu {
+            let at = (y * wu + x) * 4u64 + 3u64
+            // Alpha 8/255 ignores faint antialiasing halo and compression noise.
+            if pixels[at] > 8u8 {
+                opaque_total += 1u64
+                let gx = x / step64
+                mask[gy * gw + gx] = 1u8
+            }
+        }
+    }
+    // Less than 5% opaque pixels is a single small part rather than a full subject.
+    if opaque_total * 20u64 < total {
+        return true
+    }
+    // An island must cover both 4 cells and 1% of the grid to count as a real part.
+    let threshold = std.num.max(4u64, cells / 100u64)
+    let visited: Vec<u8> = std.Vec.filled(cells, 0u8)
+    let queue: Vec<u64> = []
+    let big = 0u64
+    for start in 0..cells {
+        if mask[start] == 0u8 || visited[start] != 0u8 {
+            continue
+        }
+        queue.clear()
+        queue.push(start)
+        visited[start] = 1u8
+        let head = 0u64
+        let count = 0u64
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1u64
+            count += 1u64
+            let cx = cur % gw
+            let cy = cur / gw
+            if cx > 0u64 {
+                let n = cur - 1u64
+                if mask[n] != 0u8 && visited[n] == 0u8 {
+                    visited[n] = 1u8
+                    queue.push(n)
+                }
+            }
+            if cx + 1u64 < gw {
+                let n = cur + 1u64
+                if mask[n] != 0u8 && visited[n] == 0u8 {
+                    visited[n] = 1u8
+                    queue.push(n)
+                }
+            }
+            if cy > 0u64 {
+                let n = cur - gw
+                if mask[n] != 0u8 && visited[n] == 0u8 {
+                    visited[n] = 1u8
+                    queue.push(n)
+                }
+            }
+            if cy + 1u64 < gh {
+                let n = cur + gw
+                if mask[n] != 0u8 && visited[n] == 0u8 {
+                    visited[n] = 1u8
+                    queue.push(n)
+                }
+            }
+        }
+        if count >= threshold {
+            big += 1u64
+        }
+    }
+    // Two or more substantial islands mean the texture is a parts atlas.
+    big >= 2u64
+}
+
+priv fn fbo_lookup(env: BindEnv, layer_id: u64, effect_id: u64, name: str) -> Option<u32> {
+    let t = name.trim()
+    for i in 0..env.fbo_names.len() {
+        if text_eq_ascii_ci(env.fbo_names[i], t) {
+            return .Some(env.fbo_targets[i])
+        }
+        if env.fbo_unique[i] {
+            let alias = "${env.fbo_names[i]}_${layer_id}_${effect_id}"
+            if text_eq_ascii_ci(alias, t) {
+                return .Some(env.fbo_targets[i])
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_composite_id(name: str) -> Option<u64> {
+    let prefix = "_rt_imageLayerComposite_"
+    let t = name.trim()
+    if !starts_with_ascii_ci(t, prefix) {
+        return .None
+    }
+    let rest = t[prefix.len()..t.len()].clone()
+    let value = 0u64
+    let digits = 0u64
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c >= '0' && c <= '9' {
+            if digits >= 12u64 || value > 1800000000000u64 {
+                return .None
+            }
+            value = value * 10u64 + (c - '0').to_u64()
+            digits += 1u64
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn cached_tex_binding(ctx: PlanCtx, key: str) -> Option<TexBinding> {
+    for i in 0..ctx.tex_keys.len() {
+        if ctx.tex_keys[i] == key {
+            let idx = i.to_u32()
+            let (w, h) = tex_dims(ctx, 0u32, idx)
+            let flags = ctx.plan.textures[idx.to_u64()].flags
+            return .Some(TexBinding { kind: 0u32, index: idx, w, h, slot: 0u32, sampler: sampler_mode_from_flags(flags) })
+        }
+    }
+    .None
+}
+
+priv fn resolve_ref(
+    mut ctx: PlanCtx, archive: PkgArchive, assets_dir: str, raw: str, env: BindEnv,
+) -> Result<TexBinding, str> needs { std.sys.Fs } {
+    let name = raw.trim().clone()
+    if name.is_empty() {
+        return .Err("texture reference is empty")
+    }
+    if text_eq_ascii_ci(name, "previous") {
+        if env.is_effect && env.has_previous {
+            return .Ok(target_binding(ctx, env.previous))
+        }
+        return .Err("texture 'previous' is not available here")
+    }
+    if text_eq_ascii_ci(name, "_rt_FullFrameBuffer") || text_eq_ascii_ci(name, "_rt_MipMappedFrameBuffer") {
+        return .Ok(target_binding(ctx, 0u32))
+    }
+    if starts_with_ascii_ci(name, "_rt_imageLayerComposite") {
+        let .Some(cid) = parse_composite_id(name) else {
+            return .Err("malformed layer composite reference")
+        }
+        match env.own_id {
+            .Some(own) => {
+                if own == cid && env.is_effect && env.has_previous {
+                    return .Ok(target_binding(ctx, env.previous))
+                }
+                return .Err("reads another layer's composited image, which is not supported")
+            },
+            .None => return .Err("reads another layer's composited image, which is not supported"),
+        }
+    }
+    if starts_with_ascii_ci(name, "_rt_") || starts_with_ascii_ci(name, "_alias_") {
+        let layer_id = match env.own_id { .Some(v) => v, .None => 0u64 }
+        match fbo_lookup(env, layer_id, env.effect_id, name) {
+            .Some(t) => return .Ok(target_binding(ctx, t)),
+            .None => return .Err("uses an unknown render target '${name}'"),
+        }
+    }
+    let candidates = tex_candidate_paths(name)
+    for c in candidates {
+        if cached_tex_binding(ctx, "pkg:${c}") is .Some(b) {
+            return .Ok(b)
+        }
+    }
+    for i in 0..candidates.len() {
+        let c = candidates[i].clone()
+        if cached_tex_binding(ctx, "asset:${c}") is .Some(b) {
+            return .Ok(b)
+        }
+    }
+    if !env.base.is_empty() {
+        for i in 0..candidates.len() {
+            let c = "${env.base}/${candidates[i]}"
+            if cached_tex_binding(ctx, "effect:${c}") is .Some(b) {
+                return .Ok(b)
+            }
+        }
+    }
+    match find_tex_named(archive, assets_dir, env.base, name) {
+        .Some((key, bytes)) => {
+            let .Some((tw, th)) = tex_header_size(bytes.view_of()) else {
+                return .Err("texture '${name}' is missing or cannot be decoded")
+            }
+            let need = tw.to_u64() * th.to_u64() * 4u64
+            if ctx.plan.textures.len() >= MAX_PLAN_TEXTURES
+                || ctx.tex_bytes > MAX_PLAN_TEX_BYTES
+                || need > MAX_PLAN_TEX_BYTES - ctx.tex_bytes
+            {
+                return .Err("texture memory limit reached")
+            }
+            let decoded = match load_tex_rgba(bytes.view_of()) {
+                .Ok(t) => t,
+                .Err(_) => return .Err("texture '${name}' is missing or cannot be decoded"),
+            }
+            match ctx_add_texture(mut ctx, key, decoded) {
+                .Some(idx) => {
+                    let (w, h) = tex_dims(ctx, 0u32, idx)
+                    let flags = ctx.plan.textures[idx.to_u64()].flags
+                    .Ok(TexBinding { kind: 0u32, index: idx, w, h, slot: 0u32, sampler: sampler_mode_from_flags(flags) })
+                },
+                .None => .Err("texture memory limit reached"),
+            }
+        },
+        .None => .Err("texture '${name}' is missing or cannot be decoded"),
+    }
+}
+
+priv fn build_bindings(
+    mut ctx: PlanCtx, pair: TranslatedPair, material_textures: [Option<str>],
+    override_textures: [Option<str>], binds: [EffectBind], archive: PkgArchive, assets_dir: str, env: BindEnv,
+) -> Result<Vec<TexBinding>, str> needs { std.sys.Fs } {
+    let out: Vec<TexBinding> = []
+    let samplers = pass_samplers(pair)
+    let slots = merge_texture_overrides(material_textures, override_textures)
+    for s in samplers {
+        if s.is_cube || s.is_3d {
+            return .Err("sampler '${s.name}' uses a cube or 3D texture, which is not supported")
+        }
+        let slot = s.texture_slot.to_u64()
+        let name = s.name.clone()
+        let requested: str = ""
+        let have = false
+        for b in binds {
+            if b.index.to_u64() == slot && !b.name.trim().is_empty() {
+                requested = b.name.clone()
+                have = true
+            }
+        }
+        if !have && slot < slots.len() {
+            match slots[slot] {
+                .Some(n) => if !n.trim().is_empty() {
+                    requested = n.clone()
+                    have = true
+                },
+                .None => {},
+            }
+        }
+        if !have {
+            if slot == 0u64 && env.is_effect && env.has_previous {
+                requested = "previous"
+                have = true
+            } else if !s.default_texture.trim().is_empty() {
+                requested = s.default_texture.clone()
+                have = true
+            }
+        }
+        if have {
+            match resolve_ref(mut ctx, archive, assets_dir, requested, env) {
+                .Ok(b) => {
+                    out.push(TexBinding {
+                        name, kind: b.kind, index: b.index, w: b.w, h: b.h,
+                        slot: s.texture_slot, sampler: b.sampler,
+                    })
+                },
+                .Err(msg) => return .Err(msg),
+            }
+        } else {
+            if slot == 0u64 && env.slot0_required {
+                return .Err("the layer material has no base texture")
+            }
+            out.push(TexBinding { name, kind: 2u32, index: 0u32, w: 1u32, h: 1u32, slot: s.texture_slot, sampler: 1u32 })
+        }
+    }
+    .Ok(out)
+}
+
+priv fn resolved_named(values: [NamedDynamic], props: [PropDefault]) -> Vec<NamedDynamic> {
+    let out: Vec<NamedDynamic> = []
+    for v in values {
+        let s = resolve_scalar(v.value, props)
+        let dv = DynamicValue { is_bound: false, value: s }
+        out.push(NamedDynamic { name: v.name.clone(), value: dv })
+    }
+    out
+}
+
+priv fn consume_flags(uniforms: [UniformAssign]) -> (bool, bool, bool) {
+    let color = false
+    let bright = false
+    let alpha = false
+    for u in uniforms {
+        if u.name == "g_Color4" {
+            color = true
+            bright = true
+            alpha = true
+        } else if u.name == "g_Color" || u.name == "g_Color3" {
+            color = true
+            bright = true
+        } else if u.name == "g_Brightness" {
+            bright = true
+        } else if u.name == "g_UserAlpha" || u.name == "g_Alpha" {
+            alpha = true
+        }
+    }
+    (color, bright, alpha)
+}
+
+priv fn apply_layer_look(mut uniforms: Vec<UniformAssign>, color: [f32; 3], brightness: f32, alpha: f32) {
+    let cr = color[0] * brightness
+    let cg = color[1] * brightness
+    let cb = color[2] * brightness
+    for i in 0..uniforms.len() {
+        let n = uniforms[i].name
+        if n == "g_Color4" {
+            uniforms[i].kind = 3u32
+            uniforms[i].vals[0] = cr
+            uniforms[i].vals[1] = cg
+            uniforms[i].vals[2] = cb
+            uniforms[i].vals[3] = alpha
+        } else if n == "g_Color" || n == "g_Color3" {
+            uniforms[i].kind = 2u32
+            uniforms[i].vals[0] = cr
+            uniforms[i].vals[1] = cg
+            uniforms[i].vals[2] = cb
+        } else if n == "g_Brightness" {
+            uniforms[i].kind = 0u32
+            uniforms[i].vals[0] = brightness
+        } else if n == "g_UserAlpha" || n == "g_Alpha" {
+            uniforms[i].kind = 0u32
+            uniforms[i].vals[0] = alpha
+        }
+    }
+}
+
+priv fn is_flat_shader(name: str) -> bool {
+    text_eq_ascii_ci(last_segment(name).trim(), "flat")
+}
+
+priv fn dyn_has_anim(d: Option<DynamicValue>) -> bool {
+    match d {
+        .Some(v) => v.has_animation,
+        .None => false,
+    }
+}
+
+priv fn note_anim_if(mut ctx: PlanCtx, label: str, prop: str, d: Option<DynamicValue>) {
+    if dyn_has_anim(d) {
+        ctx_partial(mut ctx, "layer '${label}': ${prop} is animated; drawn at its static value")
+    }
+}
+
+priv fn parse_fbo_format(raw: str) -> (u32, bool) {
+    let t = raw.trim()
+    if t.is_empty() || text_eq_ascii_ci(t, "rgba8888") || text_eq_ascii_ci(t, "rgba_backbuffer") {
+        return (0u32, true)
+    }
+    if text_eq_ascii_ci(t, "rg88") {
+        return (1u32, true)
+    }
+    (0u32, false)
+}
+
+priv fn copy_compatible(ctx: PlanCtx, a: u32, b: u32) -> bool {
+    if a.to_u64() >= ctx.plan.targets.len() || b.to_u64() >= ctx.plan.targets.len() {
+        return false
+    }
+    let ta = ctx.plan.targets[a.to_u64()]
+    let tb = ctx.plan.targets[b.to_u64()]
+    ta.w == tb.w && ta.h == tb.h && ta.format == tb.format
+}
+
+priv fn resolve_effect_target(env: BindEnv, layer_id: u64, effect_id: u64, raw: str, input: u32) -> Option<u32> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if text_eq_ascii_ci(t, "previous") {
+        return .Some(input)
+    }
+    if text_eq_ascii_ci(t, "_rt_FullFrameBuffer") || text_eq_ascii_ci(t, "_rt_MipMappedFrameBuffer") {
+        return .Some(0u32)
+    }
+    fbo_lookup(env, layer_id, effect_id, t)
+}
+
+priv fn finish_pass_uniforms(
+    mut pass: ScenePass, vert: TranslatedStage, frag: TranslatedStage, values: [NamedDynamic],
+    layer_w: u32, layer_h: u32, target_w: u32, target_h: u32,
+) {
+    let uniforms = uniforms_from_stages(vert, frag)
+    apply_shader_values(mut uniforms, values)
+    with_pass_uniforms(mut uniforms, pass.textures, target_w, target_h, layer_w, layer_h)
+    pass.uniforms = uniforms
+}
+
+priv fn apply_combo_dynamics(mut out: Vec<ComboValue>, values: [NamedDynamic]) {
+    for v in values {
+        apply_combo(mut out, v.name, dynamic_to_i64(v.value))
+    }
+}
+
+priv fn append_effect(
+    mut ctx: PlanCtx, archive: PkgArchive, assets_dir: str, includes: [ShaderFile],
+    fx: SceneEffect, obj: SceneObject, input: u32, output: u32, layer_w: u32, layer_h: u32,
+    layer_alpha: f32, is_compose: bool, label: str,
+) -> Option<u32> needs { std.sys.Fs } {
+    if fx.file.trim().is_empty() {
+        ctx_partial(mut ctx, "effect on layer '${label}' has no file; skipped")
+        return .None
+    }
+    let path_label = fx.file.trim().clone()
+    match fx.visible {
+        .Some(v) => {
+            let b = dyn_bool_opt(.Some(clone_dynamic(v)), ctx.props) ?? true
+            if !b {
+                return .None
+            }
+            if v.has_animation || v.has_script {
+                ctx_partial(mut ctx, "effect '${path_label}': visibility is animated or scripted; drawn at its static value")
+            }
+        },
+        .None => {},
+    }
+    let base = effect_asset_base(fx.file)
+    let cache_idx: u64 = for i in 0..ctx.effect_paths.len() {
+        if text_eq_ascii_ci(ctx.effect_paths[i], path_label) {
+            break i
+        }
+    } else {
+        ctx.effect_paths.len()
+    }
+    if cache_idx == ctx.effect_paths.len() {
+        ctx.effect_paths.push(path_label.clone())
+        let state = 0u8
+        let def = EffectDefinition {}
+        match asset_text(archive, assets_dir, "", fx.file) {
+            .Some(eff_text) => {
+                match parse_effect(eff_text) {
+                    .Ok(e) => {
+                        def = e
+                        state = 2u8
+                    },
+                    .Err(_) => state = 1u8,
+                }
+            },
+            .None => state = 0u8,
+        }
+        ctx.effect_states.push(state)
+        ctx.effect_defs.push(def)
+    }
+    let eff_state = ctx.effect_states[cache_idx]
+    if eff_state == 0u8 {
+        ctx_partial(mut ctx, "effect '${path_label}' is missing; skipped")
+        return .None
+    }
+    if eff_state == 1u8 {
+        ctx_partial(mut ctx, "effect '${path_label}' cannot be parsed; skipped")
+        return .None
+    }
+    let eff = clone_effect_definition(ctx.effect_defs[cache_idx])
+    if eff.passes.len() == 0u64 {
+        ctx_partial(mut ctx, "effect '${path_label}' has no passes; skipped")
+        return .None
+    }
+    if eff.fbos.len() > MAX_EFFECT_FBOS {
+        ctx_partial(mut ctx, "effect '${path_label}' has ${eff.fbos.len()} FBOs (limit ${MAX_EFFECT_FBOS}); skipped")
+        return .None
+    }
+    if eff.passes.len() > MAX_EFFECT_PASSES {
+        ctx_partial(mut ctx, "effect '${path_label}' has ${eff.passes.len()} passes (limit ${MAX_EFFECT_PASSES}); skipped")
+        return .None
+    }
+    let too_many_binds = false
+    for p in eff.passes {
+        if p.bind.len() > MAX_EFFECT_BINDS {
+            too_many_binds = true
+        }
+    }
+    if too_many_binds {
+        ctx_partial(mut ctx, "effect '${path_label}' has a pass with more than ${MAX_EFFECT_BINDS} binds; skipped")
+        return .None
+    }
+    let layer_id = match obj.id { .Some(v) => v, .None => 0u64 }
+    let effect_id = match fx.id { .Some(v) => v, .None => 0u64 }
+    let saved_targets = ctx.plan.targets.len()
+    let saved_pool = ctx.pool_keys.len()
+    let saved_bytes = ctx.target_bytes_used
+    let saved_passes = ctx.plan.passes.len()
+    let saved_groups = ctx.plan.groups.len()
+    // FBOs read before any pass of this effect writes them keep state between frames.
+    // The cap checks above bound FBOs x passes x binds; stop each FBO at its first read-before-write.
+    let stateful: Vec<bool> = []
+    for fi in 0..eff.fbos.len() {
+        let fname = eff.fbos[fi].name.clone()
+        let written: Vec<str> = []
+        let is_state = false
+        if !fname.trim().is_empty() {
+            let fx_name = fname.trim().clone()
+            let scan = true
+            for pi in 0..eff.passes.len() {
+                if !scan {
+                    break
+                }
+                let p = eff.passes[pi]
+                for bi in 0..p.bind.len() {
+                    let b = p.bind[bi]
+                    let bn = b.name.trim().clone()
+                    if !bn.is_empty() && !text_eq_ascii_ci(bn, "previous") && text_eq_ascii_ci(bn, fx_name) {
+                        let was_written = false
+                        for w in written {
+                            if text_eq_ascii_ci(w, bn) {
+                                was_written = true
+                            }
+                        }
+                        if !was_written {
+                            is_state = true
+                            scan = false
+                            break
+                        }
+                    }
+                }
+                if scan {
+                    match p.target {
+                        .Some(t) => if !t.trim().is_empty() {
+                            written.push(t.trim().clone())
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+        stateful.push(is_state)
+    }
+    let fbo_targets: Vec<u32> = []
+    let fbo_unique: Vec<bool> = []
+    let fbo_names: Vec<str> = []
+    let setup_failed = false
+    for fi in 0..eff.fbos.len() {
+        let f = eff.fbos[fi]
+        fbo_names.push(f.name.clone())
+        if f.name.trim().is_empty() {
+            fbo_targets.push(0u32)
+            fbo_unique.push(false)
+            continue
+        }
+        let (fw, fh) = fbo_size(layer_w, layer_h, f.scale)
+        let (fmt, fmt_ok) = parse_fbo_format(f.format)
+        if !fmt_ok {
+            ctx_partial(mut ctx, "effect '${path_label}': FBO format '${f.format}' is drawn as rgba8888")
+        }
+        let persistent = f.unique || stateful[fi]
+        let target_opt = if persistent {
+            ctx_add_target(mut ctx, fw, fh, fmt)
+        } else {
+            let key = "${fw}x${fh}:${fmt}:${f.name.trim()}"
+            ctx_alloc_pool(mut ctx, key, fw, fh, fmt)
+        }
+        match target_opt {
+            .Some(t) => {
+                fbo_targets.push(t)
+                fbo_unique.push(f.unique)
+            },
+            .None => {
+                setup_failed = true
+                fbo_targets.push(0u32)
+                fbo_unique.push(false)
+            },
+        }
+    }
+    if setup_failed {
+        ctx_partial(mut ctx, "effect '${path_label}' needs more render target memory than the scene limit; skipped")
+        ctx_rollback_targets(mut ctx, saved_targets, saved_pool, saved_bytes)
+        return .None
+    }
+    let group = ctx.plan.groups.len().to_u32()
+    ctx.plan.groups.push(PlanGroup { input, output })
+    let tmp_cmds: Vec<PlanCommand> = []
+    for fi in 0..eff.fbos.len() {
+        if !stateful[fi] {
+            continue
+        }
+        if fbo_names[fi].trim().is_empty() {
+            continue
+        }
+        let ft = fbo_targets[fi]
+        if copy_compatible(ctx, input, ft) {
+            tmp_cmds.push(PlanCommand { kind: 3u32, source: input, target: ft, group })
+        }
+    }
+    let env = BindEnv {
+        is_effect: true
+        has_previous: true
+        previous: input
+        own_id: obj.id
+        effect_id
+        base: base.clone()
+        slot0_required: false
+        fbo_names
+        fbo_targets
+        fbo_unique
+    }
+    let failed = false
+    let fail_msg: str = ""
+    let wrote_output = false
+    let n_passes = eff.passes.len()
+    for pi in 0..n_passes {
+        if failed {
+            break
+        }
+        let spec = eff.passes[pi]
+        let cmd_name = match spec.command { .Some(c) => c.trim().clone(), .None => "" }
+        if text_eq_ascii_ci(cmd_name, "copy") {
+            let .Some(src_name) = spec.source else {
+                failed = true
+                fail_msg = "a copy pass has no source"
+                break
+            }
+            let .Some(dst_name) = spec.target else {
+                failed = true
+                fail_msg = "a copy pass has no target"
+                break
+            }
+            let src_t = resolve_effect_target(env, layer_id, effect_id, src_name, input)
+            let dst_t = resolve_effect_target(env, layer_id, effect_id, dst_name, input)
+            if src_t is .None || dst_t is .None {
+                failed = true
+                fail_msg = "a copy pass names an unknown target"
+                break
+            }
+            let s = src_t ?? 0u32
+            let d = dst_t ?? 0u32
+            if s != d {
+                if !copy_compatible(ctx, s, d) {
+                    failed = true
+                    fail_msg = "a copy pass targets differ in size or format"
+                    break
+                }
+                if ctx.plan.commands.len() + tmp_cmds.len() + 1u64 >= MAX_PLAN_COMMANDS {
+                    failed = true
+                    fail_msg = "too many draw commands"
+                    break
+                }
+                tmp_cmds.push(PlanCommand { kind: 1u32, source: s, target: d, group })
+            }
+            continue
+        }
+        let .Some(mat_path) = spec.material else {
+            failed = true
+            fail_msg = "a pass has no material"
+            break
+        }
+        let .Some(mat_text) = asset_text(archive, assets_dir, base, mat_path) else {
+            failed = true
+            fail_msg = "material '${mat_path}' is missing"
+            break
+        }
+        let mat = match parse_material(mat_text) {
+            .Ok(m) => m,
+            .Err(_) => {
+                failed = true
+                fail_msg = "material '${mat_path}' cannot be parsed"
+                break
+            },
+        }
+        if mat.passes.len() == 0u64 {
+            failed = true
+            fail_msg = "material '${mat_path}' has no passes"
+            break
+        }
+        let mp = clone_material_pass(mat.passes[0])
+        if mp.has_usertextures {
+            ctx_partial(mut ctx, "effect '${path_label}' material '${mat_path}' uses usertextures, which are not supported")
+        }
+        let .Some(shader_name) = mp.shader else {
+            failed = true
+            fail_msg = "material '${mat_path}' has no shader"
+            break
+        }
+        let mult = mat.passes.len()
+        if mult > 1u64 {
+            ctx_partial(mut ctx, "effect '${path_label}' material '${mat_path}' has ${mult} passes; only the first is drawn")
+        }
+        let ov_combos: Vec<NamedDynamic> = []
+        let ov_consts: Vec<NamedDynamic> = []
+        let ov_textures: Vec<Option<str>> = []
+        match fx.passes.get_cloned(pi) {
+            .Some(ov) => {
+                for c in ov.combos {
+                    if c.value.has_animation {
+                        ctx_partial(mut ctx, "effect '${path_label}': value '${c.name}' is animated; drawn at its static value")
+                    }
+                    ov_combos.push(c.clone())
+                }
+                for c in ov.constantshadervalues {
+                    if c.value.has_animation {
+                        ctx_partial(mut ctx, "effect '${path_label}': value '${c.name}' is animated; drawn at its static value")
+                    }
+                    ov_consts.push(c.clone())
+                }
+                for t in ov.textures {
+                    ov_textures.push(t.clone())
+                }
+            },
+            .None => {},
+        }
+        let combos = merge_combo_overrides(
+            resolved_named(mp.combos, ctx.props), resolved_named(spec.combos, ctx.props),
+        )
+        apply_combo_dynamics(mut combos, resolved_named(ov_combos, ctx.props))
+        let .Some(sources) = resolve_shader(archive, assets_dir, base, shader_name) else {
+            failed = true
+            fail_msg = "shader '${shader_name}' was not found"
+            break
+        }
+        let annots = scan_sampler_annotations(sources.0, sources.1)
+        let combos = effective_combos(
+            combos, mp.textures, ov_textures, spec.bind, annots, true, true,
+        )
+        let pair = match translate_pair(sources.0, sources.1, includes, combos) {
+            .Ok(p) => p,
+            .Err(err) => {
+                failed = true
+                fail_msg = "shader '${shader_name}' cannot be translated (${shader_error_text(err)})"
+                break
+            },
+        }
+        let bindings = match build_bindings(
+            mut ctx, pair, mp.textures, ov_textures, spec.bind, archive, assets_dir, env,
+        ) {
+            .Ok(b) => b,
+            .Err(msg) => {
+                failed = true
+                fail_msg = msg
+                break
+            },
+        }
+        let target_t = if spec.target is .Some(_) {
+            let tn = spec.target ?? ""
+            match resolve_effect_target(env, layer_id, effect_id, tn, input) {
+                .Some(t) => t,
+                .None => {
+                    failed = true
+                    fail_msg = "unknown FBO target '${tn}'"
+                    break
+                },
+            }
+        } else {
+            output
+        }
+        // Read-write hazard: snapshot the target if a pass samples it.
+        let needs_snap = false
+        for bi in 0..bindings.len() {
+            let b = bindings[bi]
+            if b.kind == 1u32 && b.index == target_t {
+                needs_snap = true
+            }
+        }
+        let final_bindings: Vec<TexBinding> = []
+        if needs_snap {
+            let td = ctx.plan.targets[target_t.to_u64()]
+            let key = "hazard:${td.w}x${td.h}:${td.format}"
+            match ctx_alloc_pool(mut ctx, key, td.w, td.h, td.format) {
+                .Some(snap) => {
+                    if ctx.plan.commands.len() + tmp_cmds.len() + 2u64 >= MAX_PLAN_COMMANDS {
+                        failed = true
+                        fail_msg = "too many draw commands"
+                        break
+                    }
+                    tmp_cmds.push(PlanCommand { kind: 1u32, source: target_t, target: snap, group })
+                    for bi in 0..bindings.len() {
+                        let b = clone_binding(bindings[bi])
+                        if b.kind == 1u32 && b.index == target_t {
+                            final_bindings.push(TexBinding { name: b.name.clone(), kind: 1u32, index: snap, w: b.w, h: b.h, slot: b.slot, sampler: b.sampler })
+                        } else {
+                            final_bindings.push(b)
+                        }
+                    }
+                },
+                .None => {
+                    failed = true
+                    fail_msg = "needs more render target memory for a read-write snapshot"
+                    break
+                },
+            }
+        } else {
+            for bi in 0..bindings.len() {
+                final_bindings.push(clone_binding(bindings[bi]))
+            }
+        }
+        if ctx.plan.passes.len() >= MAX_PLAN_PASSES {
+            failed = true
+            fail_msg = "the scene has too many shader passes"
+            break
+        }
+        let pass = ScenePass {
+            vs: pair.vert.hlsl.clone()
+            ps: pair.frag.hlsl.clone()
+            textures: final_bindings
+            group
+        }
+        let consts = resolved_named(mp.constantshadervalues, ctx.props)
+        let spec_consts = resolved_named(spec.constantshadervalues, ctx.props)
+        for vi in 0..spec_consts.len() {
+            consts.push(spec_consts[vi].clone())
+        }
+        let ov_consts_r = resolved_named(ov_consts, ctx.props)
+        for vi in 0..ov_consts_r.len() {
+            consts.push(ov_consts_r[vi].clone())
+        }
+        finish_pass_uniforms(
+            mut pass, pair.vert, pair.frag, consts,
+            layer_w, layer_h, layer_w, layer_h,
+        )
+        if is_compose && layer_alpha != 1.0f32 {
+            for ui in 0..pass.uniforms.len() {
+                let un = pass.uniforms[ui].name
+                if un == "g_UserAlpha" || un == "g_Alpha" {
+                    pass.uniforms[ui].vals[0] = pass.uniforms[ui].vals[0] * layer_alpha
+                }
+            }
+        }
+        let pass_idx = ctx.plan.passes.len()
+        ctx.plan.passes.push(pass)
+        tmp_cmds.push(PlanCommand { kind: 0u32, pass: pass_idx.to_u32(), target: target_t, group })
+        if spec.target is .None {
+            wrote_output = true
+        }
+    }
+    if !failed && !wrote_output {
+        failed = true
+        fail_msg = "the effect has no final output pass"
+    }
+    if failed {
+        ctx_partial(mut ctx, "effect '${path_label}' skipped (${fail_msg})")
+        ctx_rollback_passes(mut ctx, saved_passes)
+        ctx_rollback_targets(mut ctx, saved_targets, saved_pool, saved_bytes)
+        while ctx.plan.groups.len() > saved_groups {
+            let _ = ctx.plan.groups.pop() catch {
+                std.NotFound { .. } => break,
+            }
+        }
+        return .None
+    }
+    for c in tmp_cmds {
+        ctx.plan.commands.push(move c)
+    }
+    .Some(output)
+}
+
+priv fn last_segment(path: str) -> str {
+    let start = 0u64
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' {
+            start = i + 1u64
+        }
+    }
+    path[start..path.len()].clone()
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn strip_folder_prefix(folder: str, resolved: str) -> str {
+    if resolved.len() <= folder.len() {
+        return resolved.clone()
+    }
+    let rest = resolved[folder.len()..resolved.len()].clone()
+    let b0 = rest.byte(0u64)
+    if b0 == '/' || b0 == '\\' {
+        return rest[1u64..rest.len()].clone()
+    }
+    rest
+}
+
+priv fn clone_named_list(values: [NamedDynamic]) -> Vec<NamedDynamic> {
+    let out: Vec<NamedDynamic> = []
+    for v in values {
+        out.push(NamedDynamic { name: v.name.clone(), value: clone_dynamic(v.value) })
+    }
+    out
+}
+
+priv fn clone_opt_str_list(values: [Option<str>]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for v in values {
+        match v {
+            .Some(x) => out.push(.Some(x.clone())),
+            .None => out.push(.None),
+        }
+    }
+    out
+}
+
+priv fn clone_effect_bind(b: EffectBind) -> EffectBind {
+    EffectBind { name: b.name.clone(), index: b.index }
+}
+
+priv fn clone_effect_pass(p: EffectPassSpec) -> EffectPassSpec {
+    let material: Option<str> = .None
+    match p.material { .Some(v) => material = .Some(v.clone()), .None => {} }
+    let target: Option<str> = .None
+    match p.target { .Some(v) => target = .Some(v.clone()), .None => {} }
+    let command: Option<str> = .None
+    match p.command { .Some(v) => command = .Some(v.clone()), .None => {} }
+    let source: Option<str> = .None
+    match p.source { .Some(v) => source = .Some(v.clone()), .None => {} }
+    let bind: Vec<EffectBind> = []
+    for b in p.bind { bind.push(clone_effect_bind(b)) }
+    EffectPassSpec {
+        material
+        target
+        bind
+        command
+        source
+        combos: clone_named_list(p.combos)
+        constantshadervalues: clone_named_list(p.constantshadervalues)
+    }
+}
+
+priv fn clone_effect_definition(e: EffectDefinition) -> EffectDefinition {
+    let passes: Vec<EffectPassSpec> = []
+    for p in e.passes { passes.push(clone_effect_pass(p)) }
+    let fbos: Vec<EffectFbo> = []
+    for f in e.fbos {
+        fbos.push(EffectFbo { name: f.name.clone(), scale: f.scale, format: f.format.clone(), unique: f.unique })
+    }
+    let version: Option<u32> = .None
+    match e.version { .Some(v) => version = .Some(v), .None => {} }
+    let name: Option<str> = .None
+    match e.name { .Some(v) => name = .Some(v.clone()), .None => {} }
+    EffectDefinition { version, name, passes, fbos }
+}
+
+priv fn clone_material_pass(p: MaterialPass) -> MaterialPass {
+    let blend: Option<str> = .None
+    match p.blending {
+        .Some(v) => blend = .Some(v.clone()),
+        .None => {},
+    }
+    let aw: Option<str> = .None
+    match p.alphawriting {
+        .Some(v) => aw = .Some(v.clone()),
+        .None => {},
+    }
+    let cm: Option<str> = .None
+    match p.cullmode {
+        .Some(v) => cm = .Some(v.clone()),
+        .None => {},
+    }
+    let dt: Option<str> = .None
+    match p.depthtest {
+        .Some(v) => dt = .Some(v.clone()),
+        .None => {},
+    }
+    let dw: Option<str> = .None
+    match p.depthwrite {
+        .Some(v) => dw = .Some(v.clone()),
+        .None => {},
+    }
+    let sh: Option<str> = .None
+    match p.shader {
+        .Some(v) => sh = .Some(v.clone()),
+        .None => {},
+    }
+    MaterialPass {
+        blending: blend
+        alphawriting: aw
+        cullmode: cm
+        depthtest: dt
+        depthwrite: dw
+        shader: sh
+        textures: clone_opt_str_list(p.textures)
+        combos: clone_named_list(p.combos)
+        constantshadervalues: clone_named_list(p.constantshadervalues)
+        has_usertextures: p.has_usertextures
+    }
+}
+
+
+/// Wallpaper Engine's stock composition models live at these exact asset paths.
+/// Scenes reference `models/util/composelayer.json` (and its depth-tested variant),
+/// `models/util/fullscreenlayer.json` and `models/util/projectlayer.json`; matching the
+/// exact normalized path avoids treating unrelated custom models with similar substrings
+/// as scene captures.
+pub fn is_stock_compose_layer_model(raw: str) -> bool {
+    let .Some(p) = safe_ref(raw) else { return false }
+    text_eq_ascii_ci(p, "models/util/composelayer.json")
+        || text_eq_ascii_ci(p, "models/util/composelayer_depthtest.json")
+        || text_eq_ascii_ci(p, "models/util/fullscreenlayer.json")
+        || text_eq_ascii_ci(p, "models/util/projectlayer.json")
+}
+
+
+/// The stock models that Wallpaper Engine treats as covering the whole scene.
+pub fn is_stock_fullscreen_model(raw: str) -> bool {
+    let .Some(p) = safe_ref(raw) else { return false }
+    text_eq_ascii_ci(p, "models/util/fullscreenlayer.json")
+        || text_eq_ascii_ci(p, "models/util/projectlayer.json")
+}
+
+priv fn parse_size_field(raw: str) -> Option<[f32; 2]> {
+    match parse_vec2_str(raw.trim()) {
+        .Some(v) => if v[0] > 0.0f32 && v[1] > 0.0f32 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn uniform_scalar_is(list: [UniformAssign], name: str, expected: f32) -> bool {
+    for u in list {
+        if u.name == name {
+            if !std.f32.is_finite(u.vals[0]) || std.f32.abs(u.vals[0] - expected) > 0.000001f32 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn uniform_vec4_is(list: [UniformAssign], name: str, x: f32, y: f32, z: f32, w: f32) -> bool {
+    for u in list {
+        if u.name == name {
+            if std.f32.abs(u.vals[0] - x) > 0.000001f32
+                || std.f32.abs(u.vals[1] - y) > 0.000001f32
+                || std.f32.abs(u.vals[2] - z) > 0.000001f32
+                || std.f32.abs(u.vals[3] - w) > 0.000001f32
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn uniform_mat4_identity(list: [UniformAssign], name: str) -> bool {
+    let ident = mat4_identity()
+    for u in list {
+        if u.name == name {
+            for k in 0..16u64 {
+                if std.f32.abs(u.vals[k] - ident[k]) > 0.000001f32 {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn is_plain_image_shader(name: str) -> bool {
+    let t = name.trim()
+    text_eq_ascii_ci(t, "genericimage2") || text_eq_ascii_ci(t, "genericimage")
+        || text_eq_ascii_ci(t, "image")
+}
+
+priv fn build_layer_plan(
+    mut ctx: PlanCtx, archive: PkgArchive, assets_dir: str, includes: [ShaderFile],
+    obj: SceneObject, idx: u64,
+) needs { std.sys.Fs } {
+    let label = obj.name.clone()
+    let parent_present = match obj.parent { .Some(_) => true, .None => false }
+    let pid = match obj.parent { .Some(p) => p, .None => 0u64 }
+    if !parents_visible(ctx.pnodes, pid, parent_present) {
+        return
+    }
+    let parent_problem = parent_chain_problem(ctx.pnodes, pid, parent_present)
+    if parent_problem == 1u32 {
+        ctx_partial(mut ctx, "layer '${label}': parent chain is deeper than 16; truncated")
+    } else if parent_problem == 2u32 {
+        ctx_partial(mut ctx, "layer '${label}': parent chain has a cycle; truncated")
+    }
+    if ctx.layer_count >= MAX_PLAN_LAYERS {
+        ctx_partial(mut ctx, "too many layers; remaining layers are skipped")
+        return
+    }
+    if ctx.plan.commands.len() + 2u64 > MAX_PLAN_COMMANDS {
+        ctx_partial(mut ctx, "too many draw commands; remaining layers are skipped")
+        return
+    }
+    if obj.script_any() {
+        ctx_partial(mut ctx, "objects[${idx}] '${label}': scripts are not supported; values are drawn as written")
+    }
+    let model_w = 0.0f64
+    let model_h = 0.0f64
+    let mat_pass = MaterialPass { blending: .Some("translucent"), shader: .Some("flat") }
+    let is_solid_synth = false
+    let image_path = ""
+    let shader_name = ""
+    let model_fullscreen = false
+    let model_passthrough = false
+    let model_puppet: str = ""
+    match obj.image {
+        .Some(img) => {
+            image_path = img.clone()
+            is_solid_synth = false
+            let .Some(model_text) = asset_text(archive, assets_dir, "", img) else {
+                ctx_partial(mut ctx, "objects[${idx}] '${label}': skipped (layer model '${img}' is missing)")
+                return
+            }
+            let model = match parse_model(model_text) {
+                .Ok(m) => m,
+                .Err(_) => {
+                    ctx_partial(mut ctx, "objects[${idx}] '${label}': skipped (layer model '${img}' cannot be parsed)")
+                    return
+                },
+            }
+            model_w = model.width ?? 0.0f64
+            model_h = model.height ?? 0.0f64
+            model_fullscreen = model.fullscreen ?? false
+            model_passthrough = model.passthrough ?? false
+            model_puppet = model.puppet ?? ""
+            let mat_path = match model.material {
+                .Some(v) => v.clone(),
+                .None => {
+                    ctx_partial(mut ctx, "objects[${idx}] '${label}': skipped (layer model '${img}' has no material)")
+                    return
+                },
+            }
+            let .Some(mat_text) = asset_text(archive, assets_dir, "", mat_path) else {
+                ctx_partial(mut ctx, "objects[${idx}] '${label}': skipped (layer material '${mat_path}' is missing)")
+                return
+            }
+            let mat = match parse_material(mat_text) {
+                .Ok(m) => m,
+                .Err(_) => {
+                    ctx_partial(mut ctx, "objects[${idx}] '${label}': skipped (layer material '${mat_path}' cannot be parsed)")
+                    return
+                },
+            }
+            if mat.passes.len() == 0u64 {
+                ctx_partial(mut ctx, "objects[${idx}] '${label}': skipped (layer material '${mat_path}' has no passes)")
+                return
+            }
+            if mat.passes.len() > 1u64 {
+                ctx_partial(mut ctx, "layer '${label}': its material has ${mat.passes.len()} passes; only the first is drawn")
+            }
+            mat_pass = clone_material_pass(mat.passes[0])
+            match mat_pass.shader {
+                .Some(sn) => {
+                    shader_name = sn.clone()
+                },
+                .None => {
+                    ctx_partial(mut ctx, "objects[${idx}] '${label}': skipped (layer material '${mat_path}' has no shader)")
+                    return
+                },
+            }
+        },
+        .None => {
+            let shape_quad = match obj.shape { .Some(s) => text_eq_ascii_ci(s.trim(), "quad"), .None => false }
+            if obj.solid == .Some(true) || shape_quad {
+                let have_size = match obj.size { .Some(_) => true, .None => false }
+                if !have_size && obj.effects.len() == 0u64 {
+                    return // group folder: parent transform only
+                }
+                is_solid_synth = true
+                mat_pass = MaterialPass { blending: .Some("translucent"), shader: .Some("flat") }
+                shader_name = "flat"
+            } else if obj.sprite is .Some(_) {
+                ctx_partial(mut ctx, "objects[${idx}] '${label}': sprite layers are not supported; skipped")
+                return
+            } else {
+                ctx_partial(mut ctx, "objects[${idx}] '${label}': only image layers are supported; skipped")
+                return
+            }
+        },
+    }
+    if obj.perspective == .Some(true) {
+        ctx_partial(mut ctx, "layer '${label}': perspective is not supported; drawn flat")
+    }
+    if mat_pass.has_usertextures {
+        ctx_partial(mut ctx, "layer '${label}': material usertextures are not supported; drawn with defaults")
+    }
+    let .Some(sources) = resolve_shader(archive, assets_dir, "", shader_name) else {
+        ctx_partial(mut ctx, "objects[${idx}] '${label}': skipped (shader '${shader_name}' was not found)")
+        return
+    }
+    let empty_combos: Vec<NamedDynamic> = []
+    let empty_opts: Vec<Option<str>> = []
+    let empty_binds: Vec<EffectBind> = []
+    let base_combos = merge_combo_overrides(resolved_named(mat_pass.combos, ctx.props), empty_combos)
+    let base_annots = scan_sampler_annotations(sources.0, sources.1)
+    let combos = effective_combos(
+        base_combos, mat_pass.textures, empty_opts, empty_binds, base_annots, false, false,
+    )
+    let pair = match translate_pair(sources.0, sources.1, includes, combos) {
+        .Ok(p) => p,
+        .Err(err) => {
+            ctx_partial(mut ctx, "objects[${idx}] '${label}': skipped (shader '${shader_name}' cannot be translated: ${shader_error_text(err)})")
+            return
+        },
+    }
+    let env = BindEnv { is_effect: false, has_previous: false, own_id: obj.id, base: "", slot0_required: !is_solid_synth }
+    let bindings = match build_bindings(
+        mut ctx, pair, mat_pass.textures, empty_opts, empty_binds, archive, assets_dir, env,
+    ) {
+        .Ok(b) => b,
+        .Err(msg) => {
+            if !model_puppet.trim().is_empty() {
+                let pp = model_puppet.trim().clone()
+                ctx_partial(mut ctx, "objects[${idx}] '${label}': puppet '${pp}' is not supported; layer skipped (${msg})")
+            } else {
+                ctx_partial(mut ctx, "objects[${idx}] '${label}': skipped (${msg})")
+            }
+            return
+        },
+    }
+    // Wallpaper Engine's stock composition models are identified by their exact
+    // models/util/ paths (see is_stock_compose_layer_model).
+    let is_compose_layer = obj.config_passthrough || model_passthrough
+        || is_stock_compose_layer_model(image_path)
+    let is_compose = is_compose_layer || (bindings.len() > 0u64 && bindings[0].kind == 1u32)
+    let is_fullscreen = model_fullscreen || obj.fullscreen == .Some(true)
+        || is_stock_fullscreen_model(image_path)
+    let puppet_path = model_puppet.trim().clone()
+    if !puppet_path.is_empty() {
+        let mut_atlas = false
+        if bindings.len() > 0u64 && bindings[0].kind == 0u32 {
+            mut_atlas = ctx_puppet_is_atlas(mut ctx, bindings[0].index)
+        }
+        if mut_atlas {
+            ctx_partial(mut ctx, "objects[${idx}] '${label}': puppet '${puppet_path}' is an atlas of parts; layer skipped (puppet mesh is not supported)")
+            return
+        }
+        ctx_partial(mut ctx, "objects[${idx}] '${label}': puppet '${puppet_path}' is drawn as a flat texture; puppet mesh and animation are not supported")
+    }
+    let default_origin: [f32; 3] = if parent_present {
+        [0.0f32, 0.0f32, 0.0f32]
+    } else {
+        [ctx.ortho_w.to_f32() * 0.5f32, ctx.ortho_h.to_f32() * 0.5f32, 0.0f32]
+    }
+    let origin = dyn_vec3_opt(clone_dyn_opt(obj.origin), ctx.props) ?? default_origin
+    let scale = dyn_scale_opt(clone_dyn_opt(obj.scale), ctx.props) ?? [1.0f32, 1.0f32, 1.0f32]
+    let angles = dyn_vec3_opt(clone_dyn_opt(obj.angles), ctx.props) ?? [0.0f32, 0.0f32, 0.0f32]
+    let alpha_raw = dyn_f32_opt(clone_dyn_opt(obj.alpha), ctx.props) ?? 1.0f32
+    let alpha = if alpha_raw < 0.0f32 { 0.0f32 } else if alpha_raw > 1.0f32 { 1.0f32 } else { alpha_raw }
+    let color_rgb = dyn_vec3_opt(clone_dyn_opt(obj.color), ctx.props) ?? [1.0f32, 1.0f32, 1.0f32]
+    let brightness_raw = dyn_f32_opt(clone_dyn_opt(obj.brightness), ctx.props) ?? 1.0f32
+    let brightness = if is_flat_shader(shader_name) { 1.0f32 } else { brightness_raw }
+    let alignment = obj.alignment ?? "center"
+    note_anim_if(mut ctx, label, "origin", clone_dyn_opt(obj.origin))
+    note_anim_if(mut ctx, label, "scale", clone_dyn_opt(obj.scale))
+    note_anim_if(mut ctx, label, "angles", clone_dyn_opt(obj.angles))
+    note_anim_if(mut ctx, label, "alpha", clone_dyn_opt(obj.alpha))
+    note_anim_if(mut ctx, label, "color", clone_dyn_opt(obj.color))
+    note_anim_if(mut ctx, label, "brightness", clone_dyn_opt(obj.brightness))
+    note_anim_if(mut ctx, label, "visible", clone_dyn_opt(obj.visible))
+    let const_values = resolved_named(mat_pass.constantshadervalues, ctx.props)
+    let size = [ctx.ortho_w.to_f32(), ctx.ortho_h.to_f32()]
+    let have_size = false
+    if is_fullscreen {
+        have_size = true
+    }
+    if !have_size {
+        match obj.size {
+            .Some(s) => {
+                match parse_size_field(s) {
+                    .Some(v) => {
+                        size = v
+                        have_size = true
+                    },
+                    .None => ctx_partial(mut ctx, "layer '${label}': size '${s}' cannot be read; using the image size"),
+                }
+            },
+            .None => {},
+        }
+    }
+    if !have_size {
+        let mw = model_w
+        let mh = model_h
+        if mw > 0.0f64 && mh > 0.0f64 && std.f64.is_finite(mw) && std.f64.is_finite(mh) {
+            size = [mw.to_f32(), mh.to_f32()]
+            have_size = true
+        }
+    }
+    if !have_size {
+        if bindings.len() > 0u64 && bindings[0].kind == 0u32 {
+            let ti = bindings[0].index.to_u64()
+            if ctx.plan.textures[ti].frames.len() > 0u64 {
+                let f = ctx.plan.textures[ti].frames[0]
+                let fw = std.f32.abs(f.width)
+                let fwy = std.f32.abs(f.width_y)
+                let fh = std.f32.abs(f.height)
+                let fhx = std.f32.abs(f.height_x)
+                size = [std.num.max(std.num.max(fw, fwy), 1.0f32), std.num.max(std.num.max(fh, fhx), 1.0f32)]
+                have_size = true
+            }
+        }
+    }
+    if !have_size {
+        if bindings.len() > 0u64 && bindings[0].kind == 0u32 {
+            let (tw, th) = tex_dims(ctx, 0u32, bindings[0].index)
+            size = [tw.to_f32(), th.to_f32()]
+            have_size = true
+        }
+    }
+    if !have_size {
+        if obj.sprite is .Some(_) {
+            size = [1.0f32, 1.0f32]
+        } else if is_solid_synth {
+            ctx_partial(mut ctx, "objects[${idx}] '${label}': solid layer has no usable size; skipped")
+            return
+        } else {
+            size = [ctx.ortho_w.to_f32(), ctx.ortho_h.to_f32()]
+        }
+    }
+    let layer_w = ctx.plan.width
+    let layer_h = ctx.plan.height
+    if !is_fullscreen {
+        let lsz = layer_rt_size(size[0], size[1])
+        layer_w = lsz.0
+        layer_h = lsz.1
+    }
+    let saved_t = ctx.plan.targets.len()
+    let saved_p = ctx.pool_keys.len()
+    let saved_b = ctx.target_bytes_used
+    let ka = "layerA:${layer_w}x${layer_h}"
+    let kb = "layerB:${layer_w}x${layer_h}"
+    let ta_opt = ctx_alloc_pool(mut ctx, ka, layer_w, layer_h, 0u32)
+    let tb_opt = ctx_alloc_pool(mut ctx, kb, layer_w, layer_h, 0u32)
+    if ta_opt is .None || tb_opt is .None {
+        ctx_rollback_targets(mut ctx, saved_t, saved_p, saved_b)
+        ctx_partial(mut ctx, "layer '${label}': needs more render target memory than the scene limit; skipped")
+        return
+    }
+    let layer_a = ta_opt ?? 0u32
+    let layer_b = tb_opt ?? 0u32
+    let parent_m = parent_world_matrix(ctx.pnodes, pid, parent_present)
+    let mvp = if is_fullscreen {
+        mat4_identity()
+    } else {
+        layer_matrix(ctx.ortho_w, ctx.ortho_h, origin, scale, angles, size, alignment, parent_m)
+    }
+    let copies_background = match obj.copybackground {
+        .Some(false) => false,
+        _ => true,
+    }
+    let use_capture = is_compose_layer && !is_fullscreen && copies_background
+    let base_pass = ScenePass {
+        vs: pair.vert.hlsl.clone()
+        ps: pair.frag.hlsl.clone()
+        textures: bindings
+        group: 0u32
+    }
+    let base_uniforms = uniforms_from_stages(pair.vert, pair.frag)
+    apply_shader_values(mut base_uniforms, const_values)
+    with_pass_uniforms(mut base_uniforms, base_pass.textures, layer_w, layer_h, layer_w, layer_h)
+    let flags = consume_flags(base_uniforms)
+    let cons_color = flags.0
+    let cons_bright = flags.1
+    let cons_alpha = flags.2
+    apply_layer_look(mut base_uniforms, color_rgb, brightness, alpha)
+    base_pass.uniforms = base_uniforms
+    if use_capture {
+        match translate_pair(LOCAL_COMPOSE_CAPTURE_VERT, LOCAL_COMPOSE_CAPTURE_FRAG, [], []) {
+            .Ok(cap_pair) => {
+                let cap_bindings: Vec<TexBinding> = []
+                cap_bindings.push(TexBinding {
+                    name: "g_Texture0"
+                    kind: 1u32
+                    index: 0u32
+                    w: ctx.plan.width
+                    h: ctx.plan.height
+                    slot: 0u32
+                    sampler: 1u32
+                })
+                let cap_uniforms = uniforms_from_stages(cap_pair.vert, cap_pair.frag)
+                with_pass_uniforms(mut cap_uniforms, cap_bindings, layer_w, layer_h, layer_w, layer_h)
+                set_mat4(mut cap_uniforms, "g_ModelViewProjectionMatrix", mvp)
+                base_pass.vs = cap_pair.vert.hlsl.clone()
+                base_pass.ps = cap_pair.frag.hlsl.clone()
+                base_pass.textures = cap_bindings
+                base_pass.uniforms = cap_uniforms
+                cons_color = false
+                cons_bright = false
+                cons_alpha = false
+            },
+            .Err(_) => {
+                ctx_partial(mut ctx, "layer '${label}': composition capture shader could not be translated; skipped")
+                return
+            },
+        }
+    }
+    // A stock full-target image draw whose output equals the static texture can be
+    // skipped when the first effect pass reads it: bind the texture directly there.
+    let src_tex_idx = if base_pass.textures.len() == 1u64 { base_pass.textures[0].index } else { 0u32 }
+    let src_tex_ok = base_pass.textures.len() == 1u64
+        && src_tex_idx.to_u64() < ctx.plan.textures.len()
+        && ctx.plan.textures[src_tex_idx.to_u64()].frames.len() == 0u64
+    let plain_copy_dims_ok = !use_capture && !is_solid_synth && is_plain_image_shader(shader_name)
+        && base_pass.textures.len() == 1u64 && base_pass.textures[0].kind == 0u32
+        && base_pass.textures[0].slot == 0u32 && base_pass.textures[0].sampler == 1u32
+        && base_pass.textures[0].w == layer_w && base_pass.textures[0].h == layer_h
+        && src_tex_ok
+    let plain_copy_neutral = plain_copy_dims_ok
+        && color_rgb[0] == 1.0f32 && color_rgb[1] == 1.0f32 && color_rgb[2] == 1.0f32
+        && brightness == 1.0f32 && alpha == 1.0f32
+        && uniform_mat4_identity(base_pass.uniforms, "g_ModelViewProjectionMatrix")
+        && uniform_vec4_is(base_pass.uniforms, "g_Texture0Rotation", 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        && uniform_vec4_is(base_pass.uniforms, "g_Texture0Translation", 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        && uniform_scalar_is(base_pass.uniforms, "g_Brightness", 1.0f32)
+        && uniform_scalar_is(base_pass.uniforms, "g_UserAlpha", 1.0f32)
+        && uniform_vec4_is(base_pass.uniforms, "g_Color4", 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        && !base_pass.ps.contains("LIGHTING 1") && !base_pass.ps.contains("REFLECTION 1")
+        && !base_pass.ps.contains("NORMALMAP 1") && !base_pass.ps.contains("PBRMASKS 1")
+    let plain_copy_tex = if plain_copy_neutral { base_pass.textures[0].index } else { 0xFFFFFFFFu32 }
+    let blend_info = choose_blend(obj.color_blend_mode, mat_pass.blending)
+    let blend = blend_info.0
+    let premul = blend_info.1
+    let bstatus = blend_info.2
+    if bstatus == 1u32 {
+        let mode = match obj.color_blend_mode { .Some(m) => m, .None => 0i32 }
+        ctx_partial(mut ctx, "layer '${label}': colorBlendMode ${mode} is not supported; drawn with the material blending")
+    } else if bstatus == 2u32 {
+        let bn = match mat_pass.blending { .Some(b) => b.trim().clone(), .None => "" }
+        ctx_partial(mut ctx, "layer '${label}': blending '${bn}' is not supported; drawn normal")
+    }
+    if ctx.plan.passes.len() >= MAX_PLAN_PASSES {
+        ctx_partial(mut ctx, "the scene has too many shader passes; layer '${label}' skipped")
+        return
+    }
+    let base_pass_idx = ctx.plan.passes.len()
+    ctx.plan.passes.push(base_pass)
+    ctx.plan.commands.push(PlanCommand { kind: 0u32, pass: base_pass_idx.to_u32(), target: layer_a })
+    let plain_copy_cmd = ctx.plan.commands.len() - 1u64
+    let cur = layer_a
+    for fi in 0..obj.effects.len() {
+        if fi >= 64u64 {
+            ctx_partial(mut ctx, "layer '${label}': too many effects; the rest are skipped")
+            break
+        }
+        let out_target = if cur == layer_a { layer_b } else { layer_a }
+        match append_effect(
+            mut ctx, archive, assets_dir, includes, obj.effects[fi], obj, cur, out_target,
+            layer_w, layer_h, alpha, is_compose, label,
+        ) {
+            .Some(next) => cur = next,
+            .None => {},
+        }
+    }
+    if plain_copy_tex != 0xFFFFFFFFu32 && ctx.plan.commands.len() > plain_copy_cmd + 1u64 {
+        let base_target = layer_a
+        let scan_ok = true
+        let stopped = false
+        let read_cmds: Vec<u64> = []
+        let ci = plain_copy_cmd + 1u64
+        while ci < ctx.plan.commands.len() && !stopped {
+            let c = ctx.plan.commands[ci]
+            if c.kind == 0u32 {
+                if c.target == base_target {
+                    stopped = true
+                } else {
+                    let pp = ctx.plan.passes[c.pass.to_u64()]
+                    let reads = false
+                    for tb in pp.textures {
+                        if tb.kind == 1u32 && tb.index == base_target {
+                            reads = true
+                        }
+                    }
+                    if reads {
+                        read_cmds.push(ci)
+                    }
+                }
+            } else if c.kind == 1u32 || c.kind == 3u32 {
+                if c.source == base_target {
+                    scan_ok = false
+                    stopped = true
+                } else if c.target == base_target {
+                    stopped = true
+                }
+            } else {
+                if c.source == base_target {
+                    scan_ok = false
+                    stopped = true
+                } else if c.target == base_target {
+                    stopped = true
+                }
+            }
+            ci += 1u64
+        }
+        if scan_ok && read_cmds.len() > 0u64 {
+            for ri in 0..read_cmds.len() {
+                let rc = read_cmds[ri]
+                let pass_idx = ctx.plan.commands[rc].pass.to_u64()
+                let count = ctx.plan.passes[pass_idx].textures.len()
+                for ti in 0..count {
+                    let tb = ctx.plan.passes[pass_idx].textures[ti]
+                    if tb.kind == 1u32 && tb.index == base_target {
+                        ctx.plan.passes[pass_idx].textures[ti].kind = 0u32
+                        ctx.plan.passes[pass_idx].textures[ti].index = plain_copy_tex
+                    }
+                }
+            }
+            let _removed = ctx.plan.commands.remove(plain_copy_cmd) catch {
+                std.NotFound {} => PlanCommand { kind: 3u32 }
+            }
+        }
+    }
+    let ctint_r = if cons_color { 1.0f32 } else { color_rgb[0] }
+    let ctint_g = if cons_color { 1.0f32 } else { color_rgb[1] }
+    let ctint_b = if cons_color { 1.0f32 } else { color_rgb[2] }
+    let bright_mul = if cons_bright { 1.0f32 } else { brightness }
+    let ctint = [ctint_r * bright_mul, ctint_g * bright_mul, ctint_b * bright_mul]
+    let calpha = if cons_alpha { 1.0f32 } else { alpha }
+    ctx.plan.commands.push(PlanCommand {
+        kind: 2u32
+        source: cur
+        target: 0u32
+        mx: mvp[0]
+        my: mvp[1]
+        nx: mvp[4]
+        ny: mvp[5]
+        tx: mvp[12]
+        ty: mvp[13]
+        tint: ctint
+        alpha: calpha
+        blend
+        premul
+    })
+    ctx.layer_count += 1u64
+}
+
+pub fn load_scene_plan(
+    folder: str, assets_dir: str, key: std.crypto.SipKey,
+) -> Result<ScenePlan, str> needs { std.sys.Fs } {
+    let pj_path = std.path.join(folder, "project.json")
+    let pj_raw = std.sys.Fs.read_regular_bounded(pj_path, MAX_SCENE_FILE_BYTES) catch {
+        std.sys.IoError { .. } => return .Err("cannot read project.json in '$folder'"),
+    }
+    let .Some(pj_text) = text_of(pj_raw.view_of()) else {
+        return .Err("project.json is not UTF-8 text")
+    }
+    let proj = match parse_project(pj_text) {
+        .Ok(p) => p,
+        .Err(_) => return .Err("project.json is not valid Wallpaper Engine JSON"),
+    }
+    match wallpaper_type(proj) {
+        .Scene => {},
+        _ => return .Err("not a scene wallpaper: project.json has type '${proj.raw_type}'"),
+    }
+    let resolved = match project_resolve_entry_path(proj, folder) {
+        .Ok(p) => p,
+        .Err(_) => return .Err("project.json has an invalid scene file path"),
+    }
+    let clean = strip_folder_prefix(folder, resolved)
+    let entry_name = last_segment(clean)
+    let pkg_rel = if ends_with_ascii_ci(clean, ".json") && clean.len() > 5u64 {
+        "${clean[0..clean.len() - 5u64]}.pkg"
+    } else {
+        "scene.pkg"
+    }
+    let pkg_want = std.path.join(folder, pkg_rel)
+    let pkg_path = if path_exists(pkg_want) {
+        pkg_want
+    } else {
+        std.path.join(folder, "scene.pkg")
+    }
+    let pkg_stat = std.sys.Fs.lstat(pkg_path) catch {
+        std.sys.IoError { .. } => return .Err("cannot read scene.pkg in '$folder'"),
+    }
+    if !pkg_size_allowed(pkg_stat.len) {
+        return .Err("scene.pkg is too large (${pkg_stat.len} bytes; limit ${MAX_PKG_BYTES} bytes)")
+    }
+    let pkg_raw = std.sys.Fs.read_regular_bounded(pkg_path, MAX_PKG_BYTES) catch {
+        std.sys.IoError { .. } => return .Err("cannot read scene.pkg in '$folder'"),
+    }
+    let archive = try { parse_pkg(pkg_raw.into_vec(), key)? } catch { err => {
+        let _ = err
+        return .Err("scene.pkg cannot be parsed: not a valid Wallpaper Engine package")
+    } }
+    let includes = load_includes(archive, assets_dir)
+    let .Some(scene_text) = asset_text(archive, assets_dir, "", entry_name) else {
+        return .Err("'${entry_name}' is missing from the scene package")
+    }
+    let scene = match parse_scene(scene_text) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("'${entry_name}' is not valid scene JSON"),
+    }
+    let props = project_prop_defaults(proj.general.properties)
+    let clear_color = parse_clear_color(scene.general.clearcolor, props)
+    let ctx = PlanCtx { props }
+    let ortho_w = 1920u32
+    let ortho_h = 1080u32
+    let have_size = false
+    match scene.general.orthogonalprojection {
+        .Some(o) => {
+            if dimensions_ok(o.width, o.height) {
+                ortho_w = o.width
+                ortho_h = o.height
+                have_size = true
+            }
+        },
+        .None => {},
+    }
+    if !have_size {
+        ctx_info(mut ctx, "scene has no usable orthogonal projection size; drawn at 1920x1080")
+    }
+    ctx.ortho_w = ortho_w
+    ctx.ortho_h = ortho_h
+    let (cw, ch) = canvas_render_size(ortho_w, ortho_h)
+    ctx.plan.width = cw
+    ctx.plan.height = ch
+    ctx.plan.clear = clear_color
+    ctx.plan.groups.push(PlanGroup { input: 0u32, output: 0u32 })
+    // Target 0 is the scene canvas; layer scratch targets are pooled per size by the planner.
+    match ctx_add_target(mut ctx, cw, ch, 0u32) {
+        .Some(_) => {},
+        .None => return .Err("scene canvas exceeds the render target limits"),
+    }
+    // Parent transform table and resolved static visibility for every object with an id.
+    let pnodes: Vec<ParentNode> = []
+    for oi in 0..scene.objects.len() {
+        let o = scene.objects[oi]
+        match o.id {
+            .Some(oid) => {
+                let vis = dyn_bool_opt(clone_dyn_opt(o.visible), ctx.props) ?? true
+                let po = dyn_vec3_opt(clone_dyn_opt(o.origin), ctx.props) ?? [0.0f32, 0.0f32, 0.0f32]
+                let ps = dyn_scale_opt(clone_dyn_opt(o.scale), ctx.props) ?? [1.0f32, 1.0f32, 1.0f32]
+                let pa = dyn_vec3_opt(clone_dyn_opt(o.angles), ctx.props) ?? [0.0f32, 0.0f32, 0.0f32]
+                let hp = match o.parent { .Some(_) => true, .None => false }
+                let p_id = match o.parent { .Some(p) => p, .None => 0u64 }
+                pnodes.push(ParentNode {
+                    id: oid
+                    has_parent: hp
+                    parent: p_id
+                    origin: po
+                    scale: ps
+                    angles: pa
+                    visible: vis
+                })
+            },
+            .None => {},
+        }
+    }
+    ctx.pnodes = pnodes
+    for oi in 0..scene.objects.len() {
+        let obj = scene.objects[oi]
+        let vis = dyn_bool_opt(clone_dyn_opt(obj.visible), ctx.props) ?? true
+        if !vis {
+            continue
+        }
+        match obj.kind() {
+            .ImageOrModel => {
+                build_layer_plan(mut ctx, archive, assets_dir, includes, obj, oi)
+            },
+            .Particle => ctx_partial(mut ctx, "objects[${oi}] '${obj.name}': particle systems are not supported; skipped"),
+            .Text => ctx_partial(mut ctx, "objects[${oi}] '${obj.name}': text layers are not supported; skipped"),
+            .Sound => ctx_partial(mut ctx, "objects[${oi}] '${obj.name}': sound is not supported; skipped"),
+            .Light => ctx_partial(mut ctx, "objects[${oi}] '${obj.name}': light layers are not supported; skipped"),
+            .Camera => ctx_info(mut ctx, "objects[${oi}] '${obj.name}': camera objects are ignored"),
+            .Model3D => ctx_partial(mut ctx, "objects[${oi}] '${obj.name}': 3D models are not supported; skipped"),
+            .Other => ctx_partial(mut ctx, "objects[${oi}] '${obj.name}': object type is not supported; skipped"),
+        }
+    }
+    if ctx.layer_count == 0u64 {
+        return .Err("no renderable image layer in this scene")
+    }
+    let have_composite = false
+    for ci in 0..ctx.plan.commands.len() {
+        if ctx.plan.commands[ci].kind == 2u32 {
+            have_composite = true
+        }
+    }
+    if !have_composite {
+        return .Err("scene produced no drawable passes")
+    }
+    .Ok(ctx.plan)
+}priv fn clone_binding(b: TexBinding) -> TexBinding {
+    TexBinding { name: b.name.clone(), kind: b.kind, index: b.index, w: b.w, h: b.h, slot: b.slot, sampler: b.sampler }
+}

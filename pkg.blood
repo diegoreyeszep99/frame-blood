@@ -74,10 +74,73 @@ priv fn normalize_virtual_path(raw: str) -> str {
     replaced[at..n].clone()
 }
 
-/// Rejects empty, absolute, drive-prefixed, NUL-containing and `..` paths; returns the clean
-/// relative path. The later extraction slice must also reject NTFS alternate data streams
-/// (`:` inside a segment), Windows reserved device names (CON, NUL, ...), and segments ending
-/// in `.` or a space.
+priv fn is_reserved_device_name(name: str) -> bool {
+    if text_eq_ascii_ci(name, "con") || text_eq_ascii_ci(name, "prn")
+        || text_eq_ascii_ci(name, "aux") || text_eq_ascii_ci(name, "nul")
+        || text_eq_ascii_ci(name, "conin$") || text_eq_ascii_ci(name, "conout$")
+    {
+        return true
+    }
+    if name.len() == 4u64 {
+        let d = name.byte(3u64)
+        if d >= 49u8 && d <= 57u8 {
+            if starts_with_ascii_ci(name, "com") || starts_with_ascii_ci(name, "lpt") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// One path segment under the shared rules. `strict` adds Windows extraction rules: no `:`,
+/// control characters, reserved device names, or trailing dot/space. Archive parsing keeps
+/// `strict = false` so packages accepted before still parse.
+priv fn path_segment_ok(seg: str, strict: bool) -> bool {
+    if seg.is_empty() || seg == ".." {
+        return false
+    }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b == 0u8 {
+            return false
+        }
+        if strict && (b < 0x20u8 || b == 0x7Fu8 || b == ':') {
+            return false
+        }
+    }
+    if strict {
+        let last = seg.byte(seg.len() - 1u64)
+        if last == '.' || last == ' ' {
+            return false
+        }
+        let dot_at: Option<u64> = .None
+        for i in 0..seg.len() {
+            if seg.byte(i) == '.' {
+                dot_at = .Some(i)
+                break
+            }
+        }
+        let base = match dot_at {
+            .Some(at) => seg[0..at].trim().clone(),
+            .None => seg.clone(),
+        }
+        if is_reserved_device_name(base) {
+            return false
+        }
+    }
+    true
+}
+
+/// Strict segment check shared by project path resolution and the census.
+pub fn safe_path_segment(seg: str) -> bool {
+    if seg.is_empty() || seg == "." {
+        return false
+    }
+    path_segment_ok(seg, true)
+}
+
+/// Parse-time validation: rejects empty, drive-prefixed, NUL-containing and `..` paths;
+/// returns the clean relative path. Kept lenient for existing packages.
 priv fn validate_safe_relative_path(normalized: str) -> Result<str, PkgError> {
     if normalized.is_empty() {
         return .Err(.UnsafeEntryPath)
@@ -100,7 +163,31 @@ priv fn validate_safe_relative_path(normalized: str) -> Result<str, PkgError> {
         if seg.is_empty() || seg == "." {
             continue
         }
-        if seg == ".." {
+        if !path_segment_ok(seg, false) {
+            return .Err(.UnsafeEntryPath)
+        }
+        if !clean.is_empty() {
+            clean.push("/")
+        }
+        clean.push(seg)
+    }
+    if clean.is_empty() {
+        return .Err(.UnsafeEntryPath)
+    }
+    .Ok(clean)
+}
+
+/// Extraction validation uses the strict shared segment rules.
+priv fn validate_extract_relative_path(normalized: str) -> Result<str, PkgError> {
+    if normalized.is_empty() {
+        return .Err(.UnsafeEntryPath)
+    }
+    let clean: str = ""
+    for seg in normalized.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if !safe_path_segment(seg) {
             return .Err(.UnsafeEntryPath)
         }
         if !clean.is_empty() {
@@ -118,7 +205,7 @@ priv fn pkg_safe_relative_path(entry: PkgEntry) -> Result<str, PkgError> {
     if entry.raw_path.starts_with("/") || entry.raw_path.starts_with("\\") {
         return .Err(.UnsafeEntryPath)
     }
-    validate_safe_relative_path(entry.normalized_path)
+    validate_extract_relative_path(entry.normalized_path)
 }
 
 /// Parses a `"PKGV####"` magic string (4 ASCII digits, version >= 1).
@@ -142,7 +229,7 @@ priv fn parse_pkg_version(magic: str) -> Option<u32> {
 
 /// Parses a `.pkg` archive. Production callers must pass `std.crypto.SipKey.random()`
 /// (which needs `std.sys.Random` on their side); tests may pass a fixed key.
-priv fn parse_pkg(
+pub fn parse_pkg(
     move bytes: Vec<u8>, key: std.crypto.SipKey,
 ) -> PkgArchive fails { PkgError } {
     let total_len = bytes.len()
@@ -213,7 +300,66 @@ priv fn parse_pkg(
     }
 }
 
-priv fn pkg_entry_bytes(archive: PkgArchive, entry: PkgEntry) -> [u8] from { archive } {
+/// Byte range of one packed file, found from a prefix of the archive.
+@derive(Copy)
+pub struct PkgEntrySpan {
+    pub offset: u64 = 0u64
+    pub length: u64 = 0u64
+}
+
+/// Finds one packed file by parsing only the header and entry table contained in `prefix`.
+/// `file_len` is the full file length used to bound the payload; a table that runs past
+/// the prefix fails with `.Eof`. Entry paths are validated exactly as in `parse_pkg`.
+pub fn pkg_find_entry_in_prefix(prefix: [u8], file_len: u64, want: str) -> Result<PkgEntrySpan, PkgError> {
+    try {
+        .Ok(pkg_find_entry_prefix_inner(prefix, file_len, want)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn pkg_find_entry_prefix_inner(prefix: [u8], file_len: u64, want: str) -> PkgEntrySpan fails { PkgError } {
+    let want_norm = normalize_virtual_path(want)
+    let validated = validate_safe_relative_path(want_norm)?
+    let r = std.bytes.Reader.new(prefix)
+    let magic = read_len_string(mut r, MAX_MAGIC_LEN)?
+    let .Some(_version) = parse_pkg_version(magic) else {
+        fail .UnsupportedPkgVersion
+    }
+    let entry_count = read_u32(mut r)?
+    if entry_count > MAX_ENTRY_COUNT {
+        fail .OutOfBounds
+    }
+    let found: Option<(u32, u32)> = .None
+    for _ in 0..entry_count.to_u64() {
+        let raw_path = read_len_string(mut r, MAX_PATH_LEN)?
+        let relative_offset = read_u32(mut r)?
+        let length = read_u32(mut r)?
+        let normalized = normalize_virtual_path(raw_path)
+        let _ = validate_safe_relative_path(normalized)?
+        if found is .None && text_eq_ascii_ci(normalized, validated) {
+            found = .Some((relative_offset, length))
+        }
+    }
+    let data_base_offset = r.pos()
+    let .Some((rel, len)) = found else {
+        fail .OutOfBounds
+    }
+    if data_base_offset > std.u64.MAX - rel.to_u64() {
+        fail .OutOfBounds
+    }
+    let abs_start = data_base_offset + rel.to_u64()
+    if abs_start > std.u64.MAX - len.to_u64() {
+        fail .OutOfBounds
+    }
+    let abs_end = abs_start + len.to_u64()
+    if abs_end > file_len {
+        fail .OutOfBounds
+    }
+    PkgEntrySpan { offset: abs_start, length: len.to_u64() }
+}
+
+pub fn pkg_entry_bytes(archive: PkgArchive, entry: PkgEntry) -> [u8] from { archive } {
     let all = archive.bytes.view_of()
     let start = entry.absolute_offset
     all[start .. start + entry.length]
